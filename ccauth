@@ -2786,7 +2786,7 @@ class AgyBrowser:
         self.close()
 
 
-def agy_browser_call(br, site, path, method="GET", body=None):
+def agy_browser_call(br, site, path, method="GET", body=None, retry=True):
     """A NewAPI request from the browser page, with the login token from agy_browser_login when there is one,
     otherwise with the session cookie saved in the profile."""
     headers = {"Content-Type": "application/json", "New-Api-User": str(site.get("user_id", ""))}
@@ -2802,6 +2802,12 @@ def agy_browser_call(br, site, path, method="GET", body=None):
             raise RuntimeError(tt("the site is rate-limiting this network; try again later",
                                   "站点在限流这个网络，稍后再试"))
         raise RuntimeError(tt("unexpected non-JSON reply", "站点返回了非 JSON 内容") + f" (HTTP {code})")
+    unauthorized = code == 401 or (not d.get("success", True) and any(
+        k in str(d.get("message") or "").lower() for k in ("未登录", "not logged", "access token", "无权")))
+    if unauthorized and retry and site.get("password") and not site.get("_bearer"):
+        # The saved access token was refused: log in with the password and repeat the request.
+        agy_browser_login(br, site)
+        return agy_browser_call(br, site, path, method, body, retry=False)
     if code == 401:
         raise RuntimeError(tt(f"the login has expired ({d.get('message') or 'HTTP 401'}); log in again with: "
                               f"ccauth agy site {site.get('name')} {site.get('url')} --browser",
@@ -2840,8 +2846,8 @@ def agy_browser_checkin(name):
     site = _read_json(path_, {}) or {}
     per = 500000.0
     with AgyBrowser(site["url"], site.get("profile") or agy_browser_profile(name)) as br:
-        if site.get("username") and site.get("password"):
-            agy_browser_login(br, site)
+        if site.get("username") and site.get("password") and not site.get("access_token"):
+            agy_browser_login(br, site)   # with an access token, log in only if the token is refused
 
         def quota():
             me = agy_browser_call(br, site, "/api/user/self").get("data") or {}
