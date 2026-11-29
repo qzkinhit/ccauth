@@ -22,7 +22,7 @@ import sys
 import time
 from datetime import datetime
 
-VERSION = "1.5.0"
+VERSION = "1.5.1"
 NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
 RESERVED = {"save", "use", "list", "ls", "status", "current", "rm", "remove",
             "help", "version", "path", "gemini", "agy", "official", "codex", "state", "collab"}
@@ -1482,6 +1482,157 @@ class _Prefixed:
         return b"".join(self.head) + self.r.read(*a)
 
 
+# A reply part with only these keys carries nothing the app can use unless its text is non-blank.
+AGY_BARE_PART_KEYS = frozenset(("text", "thought", "thoughtSignature", "thought_signature"))
+# Finish reasons after which a reply without text or a tool call is requested once more.
+# Blocks, safety stops and the token limit reach the app unchanged.
+AGY_RETRY_FINISH = ("", "STOP", "FINISH_REASON_UNSPECIFIED", "MALFORMED_FUNCTION_CALL", "OTHER")
+
+
+def agy_reply_scan(obj):
+    """Classify one streamed event, or a whole reply, of the Gemini API as (kind, finish reason).
+
+    kind is 'content' for visible text, a tool call, media, code, an error object or a shape the
+    bridge does not know; 'final' for a block, a safety stop or the token limit; 'thought' for
+    thought parts without a finish reason; 'tail' for usage, empty text, signatures and a
+    plain finish marker."""
+    if not isinstance(obj, dict) or "error" in obj:
+        return "content", ""
+    if isinstance(obj.get("response"), dict) and "candidates" not in obj:
+        obj = obj["response"]
+    fb = obj.get("promptFeedback")
+    blocked = isinstance(fb, dict) and bool(fb.get("blockReason"))
+    cands = obj.get("candidates")
+    if cands is None:
+        return ("final" if blocked else "tail"), ""
+    if not isinstance(cands, list):
+        return "content", ""
+    finish, thoughts, bare = "", 0, 0
+    for c in cands:
+        if not isinstance(c, dict):
+            return "content", finish
+        finish = finish or str(c.get("finishReason") or "")
+        content = c.get("content")
+        if content is None:
+            continue
+        if not isinstance(content, dict):
+            return "content", finish
+        parts = content.get("parts")
+        if parts is None:
+            continue
+        if not isinstance(parts, list):
+            return "content", finish
+        for p in parts:
+            if not isinstance(p, dict) or set(p) - AGY_BARE_PART_KEYS:
+                return "content", finish
+            if p.get("thought"):
+                thoughts += 1
+            elif str(p.get("text") or "").strip():
+                return "content", finish
+            else:
+                bare += 1
+    if blocked or finish not in AGY_RETRY_FINISH:
+        return "final", finish
+    if thoughts and not bare and not finish:
+        return "thought", finish
+    return "tail", finish
+
+
+def _json_or_missing(text):
+    try:
+        return True, json.loads(text)
+    except ValueError:
+        return False, None
+
+
+class AgySSE:
+    """The JSON events of a streamed reply. A data field may span several lines. A line that
+    never joins into JSON is counted in .dropped. A broken upstream connection ends the events
+    and is kept in .broken instead of being raised."""
+    MAX_PENDING = 32 << 20
+
+    def __init__(self, lines):
+        self.lines = lines
+        self.broken = None
+        self.dropped = 0
+
+    def __iter__(self):
+        import http.client
+        buf = []
+        try:
+            for raw in self.lines:
+                line = raw.decode("utf-8", "replace").strip()
+                if not line:
+                    if buf:
+                        self.dropped += 1
+                        buf = []
+                    continue
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    continue
+                if buf:
+                    ok, obj = _json_or_missing("\n".join(buf + [data]))
+                    if ok:
+                        buf = []
+                        yield obj
+                        continue
+                    ok, obj = _json_or_missing(data)
+                    if ok:
+                        self.dropped += 1
+                        buf = []
+                        yield obj
+                        continue
+                    buf.append(data)
+                    if sum(len(x) for x in buf) > self.MAX_PENDING:
+                        self.dropped += 1
+                        buf = []
+                    continue
+                ok, obj = _json_or_missing(data)
+                if ok:
+                    yield obj
+                else:
+                    buf.append(data)
+        except (OSError, http.client.HTTPException, ValueError) as e:
+            self.broken = e
+        if self.broken is None and agy_cut_short(self.lines):
+            self.broken = ConnectionError("the reply ended before its last chunk")
+        if buf:
+            self.dropped += 1
+
+
+def agy_cut_short(r):
+    """True when a chunked or sized upstream reply ended early. Line reads of a chunked reply
+    in http.client return end of file on a dropped connection instead of raising."""
+    r = getattr(r, "r", r)
+    try:
+        if getattr(r, "chunked", False):
+            return getattr(r, "chunk_left", None) is not None
+        length = getattr(r, "length", None)
+        return isinstance(length, int) and length > 0
+    except Exception:
+        return False
+
+
+def agy_reply_desc(finish, counts, sse):
+    """A short log note on a streamed reply that had no text or tool call."""
+    bits = [f"finish {finish or 'none'}", f"{counts['thought']} thought events",
+            f"{counts['tail']} other events"]
+    if sse.dropped:
+        bits.append(f"{sse.dropped} unreadable")
+    if sse.broken is not None:
+        bits.append("connection dropped: " + repr(sse.broken)[:120])
+    return ", ".join(bits)
+
+
+def agy_body_note(r):
+    """The start of a streamed reply that held no data line, for the log."""
+    head = b"".join(getattr(r, "head", None) or [])[:200]
+    text = " ".join(head.decode("utf-8", "replace").split())
+    return f" (body: {text})" if text else " (no body)"
+
+
 def agy_refresh_models(prov, force=False, timeout=30):
     """Re-read the relay's model list at most every 15 minutes, or now when forced."""
     now = time.time()
@@ -1871,6 +2022,7 @@ def agy_bridge():
             self.account_call(b"")
 
         def do_POST(self):
+            self.streamed = False
             data = self.body()
             op = self.path.split("?")[0].rsplit(":", 1)[-1] if ":" in self.path else ""
             prov = active()
@@ -1883,10 +2035,15 @@ def agy_bridge():
                 if prov and "/models/" in self.path:
                     return self.gemini_api(prov, data)
             except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
                 log("client closed", self.path.split("?")[0])
                 return
             except Exception as e:
                 log("error", self.path.split("?")[0], repr(e))
+                if self.streamed:
+                    # The reply is already streaming: a second response would corrupt it.
+                    self.close_connection = True
+                    return
                 try:
                     return self.error(502, "ccauth bridge: " + str(e))
                 except (BrokenPipeError, ConnectionResetError):
@@ -1911,6 +2068,7 @@ def agy_bridge():
                     self.send_header(k, v)
             self.send_header("Transfer-Encoding", "chunked")
             self.end_headers()
+            self.streamed = True
             while True:
                 chunk = r.read1(65536) if hasattr(r, "read1") else r.read(65536)
                 if not chunk:
@@ -1988,27 +2146,81 @@ def agy_bridge():
                     return _Prefixed(head, r), False
             return _Prefixed(head, r), True
 
-        def stream_back(self, r, wrap):
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Transfer-Encoding", "chunked")
-            self.end_headers()
-            for raw in r:
-                line = raw.decode("utf-8", "replace").strip()
-                if not line.startswith("data:"):
-                    continue
-                try:
-                    obj = json.loads(line[5:].strip())
-                except ValueError:
-                    continue
+        def send_event(self, obj, wrap):
+            if not self.streamed:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                self.streamed = True
+            if isinstance(obj, dict):
                 obj.pop("billing_usage", None)
                 if isinstance(obj.get("usageMetadata"), dict):
                     obj["usageMetadata"].pop("billing_usage", None)
-                out = ("data: " + json.dumps({"response": obj} if wrap else obj)
-                       + "\r\n\r\n").encode()
-                self.wfile.write(b"%x\r\n%s\r\n" % (len(out), out))
-                self.wfile.flush()
+            out = ("data: " + json.dumps({"response": obj} if wrap else obj) + "\r\n\r\n").encode()
+            self.wfile.write(b"%x\r\n%s\r\n" % (len(out), out))
+            self.wfile.flush()
+
+        def forward(self, r, wrap):
+            """Send one streamed reply on. Thought events go out as they arrive. Usage, empty
+            parts and finish markers that come before any text or tool call are held back until
+            one arrives. Returns (delivered, held events, finish reason, counts, reader)."""
+            sse = AgySSE(r)
+            held, finish, delivered = [], "", False
+            counts = {"content": 0, "final": 0, "thought": 0, "tail": 0}
+            for obj in sse:
+                kind, fin = agy_reply_scan(obj)
+                finish = fin or finish
+                counts[kind] += 1
+                if delivered:
+                    self.send_event(obj, wrap)
+                elif kind in ("content", "final"):
+                    for h in held:
+                        self.send_event(h, wrap)
+                    held = []
+                    self.send_event(obj, wrap)
+                    delivered = True
+                elif kind == "thought":
+                    self.send_event(obj, wrap)
+                else:
+                    held.append(obj)
+            return delivered, held, finish, counts, sse
+
+        def stream_back(self, cand, model, op, payload, r, wrap):
+            """Stream a reply to the app. A reply that ends without text or a tool call is
+            requested once more from the same relay and model, and the app gets the second
+            reply. When the second request fails or has no content either, the app gets the
+            first reply's ending, as it would without the retry."""
+            ok, held, finish, counts, last = self.forward(r, wrap)
+            if not ok:
+                log("relay-no-content", model, agy_reply_desc(finish, counts, last) + ", asking again")
+                try:
+                    r2 = self.relay(cand, model, op, payload, True)
+                except Exception as e:
+                    r2 = None
+                    log("relay-retry-failed", model, repr(e)[:300])
+                if r2 is not None and code_of(r2) != 200:
+                    try:
+                        body = r2.read()[:300]
+                    except Exception:
+                        body = b""
+                    log("relay-retry-failed", model, code_of(r2), body)
+                elif r2 is not None:
+                    ok, held2, finish2, counts2, last = self.forward(r2, wrap)
+                    if ok:
+                        held = []
+                        log("relay-recovered", model)
+                    else:
+                        log("relay-no-content", model, agy_reply_desc(finish2, counts2, last) + ", second try")
+                        held = held2 or held
+                for h in held:
+                    self.send_event(h, wrap)
+            if ok and last.broken is not None:
+                log("relay-broken", model, "connection dropped mid-reply:", repr(last.broken)[:200])
+            if not self.streamed:
+                return self.error(503, f"ccauth bridge: {model} returned no usable reply")
             self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
 
         @staticmethod
         def clean(payload):
@@ -2122,7 +2334,7 @@ def agy_bridge():
                         # Some relays answer an overloaded model with 200 and no data.
                         AGY_COOLED[(cand.get("name"), cm)] = time.time() + AGY_COOL_SECONDS
                         alt = other(cand, cm)
-                        log("relay-empty", cm, "sent no data" + (", using " + alt if alt else ""))
+                        log("relay-empty", cm, "sent no data" + agy_body_note(r) + (", using " + alt if alt else ""))
                         if not alt:
                             return self.error(503, f"ccauth bridge: {cm} returned an empty reply")
                         cm = alt
@@ -2130,6 +2342,7 @@ def agy_bridge():
                         if code_of(r) == 200:
                             r, empty = self.peek(r)
                             if empty:
+                                log("relay-empty", cm, "sent no data" + agy_body_note(r))
                                 return self.error(503, f"ccauth bridge: {cm} returned an empty reply")
                 if code_of(r) == 200:
                     if agy_exhausted(cand.get("name")):
@@ -2147,8 +2360,24 @@ def agy_bridge():
                 return self.send(code_of(r), raw)
             if not stream:
                 obj = json.loads(r.read())
+                kind, fin = agy_reply_scan(obj)
+                if kind in ("thought", "tail"):
+                    log("relay-no-content", cm, f"finish {fin or 'none'}, asking again")
+                    try:
+                        r2 = self.relay(cand, cm, op, payload, False)
+                        obj2 = json.loads(r2.read()) if code_of(r2) == 200 else None
+                        if obj2 is None:
+                            log("relay-retry-failed", cm, code_of(r2))
+                    except Exception as e:
+                        obj2 = None
+                        log("relay-retry-failed", cm, repr(e)[:300])
+                    if obj2 is not None and agy_reply_scan(obj2)[0] in ("content", "final"):
+                        obj = obj2
+                        log("relay-recovered", cm)
+                    elif obj2 is not None:
+                        log("relay-no-content", cm, "second try")
                 return self.send(200, json.dumps({"response": obj} if wrap else obj).encode())
-            self.stream_back(r, wrap)
+            self.stream_back(cand, cm, op, payload, r, wrap)
 
         # Desktop app path: Cloud Code envelope -> plain Gemini API.
         def cloudcode_gen(self, prov, op, data):
@@ -2453,11 +2682,16 @@ with sync_playwright() as p:
     ready = False
     for _ in range(60):
         try:
-            ready = pg.evaluate("() => !!document.body && document.body.innerText.trim().startsWith('{')")
+            text = pg.evaluate("() => document.body ? document.body.innerText.trim() : ''")
         except Exception:
-            ready = False
+            text = ""
+        ready = text.startswith("{")
         if ready:
             break
+        if "http_ratelimit" in text or "you have been blocked" in text.lower():
+            out({"error": "the site is rate-limiting this network (CDN http_ratelimit); try again later"})
+            ctx.close()
+            sys.exit(1)
         time.sleep(1)
     if not ready:
         out({"error": "the browser check did not finish within 60 s"})
@@ -2552,13 +2786,21 @@ class AgyBrowser:
         self.close()
 
 
-def agy_browser_call(br, site, path, method="GET"):
-    """A NewAPI request from the browser page with the saved login session."""
-    code, text = br.fetch(path, method, {"Content-Type": "application/json",
-                                         "New-Api-User": str(site.get("user_id", ""))})
+def agy_browser_call(br, site, path, method="GET", body=None):
+    """A NewAPI request from the browser page, with the login token from agy_browser_login when there is one,
+    otherwise with the session cookie saved in the profile."""
+    headers = {"Content-Type": "application/json", "New-Api-User": str(site.get("user_id", ""))}
+    if site.get("_bearer"):
+        headers["Authorization"] = "Bearer " + site["_bearer"]
+    elif site.get("access_token"):
+        headers["Authorization"] = site["access_token"]
+    code, text = br.fetch(path, method, headers, body)
     try:
         d = json.loads(text) if text.strip() else {}
     except ValueError:
+        if "http_ratelimit" in text or "you have been blocked" in text.lower():
+            raise RuntimeError(tt("the site is rate-limiting this network; try again later",
+                                  "站点在限流这个网络，稍后再试"))
         raise RuntimeError(tt("unexpected non-JSON reply", "站点返回了非 JSON 内容") + f" (HTTP {code})")
     if code == 401:
         raise RuntimeError(tt(f"the login has expired ({d.get('message') or 'HTTP 401'}); log in again with: "
@@ -2566,6 +2808,27 @@ def agy_browser_call(br, site, path, method="GET"):
                               f"登录已过期（{d.get('message') or 'HTTP 401'}），重新登录："
                               f"ccauth agy site {site.get('name')} {site.get('url')} --browser"))
     return d
+
+
+def agy_browser_login(br, site):
+    """Password login from the browser page (NewAPI v1.0: a short-lived token, plus cookies the page keeps)."""
+    code, text = br.fetch("/api/user/login", "POST", {"Content-Type": "application/json"},
+                          {"username": site["username"], "password": site["password"]})
+    try:
+        r = json.loads(text) if text.strip() else {}
+    except ValueError:
+        if "http_ratelimit" in text or "you have been blocked" in text.lower():
+            raise RuntimeError(tt("the site is rate-limiting this network; try again later",
+                                  "站点在限流这个网络，稍后再试"))
+        raise RuntimeError(tt("login returned a non-JSON reply", "登录返回了非 JSON 内容") + f" (HTTP {code})")
+    d = r.get("data") or {}
+    if not r.get("success"):
+        raise RuntimeError(tt("login failed: ", "登录失败：") + str(r.get("message") or f"HTTP {code}"))
+    user = d.get("user") or d if isinstance(d, dict) else {}
+    if isinstance(user, dict) and user.get("id"):
+        site["user_id"] = str(user["id"])
+    if isinstance(d, dict) and d.get("access_token"):
+        site["_bearer"] = d["access_token"]
 
 
 def agy_browser_checkin(name):
@@ -2577,6 +2840,9 @@ def agy_browser_checkin(name):
     site = _read_json(path_, {}) or {}
     per = 500000.0
     with AgyBrowser(site["url"], site.get("profile") or agy_browser_profile(name)) as br:
+        if site.get("username") and site.get("password"):
+            agy_browser_login(br, site)
+
         def quota():
             me = agy_browser_call(br, site, "/api/user/self").get("data") or {}
             return me.get("quota") / per if isinstance(me.get("quota"), (int, float)) else None
@@ -2664,6 +2930,27 @@ def _browser_logged_in(url, profile, uid_hint=None):
             return uid if code == 200 and (json.loads(text or "{}") or {}).get("success") else None
     except Exception:  # noqa: BLE001
         return None
+
+
+def acmd_site_browser_password(name, url, user, token=None):
+    """A browser check-in site that logs in with a password on every run, so no saved session can expire."""
+    import getpass
+    if not NAME_RE.match(name):
+        die("bad_name", name=name)
+    if not url.startswith("http"):
+        url = "https://" + url
+    pw = os.environ.get("CCAUTH_PASSWORD") or (getpass.getpass(tt(f"Password for {user}: ", f"{user} 的密码："))
+                                               if sys.stdin.isatty() else sys.stdin.readline().rstrip("\n"))
+    path_ = os.path.join(agy_sites_dir(), name + ".json")
+    site = _read_json(path_, {}) or {}
+    site.update({"name": name, "url": url.rstrip("/"), "mode": "browser", "username": user, "password": pw,
+                 "profile": site.get("profile") or agy_browser_profile(name)})
+    if token:
+        site["access_token"] = token
+    os.makedirs(agy_sites_dir(), exist_ok=True)
+    _write_private(path_, json.dumps(site, indent=2))
+    print(tt(f"Saved {name} ({url}); each check-in logs in as {user} in a headless browser.",
+             f"已保存 {name}（{url}），每次签到都在无界面浏览器里用 {user} 登录"))
 
 
 def acmd_site_browser(name, url, state=None):
@@ -3581,6 +3868,14 @@ def agy_main(argv):
         if len(rest) != 2:
             die("needs_arg", cmd="agy login <name> <username>")
         acmd_login(rest[0], rest[1])
+    elif cmd == "site" and "--browser" in rest and "--user" in rest:
+        args = [a for a in rest if a != "--browser"]
+        user, token = _opt(args, "--user"), _opt(args, "--token")
+        args = [a for i, a in enumerate(args)
+                if a not in ("--user", "--token") and (i == 0 or args[i - 1] not in ("--user", "--token"))]
+        if len(args) != 2 or not user:
+            die("needs_arg", cmd="agy site <name> <url> --browser --user <username> [--token <access token>]")
+        acmd_site_browser_password(args[0], args[1], user, token)
     elif cmd == "site" and "--browser" in rest:
         args = [a for a in rest if a != "--browser"]
         state = None
