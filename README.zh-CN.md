@@ -236,6 +236,8 @@ ccauth agy checkin --uninstall        # 取消自动签到
 
 有些 NewAPI 站点的 `/api` 前面有阿里云的 JavaScript 浏览器校验，普通请求只能拿到校验页。`ccauth agy site <名字> <地址> --browser` 添加这类站点：ccauth 为它建一个独立的 Chrome 配置目录（`~/.ccauth/agy/browser/<名字>`），弹出 Chrome 窗口打开站点登录页，可以用 LinuxDO 等第三方登录，检测到登录 cookie 后窗口自动关闭。之后签到在后台用同一目录启动无界面 Chrome，由浏览器自己完成校验，再从页面里调用签到接口，不需要站点密码。首次使用会把 Playwright 装进 `~/.ccauth/browser-venv`，浏览器用本机已装的 Chrome 或 Edge。签到接口回复带消息表示发放了额度；回复为空表示现在没有可领的额度，例如今天已经在网页上领过（站点控制台每次打开都会自动签到），这时记为暂无可领，下次定时运行再试。上次签到满 24 小时的时刻在 30 分钟内时，本次运行等到那一刻再签。登录会话约 30 天后过期，过期后签到报登录已过期，重新运行同一条命令登录即可。
 
+站点支持账号密码登录时，可以改用 `ccauth agy site <名字> <地址> --browser --user <用户名> [--token <访问令牌>]` 保存账号，密码从提示输入或 `CCAUTH_PASSWORD` 读取。每次签到先用访问令牌，没有令牌或令牌被拒时在无界面 Chrome 页面里用账号密码登录，因此不会因为会话过期而失败。站点提供 NewAPI 的签到接口 `/api/user/checkin` 时用它签到并记录当天领取的额度，没有这个接口时沿用 `/api/user/sign_in`。站点的 CDN 限流时签到报站点限流，等一段时间再试即可。
+
 第三方模式目前只支持 macOS。
 
 ### 余额
@@ -243,6 +245,8 @@ ccauth agy checkin --uninstall        # 取消自动签到
 `ccauth agy status` 与 `ccauth agy quota` 实时查询各中转站 key 的余额，不调用模型。不限额的 key 显示累计用量，账户余额只能在网页上看。签到站点（如 Agent Router）用保存的访问令牌查询账户余额。Sub2API 站点（如 chatflow）在添加时自动识别，用邮箱和密码登录，按站点给出的重置时间签到并读取余额，10 分钟内重复查询用缓存，避免触发站点的人机验证。
 
 中转站对某个模型回「负载已经达到上限」或流式回复为空时，本地桥改用同一中转站的其他模型，并在 3 分钟内跳过该模型。
+
+流式回复没有正文也没有工具调用就结束时（例如只有思考），本地桥用同一中转站和同一模型再请求一次，把第二次的回复交给 Antigravity，思考内容仍然实时显示。第二次请求失败或仍然没有内容时，Antigravity 收到第一次的原始回复。每次重试多算一次调用。`bridge.log` 把这几种情况记为 `relay-no-content`、`relay-recovered` 和 `relay-retry-failed`，连接中断导致回复被截断时记为 `relay-broken`。
 
 ## Codex：主代理用 Gemini，子代理用 CC Switch 的服务商
 

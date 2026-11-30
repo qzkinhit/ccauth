@@ -236,6 +236,8 @@ Some classic NewAPI sites have no check-in button and grant the bonus on the fir
 
 Some NewAPI sites put `/api` behind an Aliyun JavaScript browser check, so a plain request only gets the check page. Add them with `ccauth agy site <name> <url> --browser`: ccauth creates a Chrome profile for the site (`~/.ccauth/agy/browser/<name>`) and opens the site's login page in a Chrome window, where a third-party login such as LinuxDO works; the window closes once the login cookie appears. Check-ins then start a headless Chrome on the same profile, let the browser pass the check, and call the check-in endpoint from the page, with no site password. The first use installs Playwright into `~/.ccauth/browser-venv` and drives the installed Chrome or Edge. A reply with a message means a bonus was granted; an empty reply means none is due now, for example because the site's console already checked in when you opened it today, and the run is recorded as nothing due and tried again at the next scheduled time. When the 24-hour mark since the last check-in is less than 30 minutes away, the run waits for it. The login session expires after about 30 days; check-ins then report an expired login, and running the same command again logs in.
 
+When the site accepts a username and password, `ccauth agy site <name> <url> --browser --user <username> [--token <access token>]` saves the account instead, reading the password from a prompt or `CCAUTH_PASSWORD`. Each check-in uses the access token first and, without one or when it is refused, logs in with the password from the headless Chrome page, so an expired session no longer stops it. Sites with NewAPI's `/api/user/checkin` endpoint are checked in through it, which also records the amount granted that day; other sites keep using `/api/user/sign_in`. When the site's CDN rate-limits the network, the check-in reports it, and a later run succeeds.
+
 Third-party mode is implemented for macOS only.
 
 ### Balances
@@ -243,6 +245,8 @@ Third-party mode is implemented for macOS only.
 `ccauth agy status` and `ccauth agy quota` query each relay key's balance live without calling a model. An unlimited key shows its total usage; the account balance is only on the website. Check-in sites such as Agent Router are queried with the saved access token. Sub2API sites such as chatflow are recognised when added, log in with email and password, check in by the reset time the site reports, and report their balance from the same page, and repeat queries within 10 minutes use the cached value so the site does not ask for a captcha.
 
 When a relay answers a model with "load limit reached" or an empty stream, the bridge switches to another model on the same relay and skips that model for three minutes.
+
+When a streamed reply ends without text or a tool call, for example after thinking only, the bridge asks the same relay and model once more and passes on the second reply. Thinking still appears as it arrives. If the second request fails or has no content either, Antigravity gets the first reply unchanged. Each retry is one more billed call. `bridge.log` records these cases as `relay-no-content`, `relay-recovered` and `relay-retry-failed`, and a reply cut off by a dropped connection as `relay-broken`.
 
 ## Codex: Gemini main agent, CC Switch subagents
 
