@@ -2837,6 +2837,27 @@ def agy_browser_login(br, site):
         site["_bearer"] = d["access_token"]
 
 
+def _browser_standard_checkin(br, site, st, per, quota):
+    """GET /api/user/checkin reports today's state; POST claims it. Returns (status, awarded, balance, None)."""
+    today = datetime.now().strftime("%Y-%m-%d")
+
+    def awarded(stats):
+        for rec in stats.get("records") or []:
+            if rec.get("checkin_date") == today:
+                return (rec.get("quota_awarded") or 0) / per
+        return None
+
+    stats = (st.get("data") or {}).get("stats") or {}
+    if stats.get("checked_in_today"):
+        return "already", awarded(stats), quota(), None
+    r = agy_browser_call(br, site, "/api/user/checkin", "POST", {})
+    if not r.get("success") and "already" not in str(r.get("message") or "").lower() \
+            and "已签到" not in str(r.get("message") or ""):
+        raise RuntimeError(str(r.get("message") or tt("check-in failed", "签到失败")))
+    stats = ((agy_browser_call(br, site, "/api/user/checkin").get("data") or {}).get("stats") or {})
+    return "done", awarded(stats), quota(), None
+
+
 def agy_browser_checkin(name):
     """NewAPI sites whose /api sits behind a browser check. The site's console calls
     POST /api/user/sign_in on every load: a reply with a message means a bonus was granted, an empty
@@ -2852,6 +2873,17 @@ def agy_browser_checkin(name):
         def quota():
             me = agy_browser_call(br, site, "/api/user/self").get("data") or {}
             return me.get("quota") / per if isinstance(me.get("quota"), (int, float)) else None
+
+        # NewAPI v1.0 sites have a check-in endpoint of their own; older AnyRouter used /api/user/sign_in.
+        st = agy_browser_call(br, site, "/api/user/checkin")
+        if st.get("success") and (st.get("data") or {}).get("enabled"):
+            result = _browser_standard_checkin(br, site, st, per, quota)
+            if site.get("user_id"):
+                saved = _read_json(path_, {}) or {}
+                if saved.get("user_id") != site["user_id"]:
+                    saved["user_id"] = site["user_id"]
+                    _write_private(path_, json.dumps(saved, indent=2))
+            return result
 
         before = quota()
         for attempt in range(2):
