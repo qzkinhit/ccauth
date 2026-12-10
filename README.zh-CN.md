@@ -1,348 +1,276 @@
 # ccauth
 
-一条命令在多个 Claude Code 账号之间切换，不用每次都跑 `/login`。也管理 Gemini CLI 账号、Antigravity 的第三方中转、Codex 的模型分流与公益站每日签到，并附带一个 macOS 软件。
+简体中文 | [English](README.en.md)
 
-[English](README.md)
+面向 AI 编程与科研工作流的中转站账号统一管理、模型真实可用性检测、多站故障转移分流、六角色多模型协作与调用监控工作台，同时完整支持 Claude Code、Antigravity（反重力）、Codex 与 Gemini CLI 的官方多账号免重新登录切换。
 
-```console
-$ ccauth list
-  work         alice@example.com          保存于 2026-09-05T20:08:53+08:00
-* personal     bob@example.com            保存于 2026-09-05T20:06:46+08:00
+提供原生 macOS 桌面应用（Apple Silicon 与 Intel 通用包）、Windows 桌面客户端以及零第三方依赖的单文件 Python 命令行工具。
 
-$ ccauth work
-（已把当前登录态回存到 personal）
-已切换到账号 work -> alice@example.com
-  access token 还剩 7.8 小时
-```
+![中转站管理与签到](docs/screenshots/stations.png)
 
 ## 解决什么问题
 
-Claude Code 同一时刻只保存一份凭据。登录第二个账号会覆盖第一个，所以同时有工作账号和个人账号的人，每天要重复跑 `/login` 并在浏览器里重新授权好几次。
+重度使用 Claude Code、Antigravity 与 Codex 时，日常工作流通常会同时接入多个官方账号与一批公益站或第三方中转站（NewAPI、OneAPI、Sub2API 等）。实际使用中往往会遇到以下痛点：
 
-凭据本身只是两份状态。`ccauth` 把这两份存成一个命名 profile，需要时整体写回。其余东西全部共用，包括 settings、skills、agents、MCP 服务、memory 和会话历史。
+1. **列表有模型不等于真能用**：许多中转站的 `/v1/models` 列出了 `gpt-6.2-sol`、`gpt-6.2-astra` 或 `gemini-4-neon`，实际调用却返回“无可用渠道”“上游负载饱和”或只开放了特定原生接口，反重力与 Codex 列表里塞满失效站点后极难维护。
+2. **多站点签到、查余额与防封号巡检琐碎**：不同公益站分属站内按钮签到、登录即签到、阿里云滑块/JS 浏览器校验签到、Sub2API 签到等不同机制，且频繁用脚本发 `ping` 极易触发风控封号。
+3. **单一客户端难以跨渠道分流与故障转移**：Codex 默认把主代理与全部子代理发往同一上游；反重力桌面版默认不支持直接填入第三方 API Key 或按“工具步骤 / 写作步骤”拆分模型省费。
+4. **多模型科研与工程协同缺少闭环调度**：需要主决策模型把控核心代码与论文正文，同时让擅长创意审读的 Gemini、擅长批量跑数执行的 Codex `sol`、擅长严苛挑刺审查数学证明的 `astra` 以及可编辑学术插图流水线各司其职。
 
-## 安装
+`ccauth` 将上述链路收拢进一套本地状态库（`~/.ccauth`，权限 `700`/`600`）与六个可视化工作栏，界面上的每一次点击均直接驱动底层 `ccauth` 命令，图形端与命令行状态完全同源。
+
+---
+
+## 六栏工作台总览
+
+### 1. 中转站管理与签到（统一账号池与真实模型检测）
+
+所有第三方中转站与公益站在第五栏集中维护，遵循“一账号对应一 Key”设计：
+
+- **余额最后一次有效值持久化**：实时拉取各站剩余额度与累计已用额度；即使某站临时断连或 TLS 握手失败，界面也会保留上一次查询到的有效余额并标注刷新状态，不会丢失账面记录。
+- **五种签到模式与定时巡检**：支持仅 API Key、NewAPI 站内按钮签到、老版登录即签到、无头 Chrome 过盾签到与 Sub2API 签到，可由系统定时任务每天自动完成签到与每日一次巡检。
+- **LeetCode Hot 100 编程题实测与防封号保护**：拒绝容易触发风控的空白 `ping`，改用 Hot 100 经典算法题测试模型真实代码生成能力；内置每日 1 至 2 次防封号频控提示，支持多选勾选批量检测，且单点某站「测模型」时其余站点按钮绝不置灰，可随时继续点击加入检测队列。
+
+### 2. Codex 管理（官方账号 + 多级优先级故障转移路由）
+
+![Codex 管理与多级故障转移分流](docs/screenshots/codex.png)
+
+- **官方 OAuth 与第三方分流随时切换**：既可保存多个 OpenAI 官方登录态一键切回官方直连，也可开启本地分流服务（`127.0.0.1:18766`，同时支持 macOS 与 Windows）。
+- **一键同步可用站点与模型**：点击「一键同步可用站点与模型」，自动从签到栏最新实测记录中提取真实能跑 `gpt-6.1-sol`、`gpt-6.2-sol`、`gpt-6-astra`、`gpt-6.2-astra` 的站点生成多级故障转移路由，并将失效站点从本栏移除（原账号与 Key 仍保留在签到栏）。
+- **会话黏性负载均衡与子代理强度接管**：同一级配置多个站点时按会话 ID 哈希分配（兼顾负载均衡与中转站 Prompt Cache 命中），单站遇 429/503 自动切换同级或下一级候选站；可独立指定派出的子代理模型与 `reasoning.effort` 思考强度（如 `max`）。
+
+### 3. 反重力 Antigravity（官方账号 + 本地桥接与省调用路由）
+
+![反重力官方与第三方中转管理](docs/screenshots/agy.png)
+
+- **Google 官方多账号与第三方中转隔离切换**：保存多份 Antigravity 官方 Google 登录态；切至第三方中转时，本地桥（`127.0.0.1:18765`）接管生成请求并隔离 Google OAuth 令牌、项目号与 `installation_id`，绝不向第三方站点泄露官方身份。
+- **一键同步可用 Gemini 站点**：自动同步实测支持原生 `/v1beta/` 或兼容接口的 Gemini 模型（如 `gemini-4-neon1`、`gemini-4-neon`、`gemini-4-carbon`），自动清理当前无可用 Gemini 渠道的失效站点。
+- **按轮次分流省调用**：支持为工具返回步骤（`cheap`）与长文撰写步骤（`writer`）分别指定模型，并可附加合并工具调用的省费提示词（`hint`）与多 Key 额度耗尽自动切换（`fallback`）。
+
+### 4. 六角色多模型协作模式（支持直连反重力官方 Google 账号）
+
+![六角色多模型协作模式](docs/screenshots/collab.png)
+
+- **主决策模型三选一**：支持指定 Claude（默认）、反重力 Antigravity 或 Codex 作为主决策模型，统管核心路线、核心算法代码与论文正文执笔。
+- **直接选用反重力官方 Google 账号**：Gemini 创意与审读侧不仅支持已配置的公益站，还可直接选择「反重力官方 Google 账号（当前登录或任意已保存官方账号）」。即使第一栏反重力当前切在第三方中转模式，协作代理也能独立走官方通道调用 `gemini-4-neon-high` / `gemini-4-neon-xhigh` / `gemini-4-carbon-high`，零第三方额度消耗。
+- **模型下拉框实时联动实测状态**：所有角色的候选模型列表均根据第一栏反重力与第二栏 Codex 的配置及实测可用性动态生成，并在下拉项旁直接标注可用站点。
+
+### 5. 统一调用日志监控（严格排除 Claude 官方账号）
+
+![统一调用日志监控](docs/screenshots/calllog.png)
+
+- **三路日志统一观测**：汇总反重力本地桥、Codex 本地分流器以及协作模式子代理的全部调用记录，直观展示请求模型到实际模型的映射、多站故障转移尝试链、首字耗时、总耗时、输入输出 Token、提问内容与回复摘要。
+- **严守安全红线**：`ccauth` 绝不代理、拦截或监控任何 Claude Code 官方账号流量，彻底规避官方账号风控隐患。
+
+### 6. 配置一键导出与导入
+
+窗口右上角工具栏与命令行均提供配置导入导出功能。导出时可勾选是否包含中转站 API Key（分享给朋友用同一批公益站时勾选，公开分享路由与协作模板时可取消勾选一键脱敏），默认不导出个人官方 OAuth 登录态与站点签到密码。
+
+---
+
+## 下载与安装
+
+### 桌面客户端下载
+
+前往 [GitHub Releases](https://github.com/qzkinhit/ccauth/releases/latest) 下载对应系统的编译包：
+
+- **macOS（macOS 14+，Apple Silicon 与 Intel 通用）**：下载 `ccauth-macos-universal.zip`，解压后将 `ccauth.app` 拖入 `/Applications`（应用程序）即可运行。应用内置了 `ccauth` 脚本，若本机已安装 `~/.local/bin/ccauth` 则优先调用本机版本。
+- **Windows（64 位免安装）**：下载 `ccauth-windows-x64.zip`，解压后保持 `ccauth-gui.exe` 与 `ccauth.exe` 在同一文件夹内，双击 `ccauth-gui.exe` 即可打开六栏图形界面。
+
+### 命令行一键安装（macOS / Linux）
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/qzkinhit/ccauth/main/install.sh | sh
 ```
 
-或者手动装。
+或手动下载单文件脚本（仅依赖 Python 3.8+ 标准库，不引入任何第三方 pip 依赖）：
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/qzkinhit/ccauth/main/ccauth -o ~/.local/bin/ccauth
 chmod +x ~/.local/bin/ccauth
-```
-
-依赖只有 Python 3.8 或更高版本，以及 Claude Code 本身，不引入任何第三方库。如果 `~/.local/bin` 不在 `PATH` 里，加进去。
-
-```sh
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-## 首次配置
-
-第一步，保存现在已经登录的账号。
-
-```sh
-ccauth save work
-```
-
-第二步，登录另一个账号。
-
-```sh
-claude
-# 在 claude 里执行
-/login
-# 走完浏览器授权，然后退出 claude
-```
-
-第三步，把它也保存下来。
-
-```sh
-ccauth save personal
-```
-
-两个账号都存好了。之后切换只需要一条命令。
-
-## 用法
-
-```
-ccauth save <名字> [--force]   把当前登录的账号存成一个 profile
-ccauth use <名字>              切换到该账号，简写 ccauth <名字>
-ccauth list                    列出已保存的账号，* 标记当前
-ccauth status                  显示当前账号
-ccauth rm <名字>               删除一个 profile
-ccauth path                    显示凭据与 profile 的存放位置
-ccauth version                 打印版本号
-```
-
-不带参数的 `ccauth` 等同于 `ccauth status`。直接给一个名字等同于 `ccauth use <名字>`，所以 `ccauth work` 就是切到 `work`。
-
-**切完要重启 `claude`。** 已经在运行的会话仍然使用它启动时的账号，退出时还可能把旧身份写回配置文件。`ccauth` 检测到 `claude` 仍在运行时会打印提示。
-
-## 原理
-
-Claude Code 把账号信息放在两个地方。
-
-| | macOS | Linux |
-|---|---|---|
-| 凭据 | 登录钥匙串，通用密码条目 `Claude Code-credentials` | `~/.claude/.credentials.json` |
-| 身份 | `~/.claude.json` 的 `oauthAccount` 字段 | 同左 |
-
-凭据是一个小 JSON 对象。
-
-```json
-{"claudeAiOauth": {"accessToken": "...", "refreshToken": "...",
-  "expiresAt": 1788637711000, "refreshTokenExpiresAt": 1791229711000,
-  "scopes": ["user:inference", "user:profile"],
-  "subscriptionType": "pro", "rateLimitTier": "default_claude_ai"}}
-```
-
-`ccauth save` 把这两份一起复制到 `~/.ccauth/<名字>.json`。`ccauth use` 把它们写回去，然后删掉配置文件里缓存上一个账号订阅额度和模型权限的那批键，下次启动 `claude` 会按新账号重新拉取。
-
-有三个实现细节值得知道。
-
-1. **切走之前会刷新旧 profile。** access token 大约每 8 小时轮换一次。切换前 `ccauth` 会把当前这份活凭据写回它所属的 profile，所以几周没用过的 profile 里仍然是可用的 refresh token。refresh token 的有效期大约 30 天，所以一个月内切回去的 profile 能自行续期，不需要重新登录。
-2. **token 不会出现在 `argv` 里。** macOS 上写钥匙串通过 `security -i` 的标准输入完成，`ps` 看不到 token。
-3. **每次写配置文件前都会备份**，备份路径是 `~/.ccauth/claude.json.bak`。
-
-`ccauth` 还复现了 CLI 自己的钥匙串条目名推导规则。设置了 `CLAUDE_CONFIG_DIR` 时，条目名会附加 `sha256(CLAUDE_CONFIG_DIR)` 的前 8 位十六进制。所以在隔离的配置目录下 `ccauth` 同样可用，见下一节。
-
-## 让两个账号同时在线
-
-`ccauth` 切换的是全局账号，这对大多数场景够用。如果需要两个账号在两个终端里同时在线，Claude Code 本身通过 `CLAUDE_CONFIG_DIR` 直接支持。
-
-```sh
-CLAUDE_CONFIG_DIR=~/.claude-work claude
-```
-
-这个目录会有自己的一份凭据和自己的钥匙串条目。代价是 settings、skills、agents、MCP 服务和会话历史也一并分家。可以用软链接把需要共用的部分链回去。
-
-```sh
-mkdir -p ~/.claude-work
-for f in settings.json skills agents commands output-styles CLAUDE.md; do
-  ln -sfn ~/.claude/"$f" ~/.claude-work/"$f"
-done
-```
-
-`ccauth` 在这种目录下也能工作。带上同样的 `CLAUDE_CONFIG_DIR` 运行，它会指向那个目录对应的凭据存储。
-
-## Gemini CLI
-
-`ccauth` 同样支持为 [Gemini CLI](https://github.com/google-gemini/gemini-cli) 切换多个 Google 账号，只需加上 `gemini` 子命令（原有的 Claude Code 命令和逻辑完全不变）：
-
-```sh
-ccauth gemini save work            # 保存当前登录的 Gemini 账号
-# 在 gemini 里切换账号（运行 /auth 登录）后：
-ccauth gemini save personal
-
-ccauth gemini work                 # 一键切回 work
-ccauth gemini list                 # 列出已保存的 Gemini 账号
-ccauth gemini status               # 显示当前 Gemini 账号
-ccauth gemini rm personal          # 删除一个 Gemini profile
-ccauth gemini path                 # 显示 Gemini 凭据与 profile 路径
-```
-
-Gemini 的 profile 单独保存在 `~/.ccauth/gemini/<名字>.json`（权限 `600`），和 Claude Code 的 profile 互不冲突，可以用相同的名字（比如 `work`、`personal`）。脚本会自动处理 `~/.gemini/oauth_creds.json`、`~/.gemini/google_accounts.json` 以及 macOS 钥匙串条目（`gemini-cli-oauth` / `main-account`），并在切走前自动回存当前活跃凭据。
-
-如果想要更短的命令，可以建一个 `gauth` 软链接：
-
-```sh
-ln -s ~/.local/bin/ccauth ~/.local/bin/gauth
-gauth work
-```
-
-## Antigravity
-
-`ccauth agy` 让 Antigravity（命令行 `agy` 与桌面版）在官方 Google 登录和第三方 Gemini 兼容中转站之间切换。
-
-```sh
-ccauth agy save work                             # 把当前登录的 Google 账号存为 work
-ccauth agy accounts                              # 列出已保存的官方账号
-ccauth agy use official work                     # 切回官方并换成 work 账号
-ccauth agy models                                # 立即更新中转站的可用模型（后台每 15 分钟也会更新）
-ccauth agy add relay --url https://relay.example.com --key sk-xxxx
-ccauth agy use relay                             # 切到中转站
-ccauth agy use official                          # 切回官方登录
-ccauth agy list                                  # * 标记当前模式
-ccauth agy status
-ccauth agy rm relay
-```
-
-`add` 会请求中转站的 `/v1/models`，记下所有 `gemini` 开头的模型。中转站的模型名带固定的思考档位后缀（如 `gemini-4-argon-high`）时，本地桥会把 Antigravity 请求的模型名（如 `gemini-4-argon-low`）映射到同一系列里可用的那一个。也可以用 `--models a,b` 手动指定列表，用 `--default` 指定兜底模型。
-
-切换后要重启 `agy` 与桌面版。已经打开的终端先执行 `exec $SHELL`。
-
-### 第三方模式做了什么
-
-| 部分 | 做法 |
-|---|---|
-| `agy` | 设置文件写入 `modelProvider: "gemini"`，shell 里的 `agy` 函数带上本地桥地址启动，`agy` 进入 API key 模式，不使用 Google 登录 |
-| 桌面版 | 桌面版没有 API key 模式。`launchctl setenv CLOUD_CODE_URL` 把它的后端地址指向本地桥 |
-| 本地桥 | 一个常驻在 `127.0.0.1:18765` 的 LaunchAgent。生成请求转给中转站，账号类请求（模型列表、配额等）用本地缓存应答 |
-| installation_id | 每个中转站使用自己的一份，切回官方时恢复原值 |
-| 官方登录态 | 不删除。第一次切走时自动备份钥匙串条目，切回时若条目缺失则用备份恢复 |
-
-发给中转站的只有对话内容、生成参数和中转站自己的 key。Google 的 OAuth token、项目号和 installation_id 不会发给中转站。生成请求也不会发给 Google。本地缓存中没有的账号类请求会原样转发给 Google 一次并写入缓存，之后不再转发。
-
-桌面版的模型列表在第三方模式下会被改写。中转站提供 Carbon 时解除 Carbon 的锁定，配额显示为满，中转站不提供的 Claude 与 GPT 模型不显示。
-
-### 按次计费的中转站怎么省调用
-
-Agent 每调用一次工具（读文件、跑命令），都要把工具结果发回模型再请求一次，所以一个问题通常会产生多次请求。按次计费时，可以用下面两个开关。
-
-```sh
-ccauth agy cheap relay gemini-4-hydrogen-xhigh   # 带工具结果的步骤改用便宜模型
-ccauth agy hint relay on                         # 在系统提示末尾追加省调用提示词
-ccauth agy cheap relay off                       # 关闭
-ccauth agy hint relay off
-```
-
-`cheap` 开启后，本地桥按最后一条消息区分请求。最后一条是你的提问时用你选的模型，最后一条是工具结果时用便宜模型。所以每个问题的第一次调用（决定怎么做）仍由强模型完成，后续执行步骤由便宜模型完成。问题以 `@h` 开头时，这个问题的全部调用都用便宜模型，适合简单任务。以 `@m` 开头时全部调用都用所选模型。`ccauth agy writing relay on` 会让含写作类关键词（润色、改写、论文、.tex 等）的问题全程用所选模型，默认关闭。
-
-`hint` 开启后，本地桥要求模型把互不依赖的工具调用合并到同一轮，路径已知时直接读取，先完成全部调研再一次写完，信息足够时直接回答。也可以把自定义文本作为第三个参数传入。
-
-`ccauth agy writer relay gemini-4-argon-high` 开启写作模型。本地桥在系统提示里说明分工：模型在下一步要动笔写文档、报告、讲稿或长篇回答时，在回复开头写 `【写作】`，写作期间每轮保留这个标记，写完去掉。本地桥看到上一轮回复带有标记，就把这一步交给写作模型，其余工具步骤仍用便宜模型。第一次调用的主模型在计划里写明哪些步骤是写作。模型漏写标记时，这一步按普通工具步骤处理，不会额外发起调用。
-
-Antigravity 只把用户输入的内容包在 `<USER_REQUEST>` 标签里。后台命令结束等应用自己插入的消息没有这个标签，本地桥把它们当作工具步骤，不当作新的提问。
-
-两个模型的历史里带有思维签名。中转站因为签名拒绝请求时，本地桥把签名替换为 Gemini 文档给出的跳过校验值后重试一次。countTokens 请求在本地估算，不发给中转站。
-
-### 多个 key 自动切换
-
-```sh
-ccauth agy fallback relay relay2     # relay 的 key 用完或失效时改用 relay2
-ccauth agy fallback relay2 relay     # 反过来也设上，两个 key 互为备用
-ccauth agy fallback relay off        # 关闭
-```
-
-中转站以额度用完、余额不足、key 过期或无效拒绝请求时，本地桥用备用 key 重发同一个请求，并把用完的 key 标记到当天零点。标记期间的请求直接从备用 key 开始，不再先试用完的那个。零点后标记解除，按每天刷新额度的中转站正好恢复。中转站上游号池冷却（报错含 cooling down 或无可用渠道）不触发切换，因为同一站点换 key 也会失败。手动切换仍用 `ccauth agy use <名字>`。`ccauth agy status` 末尾和 `ccauth agy quota` 都会列出每个 key 所属账户的剩余额度与已用额度，查询走中转站的令牌用量接口，不消耗模型调用。
-
-### 每日签到
-
-开启签到功能的 NewAPI 中转站（v1.0 版，登录后用短期令牌加 30 天刷新凭证）可以自动签到。
-
-```sh
-ccauth agy login relay 用户名          # 登录 key 所属的账户，提示输入密码
-ccauth agy checkin                    # 立即为所有已登录账户签到，已签过的跳过
-ccauth agy checkin --install          # 每天 00:10、12:10 及开机登录时自动签到
-ccauth agy checkin --uninstall        # 取消自动签到
-```
-
-平时用刷新凭证换取短期令牌，刷新凭证在登录 30 天后过期，届时用保存的密码自动重新登录。密码与凭证保存在 `~/.ccauth/agy/providers/<名字>.json`，权限 600。一天内多次运行只会签到一次，当天已成功的账户不再发请求，同一站点的多个账户之间间隔 30 到 60 秒。结果写入 `~/.ccauth/agy/checkin.log`，`ccauth agy status` 显示每个账户今天是否已签到和领取的额度。站点开启人机验证时无法自动签到。
-
-有些老版 NewAPI 站点不提供签到按钮，而是在每天第一次登录时发放额度。`ccauth agy site <名字> <地址> <用户名> <用户ID> [系统访问令牌]` 添加这类站点。签到时先用系统访问令牌读取额度日志，今天已有签到记录就跳过，没有才用账号密码登录一次，再读日志确认领取的额度。通过第三方登录注册的账户需要先在站点设置密码。
-
-有些 NewAPI 站点的 `/api` 前面有阿里云的 JavaScript 浏览器校验，普通请求只能拿到校验页。`ccauth agy site <名字> <地址> --browser` 添加这类站点：ccauth 为它建一个独立的 Chrome 配置目录（`~/.ccauth/agy/browser/<名字>`），弹出 Chrome 窗口打开站点登录页，可以用 LinuxDO 等第三方登录，检测到登录 cookie 后窗口自动关闭。之后签到在后台用同一目录启动无界面 Chrome，由浏览器自己完成校验，再从页面里调用签到接口，不需要站点密码。首次使用会把 Playwright 装进 `~/.ccauth/browser-venv`，浏览器用本机已装的 Chrome 或 Edge。签到接口回复带消息表示发放了额度；回复为空表示现在没有可领的额度，例如今天已经在网页上领过（站点控制台每次打开都会自动签到），这时记为暂无可领，下次定时运行再试。上次签到满 24 小时的时刻在 30 分钟内时，本次运行等到那一刻再签。登录会话约 30 天后过期，过期后签到报登录已过期，重新运行同一条命令登录即可。
-
-站点支持账号密码登录时，可以改用 `ccauth agy site <名字> <地址> --browser --user <用户名> [--token <访问令牌>]` 保存账号，密码从提示输入或 `CCAUTH_PASSWORD` 读取。每次签到先用访问令牌，没有令牌或令牌被拒时在无界面 Chrome 页面里用账号密码登录，因此不会因为会话过期而失败。站点提供 NewAPI 的签到接口 `/api/user/checkin` 时用它签到并记录当天领取的额度，没有这个接口时沿用 `/api/user/sign_in`。站点的 CDN 限流时签到报站点限流，等一段时间再试即可。
-
-第三方模式目前只支持 macOS。
-
-### 余额
-
-`ccauth agy status` 与 `ccauth agy quota` 实时查询各中转站 key 的余额，不调用模型。不限额的 key 显示累计用量，账户余额只能在网页上看。签到站点（如 Agent Router）用保存的访问令牌查询账户余额。Sub2API 站点（如 chatflow）在添加时自动识别，用邮箱和密码登录，按站点给出的重置时间签到并读取余额，10 分钟内重复查询用缓存，避免触发站点的人机验证。
-
-中转站对某个模型回「负载已经达到上限」或流式回复为空时，本地桥改用同一中转站的其他模型，并在 3 分钟内跳过该模型。
-
-流式回复没有正文也没有工具调用就结束时（例如只有思考），本地桥用同一中转站和同一模型再请求一次，把第二次的回复交给 Antigravity，思考内容仍然实时显示。第二次请求失败或仍然没有内容时，Antigravity 收到第一次的原始回复。每次重试多算一次调用。`bridge.log` 把这几种情况记为 `relay-no-content`、`relay-recovered` 和 `relay-retry-failed`，连接中断导致回复被截断时记为 `relay-broken`。
-
-## 检测模型可用性
-
-`ccauth probe` 使用 agy 中转站、`agy site --key` 站点和 CC Switch 服务商已保存的 API key，向各模型发送 `ping`。只检测一个站点时用 `ccauth probe 站点名`，名字含空格时加引号。macOS 应用的“每日签到”页也可以点击“检测可用模型”。这些请求可能计费。
-
-命令先读取 `/v1/models`。取不到列表时使用配置中的模型，再没有则使用该站点上次检测的模型。GPT 和 Codex 先试 Responses，Gemini 先试原生 `generateContent`，这两类请求失败后再试 Chat Completions。Claude 使用 Messages，其他模型使用 Chat Completions。每次请求的输出上限都是 8 个 token。
-
-探测使用 `curl`，macOS 自带。相同地址与 key 只检测一次，同一主机的请求间隔至少 1 秒，最多同时访问 3 个主机，每次请求超时 30 秒。额度不足时停止使用该 key，限流时停止访问该主机。表中的“未检测”表示没有发出模型请求，耗时是最终接口的请求耗时。`ccauth state` 的 `probe` 字段读取 `~/.ccauth/probe.json` 中的结果，刷新界面不会触发模型请求。
-
-## Codex：主代理用 Gemini，子代理用 CC Switch 的服务商
-
-Codex 同一会话里的主代理和子代理共用一个服务商，角色配置也改不了服务商。`ccauth codex` 在本机启动一个分流服务，按请求里的模型名分发：`gemini-` 开头的请求发往 `ccauth agy add` 保存的 Gemini 中转站，其余模型发往 CC Switch 最近写入 `~/.codex/config.toml` 的服务商，并沿用请求自带的认证头。
-
-```sh
-ccauth codex on                       # 开启，先备份 ~/.codex/config.toml
-ccauth codex subagent gpt-6.1-sol     # 子代理模型，默认 gpt-6.1-sol
-ccauth codex subagent follow          # 子代理跟随 CC Switch 当前选中的模型
-ccauth codex effort max               # 子代理思考强度，默认 max，off 表示交给 Codex
-ccauth codex main gemini-4-neon-xhigh # 主代理模型
-ccauth codex status
-ccauth codex log -f                   # 实时查看请求：模型、去向、成败、耗时、token
-ccauth codex off                      # 恢复 CC Switch 写入的配置
-```
-
-开启后，配置里服务商的 `base_url` 指向本地分流，`model` 改为主代理模型，`[agents]` 写入 `default_subagent_model` 和 `default_subagent_reasoning_effort`。主代理派子代理时可以自己指定强度并覆盖这项配置，所以分流还会把 Codex 标记为派出子代理的请求（请求头 `x-openai-subagent: collab_spawn`）的 `reasoning.effort` 改成设定的强度。在 Codex 里直接选的模型和后台小模型 `gpt-6-luna` 不带这个标记，强度保持不变。服务商不接受这个强度时降一档重发，并记住 30 分钟。一个 LaunchAgent 监视配置文件，CC Switch 每次切换服务商重写文件后，它记下新的上游地址和模型并重新应用这些修改。在 Codex 里直接选的模型会被 Codex 写进配置，这种改动保持原样，请求按模型名分流，非 Gemini 模型发往 CC Switch 的服务商。
-
-有些中转站会拒绝自称 Codex 的系统提示，返回 429。发往 Gemini 中转站的请求中，developer、system 消息和 instructions 里的 Codex、OpenAI 字样会被替换为中性说法。主代理模型冷却或下架时依次改用 `gemini-4-hydrogen-xhigh`、`gemini-3.8-flash-high`，中转站 key 额度用完时沿用 `ccauth agy fallback` 的设置换 key。设置对新开的 Codex 会话生效。
-
-## 协作模式：Claude 决策，Codex 执行，Gemini 审读写作
-
-三个模型分工处理同一个项目。Claude 做决策、定优化方向、写方法核心代码、执笔论文与文档，并对用户负责。Codex 的执行代理（生产力模型，默认 gpt-6.1-sol，备选 gpt-6-astra）写实验脚本、调参、跑实验与审计。Gemini 写作模型（创意模型，默认 gemini-4-neon-xhigh，额度不够时依次换 gemini-4-argon-high、gemini-4-hydrogen-xhigh）审读稿件、出 idea，并把执行代理的汇报翻译成人话。
-
-```
-ccauth collab on                      # 写入 ~/.claude/CLAUDE.md 与 ~/.codex/AGENTS.md 中带标记的一节
-ccauth collab off                     # 删除这两节，其余内容不动
-ccauth collab status                  # 开关、写作模型、今天的调用次数
-ccauth collab review a.tex b.tex -o review.md     # 全部文件一次发出，返回 Markdown 审读意见
-ccauth collab explain STATUS.md -o summary.md     # 把执行代理的汇报翻译成人话
-ccauth collab ideas context.md -o ideas.md --search   # 出 idea 与优化方向，--search 联网检索
-ccauth collab lead claude                         # 主模型：claude（默认）或 codex（Codex 主代理决策，子代理执行）
-ccauth collab executor gpt-6.1-sol,gpt-6-astra    # 执行代理及备选
-ccauth collab writers gemini-4-neon-xhigh,gemini-4-argon-high   # 写作模型顺序
-ccauth collab model gemini-4-neon-xhigh           # 换写作模型；provider <名字> 换中转站
-```
-
-写作模型走 agy 中转站的原生 Gemini 接口，每条 review 或 explain 命令只发一个请求，适合按次计费的中转站。每次调用记在 `~/.ccauth/collab/calls.jsonl`。macOS 软件侧栏的「协作模式」页可以开关，并选择执行代理与写作模型的顺序。
-
-## macOS 软件
-
-`mac/` 目录是一个原生 SwiftUI 软件，覆盖 ccauth 的全部功能：Antigravity 官方与第三方切换、中转站设置与余额、Codex 分流、每日签到、Claude 与 Gemini CLI 多账号。软件里的每个操作都调用 `ccauth` 命令，窗口内容来自 `ccauth state` 输出的 JSON，所以命令行与软件的功能一致。
+### 从源码编译 macOS 应用
 
 ```sh
 cd mac
-./build.sh            # 生成 mac/build/ccauth.app（同时支持 Apple 芯片与 Intel）
-./build.sh --install  # 同时复制到 /Applications
+./build.sh            # 生成 mac/build/ccauth.app（arm64 + x86_64 通用二进制）
+./build.sh --install  # 编译并安装到 /Applications/ccauth.app
 ```
 
-构建需要 Xcode Command Line Tools（`xcode-select --install`），运行需要 macOS 14 或更高版本。软件优先使用 `~/.local/bin/ccauth`，找不到时使用打包在软件里的副本。
+---
 
-## Windows
+## 协作模式的底层工作原理
 
-Windows 包包含 `ccauth-gui.exe`（窗口程序）与 `ccauth.exe`（命令行），由 GitHub Actions 在 Windows 上用 PyInstaller 编译，并在发布前自动运行冒烟测试。Windows 上可用 Claude 与 Gemini CLI 多账号、中转站管理与余额、每日签到（任务计划程序在 00:10 与 12:10 运行）。Antigravity 第三方模式与 Codex 分流只在 macOS 上提供。
+很多用户好奇：开启协作模式后，主决策模型是怎么知道何时以及如何调度其他模型的？是每次聊天由外层包装脚本发提示词吗？
 
-## 文件位置
+不是外层包装，也不需要改变你平时启动 `claude`、`agy`（或 Antigravity 桌面版）与 `codex` 的方式。它的完整工作闭环由三层机制组成：
 
-| 路径 | 内容 |
+1. **全局规则文件的起止锚点注入**
+   当执行 `ccauth collab on` 或在界面切换主决策模型与角色模型时，`ccauth` 会在对应客户端启动会话必读的全局长期指令文件末尾，写入一段用 `<!-- ccauth collab: begin -->` 与 `<!-- ccauth collab: end -->` 包裹的协作规范：
+   - 主决策选 **Claude** 时：主决策规范写入 `~/.claude/CLAUDE.md`，执行配合规范写入 `~/.codex/AGENTS.md`。
+   - 主决策选 **反重力 Antigravity** 时：主决策规范写入 `~/.gemini/config/GEMINI.md`（并自动维护 `~/.gemini/GEMINI.md` 软链接），执行配合规范写入 `~/.codex/AGENTS.md`。
+   - 主决策选 **Codex** 时：主决策与子代理配合规范合并写入 `~/.codex/AGENTS.md`。
+   关闭协作模式（`ccauth collab off`）时，只精准剥离锚点之间的段落，你原有的个人规则分毫不动。
+
+2. **主决策模型通过自身 Bash 工具按需调用 `ccauth collab` 子命令**
+   注入的规范段落里写明了六个角色的权责边界，并嵌入了当前已选定的模型名与标准命令行接口。Claude Code、Antigravity 与 Codex 本身都具备执行本地 Shell 命令的能力，因此在推进项目遇到对应环节时，主决策模型会主动运行本机的 `ccauth collab ...` 命令把文件发给专项代理，读取输出文件后再自行核验裁决：
+   - **主决策模型（你正在对话的主 Agent）**：亲自负责路线决策、关键算法核心代码编写与论文正文执笔，绝不把全文写作或最终拍板权外包给子代理。
+   - **写作审核代理（`ccauth collab review` / `explain`）**：将整篇稿件或中英双语稿打包为**单次请求**发给 Gemini（如 `neon`），只返回 Markdown 逐条审读意见或工程汇报白话摘要，不直接改文件，交由主决策模型逐条核实改稿。
+   - **Idea 代理（`ccauth collab ideas [--search]`）**：在科研指标遇到瓶颈时构思 5 至 8 条可证伪的候选突破方案（可开启联网文献检索），供主决策模型取舍。
+   - **执行与监督代理（`ccauth collab exec` / `audit`）**：拉起本地无交互 `codex exec`（或走 Codex Responses 接口，默认 `sol`）在工作目录编写实验脚本、批量搜参跑数或做代码与 CSV 核对；主决策模型收到汇报后必须亲自查 `git diff` 与原始结果文件核验。
+   - **防御性/理论审核代理（`ccauth collab defend`）**：调用高度谨慎挑剔的推理模型（默认 `astra`）专门排查定理假设遗漏、数学证明漏洞、边界反例与评测数据泄漏；规范明确指示主决策模型**仅提取确凿的数学与逻辑硬伤加以修正，过滤掉过度保守的免责限定词**，避免前沿科研论断无故退缩。
+   - **三段式画图代理（`ccauth collab draw`）**：由 `ccauth` 在本地自动串联三步闭环：第 1 步调 Gemini（`neon`）输出版式规范与矢量/高清视觉初稿；第 2 步调 Codex（`sol`）看图临摹写出原生可编辑的 `python-pptx` 或分层 SVG 生成脚本，并在本地调用 LibreOffice 与 `pdftoppm` 渲染出实际预览图；第 3 步把初稿图、渲染预览图与生成脚本一并送回 Gemini（`neon`）做多模态双图对比，修正文字贴边、框线不齐或箭头偏移，输出最终可编辑的 `.pptx` / `.svg` 与高清预览图。
+
+3. **底层密钥隔离、故障转移与额度保护全托管**
+   主决策模型在调用上述命令时完全接触不到任何 API Key 或中转站地址。`ccauth` 在底层自动优先选取实测可用的站点（或通过干净环境直接调用反重力官方 Google 账号），遇到单站限流或报错自动切往下一候选渠道，守住至少一个 Key 的余额安全保留线（默认 \$30），并将每次调用耗时与 Token 写入第四栏「调用日志」。
+
+---
+
+## 命令行速查
+
+### 1. 中转站统一管理、查余额与每日签到
+
+```sh
+# 新增或更新中转站（mode 可选 none | newapi | login | browser | sub2api）
+ccauth station save sub2-plus --url https://sub2-plus.example.net --key sk-xxxx --mode none
+ccauth station save any-daily --url https://anyrouter.example.org --key sk-yyyy --mode browser --user alice
+
+# 弹出独立 Chrome 登录一次保存会话（适用于 LinuxDO 等第三方授权过盾签到站点）
+ccauth station browser-login any-daily
+
+# 列出所有中转站 / 单独或全部刷新余额（结果持久化保存）
+ccauth station list
+ccauth station balance
+ccauth station balance sub2-plus
+
+# 立即执行全站或单站签到 / 安装系统定时任务（每日自动签到并默认每日一次巡检）
+ccauth agy checkin
+ccauth agy checkin any-daily
+ccauth agy checkin --install
+ccauth agy checkin --uninstall
+```
+
+### 2. 模型真实可用性检测（Hot 100 编程题 + 防封号频控）
+
+```sh
+# 实测全部已配置 API Key 的中转站（先查 /v1/models，再用 Hot 100 编程题验证真实代码生成）
+ccauth probe
+
+# 多选指定站点批量实测（支持逗号分隔或空格分隔多个站点）
+ccauth probe agentrouter-main,sub2api-plus
+ccauth probe agentrouter-main sub2api-plus --force   # --force 可突破单站每日 2 次防封号保护上限
+
+# 自定义或恢复默认常用检测模型匹配族
+ccauth probe --set-models gpt-6.1-sol,gpt-6.2-sol,gpt-6-astra,gpt-6.2-astra,gemini-4-neon,gemini-4-carbon
+ccauth probe --reset-models
+```
+
+### 3. 反重力（Antigravity）与 Codex 一键同步及分流
+
+```sh
+# 按最新实测结果一键同步可用站点与模型，并从该栏自动清理失效站点（原 Key 仍保留在中转站管理中）
+ccauth agy sync-available
+ccauth codex sync-available
+
+# 反重力：官方 Google 账号与第三方中转切换
+ccauth agy save work                                 # 保存当前官方 Google 登录态为 work
+ccauth agy use official work                         # 切回指定官方 Google 账号
+ccauth agy use agentrouter-main                      # 切到第三方中转站
+ccauth agy cheap agentrouter-main gemini-4-neon      # 工具返回步骤改用指定模型省费
+ccauth agy writer agentrouter-main gemini-4-neon1    # 标记【写作】的步骤改用写作模型
+ccauth agy hint agentrouter-main on                  # 附加合并工具调用的省费系统提示
+
+# Codex：开启分流、设置主/子代理模型与自定义优先级故障转移路由
+ccauth codex save lab-pro                            # 保存当前 Codex 官方 OAuth 登录态
+ccauth codex on --main gpt-6.1-sol --relay agentrouter-main
+ccauth codex subagent gpt-6.1-sol
+ccauth codex effort max
+ccauth codex route-add sub2api-plus+sub2api-lite gpt-6.1-sol
+ccauth codex use official lab-pro                    # 关闭分流并切回指定官方账号
+```
+
+### 4. 六角色多模型协作模式
+
+```sh
+ccauth collab on                                     # 开启协作模式并写入对应客户端全局规则
+ccauth collab lead gemini                            # 主决策模型：claude（默认）| gemini（反重力）| codex
+ccauth collab provider official                      # Gemini 渠道走反重力当前官方 Google 账号（或 official:work）
+ccauth collab provider auto                          # 自动跟随第一栏反重力当前选择与实测可用站
+
+# 配置各专项代理模型
+ccauth collab writers gemini-4-neon-high,gemini-4-carbon-high
+ccauth collab idea-model gemini-4-neon-xhigh
+ccauth collab executor gpt-6.1-sol,gpt-6.2-sol
+ccauth collab defender gpt-6.2-astra
+ccauth collab figure gemini-4-neon-high,gpt-6.1-sol,gemini-4-neon-high
+
+# 专项协作调用命令
+ccauth collab review paper_zh.tex paper_en.tex -o review.md --venue ICML
+ccauth collab explain exp_log.md -o summary.md
+ccauth collab ideas baseline.md -o ideas.md --search --note "降低长序列显存开销"
+ccauth collab exec ./experiments -t task.md -o exec_report.md
+ccauth collab audit train.py metrics.csv -o audit.md
+ccauth collab defend theorem.tex -o defense.md --note "核查定理 2 紧致性条件"
+ccauth collab draw method.tex -d ./figures/arch --format pptx --note "16:9 学术低饱和三栏架构图"
+```
+
+### 5. 调用日志与配置导入导出
+
+```sh
+# 查看统一调用日志（--source 可选 all | agy | codex | collab，支持 -f 实时跟随与 --json）
+ccauth log -n 50
+ccauth log --source codex -f
+
+# 导出配置分享给朋友（加 --no-keys 导出不含密钥的纯净路由与协作模板）
+ccauth export ~/Desktop/ccauth-config.json
+ccauth export ~/Desktop/ccauth-template.json --no-keys
+
+# 导入配置
+ccauth import ~/Desktop/ccauth-config.json
+```
+
+### 6. Claude Code 与 Gemini CLI 官方多账号切换
+
+原有的单命令多账号免 `/login` 切换完整保留：
+
+```sh
+# Claude Code 官方多账号（切换前自动把当前活跃 token 回存至原 profile，切换后请重启 claude 会话）
+ccauth save work
+ccauth save personal
+ccauth work                  # 等同于 ccauth use work
+ccauth list
+ccauth status
+
+# 需要两个 Claude 官方账号在两个终端同时在线时，配合 CLAUDE_CONFIG_DIR 隔离运行：
+CLAUDE_CONFIG_DIR=~/.claude-work claude
+
+# Gemini CLI 官方多账号
+ccauth gemini save work
+ccauth gemini use work
+ccauth gemini list
+```
+
+---
+
+## 本地文件存储与安全设计
+
+| 路径 | 说明 |
 |---|---|
-| `~/.ccauth/<名字>.json` | 一个已保存的账号，权限 `600` |
-| `~/.ccauth/claude.json.bak` | 上一次写入前的全局配置备份 |
-| `~/.local/bin/ccauth` | 脚本本身 |
+| `~/.ccauth/` | 本地主存储目录（权限 `700`，所有 JSON 凭据文件权限均为 `600`，可通过 `CCAUTH_HOME` 自定义） |
+| `~/.ccauth/agy/sites/` 与 `providers/` | 统一中转站账号配置、API Key 与反重力启用列表 |
+| `~/.ccauth/probe.json` | 模型可用性实测结果、接口类型、耗时与每日防封号检测计数缓存 |
+| `~/.ccauth/codex/` | Codex 官方账号备份、分流路由配置与 `requests.jsonl` 调用日志 |
+| `~/.ccauth/collab/` | 协作模式角色配置与 `calls.jsonl` 协作调用日志 |
+| `~/.ccauth/<名字>.json` | Claude Code 官方账号 profile（含写入前的 `claude.json.bak` 自动备份） |
 
-用 `CCAUTH_HOME` 可以改 profile 目录。用 `CCAUTH_LANG=en` 或 `CCAUTH_LANG=zh` 可以强制输出语言，不设置时按 locale 自动判断。
+安全原则：
 
-## 安全说明
-
-profile 里存的是可用的 OAuth token。文件权限是 `600`，目录权限是 `700`，与 SSH 私钥同级，但它们在磁盘上而不在钥匙串里。这是换取免交互切换所付出的代价。
-
-macOS 钥匙串条目用 `security add-generic-password -A` 写入，含义是以你的身份运行的任何程序都能免提示读取。Claude Code 本身就是这样存这个条目的，所以并没有降低原有的门槛。
-
-不要把 `~/.ccauth` 放进同步文件夹、会离开本机的备份，或者 git 仓库。如果 profile 泄露，去 [claude.ai](https://claude.ai/settings) 吊销会话并重新登录。
-
-## 常见问题
-
-**提示 `没有找到凭据`。** 当前没有登录。启动 `claude`，执行 `/login`，然后重试。
-
-**提示 `写入钥匙串后校验不一致`。** 登录钥匙串处于锁定状态。在钥匙串访问里解锁，或者运行 `security unlock-keychain`。
-
-**切换成功了但 `claude` 里还是旧账号。** 切换时有 `claude` 进程在运行，它退出时把旧身份写了回去。退出全部会话，重新执行 `ccauth use <名字>`，再启动 `claude`。
-
-**切换后 `claude` 要求重新登录。** 该 profile 的 refresh token 已过期，大约一个月没用过那个账号就会出现这种情况。对那个账号执行 `/login`，然后用 `ccauth save <名字> --force` 覆盖已存的凭据。
-
-## 兼容性
-
-在 macOS 15 上针对 Claude Code 2.1.259 开发。Linux 分支依据 CLI 中相同的代码路径实现，但测试较少，欢迎反馈。
-
-`ccauth` 读写的是 Claude Code 自己的文件，这些格式不是公开接口，未来版本可能变化。脚本在异常时直接报错退出，不会静默写坏状态，并且每次写配置前都会备份。
+1. **凭据不进进程参数**：macOS 钥匙串写入通过 `security -i` 标准输入完成，模型实测请求头通过 `curl --header @-` 标准输入传递，本机 `ps` 进程列表看不到任何 API Key 或 OAuth Token。
+2. **绝不触碰 Claude 官方请求**：`ccauth` 对 Claude Code 仅做离线凭据文件与钥匙串条目切换，绝不启动本地代理拦截或记录 Claude 官方流量。
+3. **官方与第三方身份严格隔离**：反重力切到第三方中转时使用独立的 `installation_id`，Google 官方 OAuth 令牌绝不发往任何第三方中转站。
+4. 请勿将 `~/.ccauth` 目录放入公开同步网盘或 Git 仓库；分享配置给他人时请使用内置的「导出配置」功能（可按需选择脱敏导出）。
 
 ## 许可
 
