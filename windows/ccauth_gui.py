@@ -1,9 +1,10 @@
-"""ccauth for Windows: a Tk front end for the ccauth command-line tool.
+"""ccauth for Windows: a native Tk front end for the ccauth command-line tool.
 
 Every action runs `ccauth ...`; the window reads `ccauth state` (JSON) to draw itself.
 Packaged with PyInstaller next to ccauth.exe (see .github/workflows/release.yml).
 """
 
+import datetime
 import json
 import os
 import queue
@@ -11,7 +12,7 @@ import subprocess
 import sys
 import threading
 import tkinter as tk
-from tkinter import messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 from tkinter.scrolledtext import ScrolledText
 
 HERE = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
@@ -42,6 +43,19 @@ def money(v):
     return "—" if v is None else f"${v:.2f}"
 
 
+def fmt_balance(b):
+    if not isinstance(b, dict):
+        return "未查询"
+    if b.get("left") is not None:
+        s = f"${b['left']:.2f}"
+        return s + (" [刷新失败]" if b.get("error") else "")
+    if b.get("used") is not None:
+        return f"已用 ${b['used']:.2f}"
+    if b.get("error"):
+        return "查询失败"
+    return "未查询"
+
+
 def short(ts):
     return (ts or "")[:16].replace("T", " ")
 
@@ -49,32 +63,44 @@ def short(ts):
 class App:
     def __init__(self, root, selftest=False):
         self.root = root
+        self.selftest = selftest
+        self.selftest_ok = None
         self.state = None
-        self.quota = {}
         self.q = queue.Queue()
+
+        # Non-blocking probe queue so users can click multiple stations without graying out UI
+        self.probing = False
+        self.active_probes = set()
+        self.probe_queue = []
+        self.force_probes = set()
+
         root.title("ccauth")
-        root.geometry("980x680")
-        root.minsize(820, 560)
+        root.geometry("1140x780")
+        root.minsize(960, 640)
         style = ttk.Style()
         if "vista" in style.theme_names():
             style.theme_use("vista")
         style.configure("Treeview", rowheight=26)
 
-        top = ttk.Frame(root, padding=(10, 8))
+        top = ttk.Frame(root, padding=(12, 8))
         top.pack(fill="x")
         self.title = ttk.Label(top, text="ccauth", font=("Segoe UI", 13, "bold"))
         self.title.pack(side="left")
-        self.busy = ttk.Label(top, text="")
+        self.busy = ttk.Label(top, text="", foreground="#2563eb")
         self.busy.pack(side="left", padx=12)
-        ttk.Button(top, text="刷新", command=self.refresh).pack(side="right")
+        ttk.Button(top, text="刷新", command=self.refresh).pack(side="right", padx=(4, 0))
+        ttk.Button(top, text="导出配置…", command=self.export_dialog).pack(side="right", padx=4)
+        ttk.Button(top, text="导入配置…", command=self.import_dialog).pack(side="right", padx=4)
 
         self.nb = ttk.Notebook(root)
         self.nb.pack(fill="both", expand=True, padx=10)
-        self.build_relays()
-        self.build_checkin()
-        self.claude = self.build_accounts("Claude 账号", [], "切换后重启 claude，正在运行的会话仍用旧账号。")
-        self.gemini = self.build_accounts("Gemini CLI 账号", ["gemini"], "切换后重启 gemini。")
-        self.build_mac_only()
+
+        self.build_agy()
+        self.build_codex()
+        self.build_collab()
+        self.build_logs()
+        self.build_stations()
+        self.claude = self.build_accounts("Claude 账号", [], "切换后重启 claude 会话生效；ccauth 绝不代理或监控 Claude 官方请求。")
 
         out = ttk.Frame(root, padding=(10, 6))
         out.pack(fill="x")
@@ -85,7 +111,6 @@ class App:
 
         root.after(100, self.poll)
         self.refresh()
-        self.selftest_ok = None
         if selftest:
             root.after(12000, self.finish_selftest)
 
@@ -110,6 +135,14 @@ class App:
         self.out.insert("end", ("完成\n" if ok else "失败\n") + (text or "（没有输出）"))
         self.out.configure(state="disabled")
 
+    def update_busy_label(self):
+        parts = []
+        if self.active_probes:
+            parts.append("正在实测: " + ",".join(sorted(self.active_probes)))
+        if self.probe_queue:
+            parts.append(f"排队({len(self.probe_queue)}): " + ",".join(self.probe_queue))
+        self.busy.configure(text=" ｜ ".join(parts))
+
     def run(self, args, stdin_text=None, confirm=None):
         if confirm and not messagebox.askyesno("ccauth", confirm):
             return
@@ -118,16 +151,18 @@ class App:
         def work():
             code, text = run_cli(args, stdin_text)
             return lambda: (self.show(code == 0, text), self.refresh())
+
         self.background(work)
 
     def refresh(self):
         def work():
             code, text = run_cli(["state"], timeout=60)
             return lambda: self.apply_state(code, text)
+
         self.background(work)
 
     def apply_state(self, code, text):
-        self.busy.configure(text="")
+        self.update_busy_label()
         if code != 0:
             self.show(False, text)
             return
@@ -137,10 +172,13 @@ class App:
             self.show(False, "无法解析 ccauth state：\n" + text[:800])
             return
         self.title.configure(text=f"ccauth {self.state.get('version', '')}")
-        self.fill_relays()
-        self.fill_checkin()
+        self.fill_agy()
+        self.fill_codex()
+        self.fill_collab()
+        self.fill_stations()
         self.fill_accounts(self.claude, self.state["claude"])
-        self.fill_accounts(self.gemini, self.state["gemini"])
+        if self.selftest and self.selftest_ok is None:
+            self.root.after(200, self.finish_selftest)
 
     def finish_selftest(self):
         self.selftest_ok = self.state is not None
@@ -148,144 +186,561 @@ class App:
         self.root.destroy()
 
     @staticmethod
+    def selected_all(tree):
+        return [tree.item(i, "values")[0] for i in tree.selection()]
+
+    @staticmethod
     def selected(tree):
         sel = tree.selection()
         return tree.item(sel[0], "values")[0] if sel else None
 
     @staticmethod
-    def entry(parent, label, width=24, show=None):
+    def entry(parent, label, width=22, show=None):
         ttk.Label(parent, text=label).pack(side="left", padx=(8, 4))
         e = ttk.Entry(parent, width=width, show=show or "")
         e.pack(side="left")
         return e
 
-    # ---- relays ----
+    # ---- import / export ----
 
-    def build_relays(self):
-        f = ttk.Frame(self.nb, padding=10)
-        self.nb.add(f, text="中转站与余额")
-        cols = ("名字", "地址", "key", "余额", "已用", "可用模型")
-        self.relay_tree = ttk.Treeview(f, columns=cols, show="headings", height=8)
-        for c, w in zip(cols, (110, 220, 70, 80, 80, 360)):
-            self.relay_tree.heading(c, text=c)
-            self.relay_tree.column(c, width=w, anchor="w")
-        self.relay_tree.pack(fill="both", expand=True)
-        b = ttk.Frame(f)
-        b.pack(fill="x", pady=8)
-        ttk.Button(b, text="查询余额", command=self.load_quota).pack(side="left")
-        ttk.Button(b, text="更新可用模型", command=lambda: self.run(["agy", "models"])).pack(side="left", padx=6)
-        ttk.Button(b, text="删除所选", command=lambda: self.selected(self.relay_tree) and self.run(
-            ["agy", "rm", self.selected(self.relay_tree)],
-            confirm=f"删除中转站 {self.selected(self.relay_tree)}？")).pack(side="left", padx=6)
-        add = ttk.LabelFrame(f, text="新增中转站（保存时自动读取该站的 Gemini 模型列表）", padding=8)
-        add.pack(fill="x")
-        self.n_name = self.entry(add, "名字", 14)
-        self.n_url = self.entry(add, "地址", 30)
-        self.n_key = self.entry(add, "API key", 30, show="•")
-        ttk.Button(add, text="保存", command=lambda: (
-            self.run(["agy", "add", self.n_name.get(), "--url", self.n_url.get(), "--key", self.n_key.get()]),
-            self.n_key.delete(0, "end"))).pack(side="left", padx=8)
+    def import_dialog(self):
+        path = filedialog.askopenfilename(title="导入 ccauth 配置文件", filetypes=[("JSON 配置文件", "*.json")])
+        if path:
+            self.run(["import", path])
 
-    def load_quota(self):
-        self.busy.configure(text="查询余额…")
+    def export_dialog(self):
+        win = tk.Toplevel(self.root)
+        win.title("导出 ccauth 配置")
+        win.geometry("480x230")
+        win.transient(self.root)
+        f = ttk.Frame(win, padding=14)
+        f.pack(fill="both", expand=True)
+        inc_keys = tk.BooleanVar(value=True)
+        inc_sec = tk.BooleanVar(value=False)
+        inc_off = tk.BooleanVar(value=False)
+        ttk.Checkbutton(f, text="包含中转站 API Key（朋友导入后可直接使用公益站）", variable=inc_keys).pack(anchor="w", pady=3)
+        ttk.Checkbutton(f, text="包含签到密码与系统访问令牌（分享他人建议不勾选）", variable=inc_sec).pack(anchor="w", pady=3)
+        ttk.Checkbutton(f, text="包含个人官方账号 OAuth 登录态（仅本人迁移电脑勾选）", variable=inc_off).pack(anchor="w", pady=3)
+
+        def do_export():
+            default_name = "ccauth-config.json" if inc_keys.get() else "ccauth-template-nokeys.json"
+            dest = filedialog.asksaveasfilename(title="保存配置文件", initialfile=default_name,
+                                                defaultextension=".json", filetypes=[("JSON", "*.json")])
+            if not dest:
+                return
+            args = ["export", dest]
+            if not inc_keys.get():
+                args.append("--no-keys")
+            if inc_sec.get():
+                args.append("--include-checkin-secrets")
+            if inc_off.get():
+                args.append("--include-official")
+            win.destroy()
+            self.run(args)
+
+        btns = ttk.Frame(f)
+        btns.pack(fill="x", pady=(16, 0))
+        ttk.Button(btns, text="选择位置并导出…", command=do_export).pack(side="right")
+        ttk.Button(btns, text="取消", command=win.destroy).pack(side="right", padx=6)
+
+    # ---- non-blocking multi-station probe queue with 1-2/day anti-ban protection ----
+
+    def enqueue_probe(self, stations=None):
+        all_key_sts = [s for s in (self.state or {}).get("stations", []) if s.get("has_key")]
+        st_map = {s["name"]: s for s in all_key_sts}
+        targets = [s["name"] for s in all_key_sts] if not stations else [
+            n for n in stations if n not in self.active_probes
+        ]
+        if len(targets) == 1 and targets[0] in self.probe_queue:
+            self.probe_queue.remove(targets[0])
+            self.force_probes.discard(targets[0])
+            self.update_busy_label()
+            self.fill_stations()
+            return
+        targets = [n for n in targets if n not in self.probe_queue and n not in self.active_probes]
+        if not targets:
+            return
+
+        max_daily = ((self.state or {}).get("probe") or {}).get("daily_max") or 2
+        over = [n for n in targets if (st_map.get(n) or {}).get("today_probes", 0) >= max_daily]
+        under = [n for n in targets if (st_map.get(n) or {}).get("today_probes", 0) < max_daily]
+        force = False
+        if over:
+            msg = (f"防封号提示：以下站点今日已用 Hot 100 编程题测满 {max_daily} 次：\n"
+                   + "、".join(over) + "\n\n建议每天测 1～2 次以防风控封号。")
+            if under:
+                ans = messagebox.askyesnocancel(
+                    "防封号频控提示",
+                    msg + f"\n\n点「是」仅测未满 {max_daily} 次的 {len(under)} 个站点（推荐）；\n点「否」强制重测全部 {len(targets)} 个站点；\n点「取消」放弃。")
+                if ans is None:
+                    return
+                if ans is True:
+                    targets = under
+                else:
+                    force = True
+            else:
+                if not messagebox.askyesno("防封号频控提示", msg + "\n\n确定仍要强制重测吗？"):
+                    return
+                force = True
+
+        for n in targets:
+            if n not in self.probe_queue and n not in self.active_probes:
+                self.probe_queue.append(n)
+                if force:
+                    self.force_probes.add(n)
+        self.update_busy_label()
+        self.fill_stations()
+        self._drain_probe_queue()
+
+    def _drain_probe_queue(self):
+        if self.probing or not self.probe_queue:
+            return
+        self.probing = True
+        batch = list(self.probe_queue)
+        self.probe_queue.clear()
+        use_force = any(n in self.force_probes for n in batch)
+        for n in batch:
+            self.force_probes.discard(n)
+        self.active_probes = set(batch)
+        self.update_busy_label()
+        self.fill_stations()
 
         def work():
-            code, text = run_cli(["agy", "quota", "--json"])
+            cmd = ["probe", ",".join(batch)] + (["--force"] if use_force else [])
+            code, text = run_cli(cmd, timeout=900)
+
             def done():
-                self.busy.configure(text="")
-                try:
-                    self.quota = json.loads(text) if code == 0 else {}
-                except ValueError:
-                    self.quota = {}
-                if code != 0:
-                    self.show(False, text)
-                self.fill_relays()
+                self.probing = False
+                self.active_probes.clear()
+                self.update_busy_label()
+                self.show(code == 0, text)
+                self.refresh()
+                if self.probe_queue:
+                    self._drain_probe_queue()
+
             return done
+
         self.background(work)
 
-    def fill_relays(self):
-        t = self.relay_tree
+    # ---- Tab 1: Antigravity (反重力) ----
+
+    def build_agy(self):
+        self.tab_agy = ttk.Frame(self.nb, padding=10)
+        self.nb.add(self.tab_agy, text="反重力")
+        hdr = ttk.Frame(self.tab_agy)
+        hdr.pack(fill="x", pady=(0, 6))
+        self.agy_status_lbl = ttk.Label(hdr, text="当前模式：读取中…", font=("Segoe UI", 10, "bold"))
+        self.agy_status_lbl.pack(side="left")
+        ttk.Button(hdr, text="去签到栏测模型", command=lambda: self.nb.select(self.tab_stations)).pack(side="right", padx=4)
+        ttk.Button(hdr, text="一键同步可用站点与模型", command=lambda: self.run(["agy", "sync-available"])).pack(side="right", padx=4)
+
+        ttk.Label(self.tab_agy, foreground="#555",
+                  text="点击「一键同步可用站点与模型」可自动导入实测能用 Gemini 的 Key，并将失效站点从此处移除（原 Key 仍保留在签到栏）。").pack(anchor="w", pady=(0, 6))
+
+        cols = ("名字", "地址", "Key", "余额", "实测可用 Gemini 模型")
+        self.agy_tree = ttk.Treeview(self.tab_agy, columns=cols, show="headings", height=9)
+        for c, w in zip(cols, (130, 230, 80, 120, 460)):
+            self.agy_tree.heading(c, text=c)
+            self.agy_tree.column(c, width=w, anchor="w")
+        self.agy_tree.pack(fill="both", expand=True)
+
+        b = ttk.Frame(self.tab_agy)
+        b.pack(fill="x", pady=8)
+        ttk.Button(b, text="刷新余额", command=lambda: self.run(["station", "balance"])).pack(side="left")
+        ttk.Button(b, text="实测所选站点模型", command=lambda: self.selected(self.agy_tree) and self.enqueue_probe([self.selected(self.agy_tree)])).pack(side="left", padx=6)
+        ttk.Button(b, text="从此栏移除所选", command=lambda: self.selected(self.agy_tree) and self.run(
+            ["agy", "rm", self.selected(self.agy_tree)],
+            confirm=f"从反重力列表移除 {self.selected(self.agy_tree)}？（原 Key 仍保留在中转站管理中）")).pack(side="left", padx=6)
+
+        imp = ttk.LabelFrame(self.tab_agy, text="从「中转站管理与签到」添加已有公益站", padding=8)
+        imp.pack(fill="x", pady=(4, 0))
+        self.agy_pick = ttk.Combobox(imp, width=42, state="readonly")
+        self.agy_pick.pack(side="left", padx=6)
+        ttk.Button(imp, text="一键添加到反重力", command=lambda: self.agy_pick.get() and self.run(
+            ["agy", "add-station", self.agy_pick.get().split(" ")[0]])).pack(side="left", padx=6)
+
+    def fill_agy(self):
+        agy = self.state.get("agy") or {}
+        act = agy.get("active", "official")
+        self.agy_status_lbl.configure(text="当前模式：" + ("官方 Google 登录" if act == "official" else f"第三方中转 {act}"))
+        t = self.agy_tree
         t.delete(*t.get_children())
-        for p in self.state["agy"]["providers"]:
-            q = self.quota.get(p["name"]) or {}
-            left = "查询失败" if q.get("error") else money(q.get("left")) if q else "未查询"
-            t.insert("", "end", values=(p["name"], p.get("url") or "", "…" + p.get("key_tail", ""), left,
-                                        money(q.get("used")) if q and not q.get("error") else "—",
-                                        "，".join(p.get("models") or [])))
-        names = [p["name"] for p in self.state["agy"]["providers"]]
-        self.lg_relay.configure(values=names)
-        if names and not self.lg_relay.get():
-            self.lg_relay.set(names[0])
+        for p in agy.get("providers") or []:
+            avail = p.get("available_gemini") or []
+            m_txt = ("✓ " + "、".join(avail)) if avail else ("列表: " + "、".join(p.get("models") or []) if p.get("models") else "无可用 Gemini")
+            t.insert("", "end", values=(p["name"], p.get("url") or "", "…" + p.get("key_tail", ""),
+                                        fmt_balance(p.get("balance")), m_txt))
+        cands = [f"{s['name']} ({fmt_balance(s.get('balance'))})" for s in (self.state.get("stations") or [])
+                 if s.get("has_key") and not s.get("in_agy")]
+        self.agy_pick.configure(values=cands)
+        if cands and not self.agy_pick.get():
+            self.agy_pick.set(cands[0])
 
-    # ---- check-in ----
+    # ---- Tab 2: Codex Management (Codex 管理) ----
 
-    def build_checkin(self):
-        f = ttk.Frame(self.nb, padding=10)
-        self.nb.add(f, text="每日签到")
+    def build_codex(self):
+        self.tab_codex = ttk.Frame(self.nb, padding=10)
+        self.nb.add(self.tab_codex, text="Codex 管理")
+        top = ttk.Frame(self.tab_codex)
+        top.pack(fill="x", pady=(0, 6))
+        self.cdx_on = tk.BooleanVar()
+        ttk.Checkbutton(top, text="开启 Codex 分流与第三方中转接管 (127.0.0.1:18766)", variable=self.cdx_on,
+                        command=lambda: self.run(["codex", "on" if self.cdx_on.get() else "off"])).pack(side="left")
+        self.cdx_router_lbl = ttk.Label(top, text="", foreground="#16a34a")
+        self.cdx_router_lbl.pack(side="left", padx=12)
+        ttk.Button(top, text="去签到栏测模型", command=lambda: self.nb.select(self.tab_stations)).pack(side="right", padx=4)
+        ttk.Button(top, text="一键同步可用站点与模型", command=lambda: self.run(["codex", "sync-available"])).pack(side="right", padx=4)
+
+        cfg = ttk.LabelFrame(self.tab_codex, text="主代理与子代理模型设置", padding=8)
+        cfg.pack(fill="x", pady=4)
+        ttk.Label(cfg, text="主代理模型").pack(side="left")
+        self.cdx_main = ttk.Combobox(cfg, width=22, state="readonly")
+        self.cdx_main.pack(side="left", padx=(4, 12))
+        self.cdx_main.bind("<<ComboboxSelected>>", lambda _e: self.run(["codex", "main", self.cdx_main.get()]))
+
+        ttk.Label(cfg, text="子代理模型").pack(side="left")
+        self.cdx_sub = ttk.Combobox(cfg, width=22, state="readonly")
+        self.cdx_sub.pack(side="left", padx=(4, 12))
+        self.cdx_sub.bind("<<ComboboxSelected>>", lambda _e: self.run(["codex", "subagent", self.cdx_sub.get()]))
+
+        ttk.Label(cfg, text="思考强度").pack(side="left")
+        self.cdx_eff = ttk.Combobox(cfg, width=10, state="readonly", values=["max", "xhigh", "high", "medium", "low", "off"])
+        self.cdx_eff.pack(side="left", padx=4)
+        self.cdx_eff.bind("<<ComboboxSelected>>", lambda _e: self.run(["codex", "effort", self.cdx_eff.get()]))
+
+        cols = ("优先级", "目标模型", "候选站点与实测状态")
+        self.cdx_tree = ttk.Treeview(self.tab_codex, columns=cols, show="headings", height=8)
+        for c, w in zip(cols, (80, 180, 740)):
+            self.cdx_tree.heading(c, text=c)
+            self.cdx_tree.column(c, width=w, anchor="w")
+        self.cdx_tree.pack(fill="both", expand=True, pady=6)
+
+        rb = ttk.Frame(self.tab_codex)
+        rb.pack(fill="x")
+        ttk.Button(rb, text="删除所选路由级", command=lambda: self.selected(self.cdx_tree) is not None and self.run(
+            ["codex", "route-rm", str(int(self.selected(self.cdx_tree)) - 1)])).pack(side="left")
+        ttk.Button(rb, text="清空全部路由", command=lambda: self.run(
+            ["codex", "routes", "off"], confirm="清空全部 Codex 分流路由？")).pack(side="left", padx=6)
+        ttk.Button(rb, text="切回 Codex 官方直连", command=lambda: self.run(["codex", "use", "official"])).pack(side="right")
+
+        add_r = ttk.LabelFrame(self.tab_codex, text="从「中转站管理与签到」追加站点到 Codex 路由", padding=8)
+        add_r.pack(fill="x", pady=(8, 0))
+        ttk.Label(add_r, text="站点").pack(side="left")
+        self.cdx_add_st = ttk.Combobox(add_r, width=22, state="readonly")
+        self.cdx_add_st.pack(side="left", padx=(4, 12))
+        ttk.Label(add_r, text="模型").pack(side="left")
+        self.cdx_add_mdl = ttk.Combobox(add_r, width=22)
+        self.cdx_add_mdl.pack(side="left", padx=(4, 12))
+        ttk.Button(add_r, text="追加到分流路由", command=lambda: self.cdx_add_st.get() and self.cdx_add_mdl.get() and self.run(
+            ["codex", "route-add", self.cdx_add_st.get(), self.cdx_add_mdl.get()])).pack(side="left")
+
+    def fill_codex(self):
+        cdx = self.state.get("codex") or {}
+        self.cdx_on.set(bool(cdx.get("enabled")))
+        self.cdx_router_lbl.configure(
+            text="分流服务运行中" if cdx.get("router") else "分流服务未运行",
+            foreground="#16a34a" if cdx.get("router") else "#666")
+        m_opts = cdx.get("model_options") or ["gpt-6.1-sol", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.2-astra"]
+        self.cdx_main.configure(values=m_opts)
+        self.cdx_main.set(cdx.get("main") or m_opts[0])
+        sub_opts = ["follow"] + [m for m in m_opts if not m.lower().startswith("gemini")]
+        self.cdx_sub.configure(values=sub_opts)
+        self.cdx_sub.set(cdx.get("subagent") or "gpt-6.1-sol")
+        self.cdx_eff.set(cdx.get("subagent_effort") or "max")
+
+        t = self.cdx_tree
+        t.delete(*t.get_children())
+        for tier in cdx.get("routes_ui") or []:
+            hops = []
+            for h in tier.get("hops") or []:
+                tag = "✓可用" if h["status"] == "available" else (f"✗{h['reason']}" if h["status"] == "unavailable" else "未实测")
+                hops.append(f"{h['name']}({tag})")
+            t.insert("", "end", values=(str(tier["index"] + 1), tier["model"], " + ".join(hops)))
+
+        st_names = [s["name"] for s in (self.state.get("stations") or []) if s.get("has_key")]
+        self.cdx_add_st.configure(values=st_names)
+        if st_names and not self.cdx_add_st.get():
+            self.cdx_add_st.set(st_names[0])
+        self.cdx_add_mdl.configure(values=m_opts)
+        if not self.cdx_add_mdl.get():
+            self.cdx_add_mdl.set(m_opts[0])
+
+    # ---- Tab 3: Collaboration Mode (协作模式，支持反重力官方账号) ----
+
+    def build_collab(self):
+        f = ttk.Frame(self.nb, padding=12)
+        self.nb.add(f, text="协作模式")
         top = ttk.Frame(f)
-        top.pack(fill="x")
+        top.pack(fill="x", pady=(0, 8))
+        self.col_on = tk.BooleanVar()
+        ttk.Checkbutton(top, text="开启六角色多模型协作模式（自动写入全局规则文件）", variable=self.col_on,
+                        command=lambda: self.run(["collab", "on" if self.col_on.get() else "off"])).pack(side="left")
+        self.col_calls_lbl = ttk.Label(top, text="", foreground="#555")
+        self.col_calls_lbl.pack(side="right")
+
+        self.col_prov_map = {}
+        grid = ttk.LabelFrame(f, text="角色分工与模型动态绑定（支持直接选择反重力官方 Google 账号）", padding=12)
+        grid.pack(fill="x")
+
+        def add_combo(row, label, desc, on_pick, width=42):
+            ttk.Label(grid, text=label, font=("Segoe UI", 9, "bold")).grid(row=row, column=0, sticky="w", pady=5)
+            cb = ttk.Combobox(grid, width=width, state="readonly")
+            cb.grid(row=row, column=1, sticky="w", padx=10, pady=5)
+            cb.bind("<<ComboboxSelected>>", on_pick)
+            ttk.Label(grid, text=desc, foreground="#555").grid(row=row, column=2, sticky="w", pady=5)
+            return cb
+
+        self.col_lead = add_combo(0, "主决策模型", "负责总决策、关键核心代码与核心论文写作",
+                                  lambda _e: self.run(["collab", "lead", self.col_lead.get().split(" ")[0]]))
+        self.col_lead.configure(values=["claude (默认，写入 CLAUDE.md)", "gemini (反重力 Antigravity，写入 GEMINI.md)", "codex (Codex 主代理，写入 AGENTS.md)"])
+
+        self.col_gprov = add_combo(1, "Gemini 调用渠道", "可直接选反重力官方 Google 账号（免中转 Key）或公益站",
+                                   lambda _e: self.run(["collab", "provider", self.col_prov_map.get(self.col_gprov.get(), "auto")]))
+        self.col_writer = add_combo(2, "写作审核代理", "只出 Markdown 审核意见与汇报转述，交主决策模型改稿",
+                                    lambda _e: self.run(["collab", "writers", self.col_writer.get()]))
+        self.col_idea = add_combo(3, "Idea 代理", "科研创新点构思与瓶颈突破方案（默认 neon）",
+                                  lambda _e: self.run(["collab", "idea-model", self.col_idea.get()]))
+        self.col_exec = add_combo(4, "执行与监督代理", "实验脚本、批量跑数与常规代码数据核查（默认 sol）",
+                                  lambda _e: self.run(["collab", "executor", self.col_exec.get()]))
+        self.col_defend = add_combo(5, "防御性/理论审核", "严苛定理反例排查与泄漏挑刺（默认 astra，主模型取舍）",
+                                    lambda _e: self.run(["collab", "defender", self.col_defend.get()]))
+        self.col_fdraft = add_combo(6, "画图 1：生图构图", "视觉版式规划与高清初稿生成（默认 neon）",
+                                    lambda _e: self.run(["collab", "figure", "--draft", self.col_fdraft.get()]))
+        self.col_ftrace = add_combo(7, "画图 2：原生临摹", "生成可编辑 python-pptx / SVG 脚本并渲染（默认 sol）",
+                                    lambda _e: self.run(["collab", "figure", "--trace", self.col_ftrace.get()]))
+        self.col_frefine = add_combo(8, "画图 3：视觉微调", "双图对比审视与排版坐标精修（默认 neon）",
+                                     lambda _e: self.run(["collab", "figure", "--refine", self.col_frefine.get()]))
+
+    def fill_collab(self):
+        c = self.state.get("collab") or {}
+        self.col_on.set(bool(c.get("enabled")))
+        self.col_calls_lbl.configure(text=f"今日协作调用：{c.get('calls_today', 0)} 次")
+        lead = c.get("lead") or "claude"
+        for v in self.col_lead.cget("values"):
+            if v.startswith(lead):
+                self.col_lead.set(v)
+                break
+
+        self.col_prov_map.clear()
+        prov_labels = []
+        auto_lbl = f"自动跟随第一栏反重力当前选择（当前：{c.get('provider_label') or c.get('provider') or '?'}）"
+        self.col_prov_map[auto_lbl] = "auto"
+        prov_labels.append(auto_lbl)
+        for opt in c.get("official_options") or []:
+            self.col_prov_map[opt["label"]] = opt["tag"]
+            prov_labels.append(opt["label"])
+        for st in self.state.get("stations") or []:
+            if st.get("has_key"):
+                gems = st.get("available_gemini") or []
+                lbl = f"中转站：{st['name']}（{'实测: ' + ','.join(gems) if gems else '无实测 Gemini'}）"
+                self.col_prov_map[lbl] = st["name"]
+                prov_labels.append(lbl)
+        self.col_gprov.configure(values=prov_labels)
+        cur_setting = c.get("provider_setting") or "auto"
+        picked_lbl = next((k for k, v in self.col_prov_map.items() if v == cur_setting), auto_lbl)
+        self.col_gprov.set(picked_lbl)
+
+        g_opts = c.get("gemini_options") or ["gemini-4-neon-high", "gemini-4-carbon-high"]
+        c_opts = c.get("codex_options") or ["gpt-6.1-sol", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.2-astra"]
+        for cb, opts, val in (
+            (self.col_writer, g_opts, c.get("model")),
+            (self.col_idea, g_opts, c.get("idea_model")),
+            (self.col_exec, c_opts, c.get("executor")),
+            (self.col_defend, c_opts, c.get("defender")),
+            (self.col_fdraft, g_opts, c.get("fig_draft")),
+            (self.col_ftrace, c_opts, c.get("fig_trace")),
+            (self.col_frefine, g_opts, c.get("fig_refine")),
+        ):
+            cb.configure(values=opts)
+            if val:
+                cb.set(val)
+
+    # ---- Tab 4: Unified Call Logs (调用日志) ----
+
+    def build_logs(self):
+        f = ttk.Frame(self.nb, padding=10)
+        self.nb.add(f, text="调用日志")
+        bar = ttk.Frame(f)
+        bar.pack(fill="x", pady=(0, 6))
+        ttk.Label(bar, text="来源筛选：").pack(side="left")
+        self.log_src = ttk.Combobox(bar, width=14, state="readonly", values=["all", "agy", "codex", "collab"])
+        self.log_src.set("all")
+        self.log_src.pack(side="left", padx=4)
+        self.log_src.bind("<<ComboboxSelected>>", lambda _e: self.load_logs())
+        ttk.Label(bar, text="（汇总反重力、Codex 与协作调用，绝不监控 Claude 官方账号）", foreground="#666").pack(side="left", padx=8)
+        ttk.Button(bar, text="刷新日志", command=self.load_logs).pack(side="right")
+
+        cols = ("时间", "来源", "结果", "去向", "模型", "耗时", "提问摘要")
+        self.log_tree = ttk.Treeview(f, columns=cols, show="headings", height=12)
+        for c, w in zip(cols, (80, 75, 65, 140, 210, 70, 410)):
+            self.log_tree.heading(c, text=c)
+            self.log_tree.column(c, width=w, anchor="w")
+        self.log_tree.pack(fill="both", expand=True)
+
+    def load_logs(self):
+        src = self.log_src.get() or "all"
+
+        def work():
+            code, text = run_cli(["log", "--json", "-n", "200", "--source", src], timeout=30)
+
+            def done():
+                if code != 0:
+                    return
+                try:
+                    rows = json.loads(text)
+                except ValueError:
+                    return
+                t = self.log_tree
+                t.delete(*t.get_children())
+                for r in reversed(rows):
+                    ts = (r.get("ts") or "")[11:19]
+                    st = "成功" if r.get("ok") else f"失败 {r.get('status') or 0}"
+                    ms = f"{(r.get('ms') or 0) / 1000:.1f}s"
+                    t.insert("", "end", values=(ts, r.get("source") or "-", st, r.get("route") or "-",
+                                                r.get("model") or "-", ms, (r.get("user") or "").replace("\n", " ")[:120]))
+
+            return done
+
+        self.background(work)
+
+    # ---- Tab 5: Unified Station Management, Check-in & Multi-Select Hot 100 Probe ----
+
+    def build_stations(self):
+        self.tab_stations = ttk.Frame(self.nb, padding=10)
+        self.nb.add(self.tab_stations, text="中转站管理与签到")
+
+        top = ttk.Frame(self.tab_stations)
+        top.pack(fill="x", pady=(0, 6))
         self.sched = tk.BooleanVar()
-        ttk.Checkbutton(top, text="自动签到（每天 00:10 与 12:10，任务计划程序）", variable=self.sched,
+        ttk.Checkbutton(top, text="自动每日签到与巡检（任务计划程序，默认每日一次查余额与测模型）", variable=self.sched,
                         command=lambda: self.run(["agy", "checkin", "--install" if self.sched.get() else "--uninstall"])
                         ).pack(side="left")
-        ttk.Button(top, text="立即签到", command=lambda: self.run(["agy", "checkin"])).pack(side="right")
-        cols = ("账户", "今天", "签到奖励", "签到后余额", "时间")
-        self.ck_tree = ttk.Treeview(f, columns=cols, show="headings", height=7)
-        for c, w in zip(cols, (140, 260, 90, 100, 140)):
-            self.ck_tree.heading(c, text=c)
-            self.ck_tree.column(c, width=w, anchor="w")
-        self.ck_tree.pack(fill="both", expand=True, pady=8)
-        lg = ttk.LabelFrame(f, text="登录 NewAPI 账户（站内有签到按钮的中转站）", padding=8)
-        lg.pack(fill="x")
-        ttk.Label(lg, text="中转站").pack(side="left", padx=(8, 4))
-        self.lg_relay = ttk.Combobox(lg, width=14, state="readonly")
-        self.lg_relay.pack(side="left")
-        self.lg_user = self.entry(lg, "用户名", 18)
-        self.lg_pw = self.entry(lg, "密码", 18, show="•")
-        ttk.Button(lg, text="登录并保存", command=lambda: (
-            self.run(["agy", "login", self.lg_relay.get(), self.lg_user.get()], self.lg_pw.get()),
-            self.lg_pw.delete(0, "end"))).pack(side="left", padx=8)
-        st = ttk.LabelFrame(f, text="添加登录即签到的站点（如 Agent Router）", padding=8)
-        st.pack(fill="x", pady=(8, 0))
-        r1 = ttk.Frame(st)
+        ttk.Button(top, text="全部立即签到", command=lambda: self.run(["agy", "checkin"])).pack(side="right", padx=3)
+        ttk.Button(top, text="全部查余额", command=lambda: self.run(["station", "balance"])).pack(side="right", padx=3)
+        ttk.Button(top, text="全部实测模型", command=lambda: self.enqueue_probe(None)).pack(side="right", padx=3)
+
+        ttk.Label(self.tab_stations, foreground="#555",
+                  text="支持按住 Ctrl / Shift 多选多个站点批量测模型（采用 LeetCode Hot 100 编程题，防封号建议每日 1～2 次；检测途中可随时继续点选其他站点排队）。"
+                  ).pack(anchor="w", pady=(0, 4))
+
+        cols = ("站点", "Key", "余额", "签到状态", "今日已测", "检测队列", "实测可用模型")
+        self.st_tree = ttk.Treeview(self.tab_stations, columns=cols, show="headings", height=9, selectmode="extended")
+        for c, w in zip(cols, (130, 80, 125, 130, 80, 90, 420)):
+            self.st_tree.heading(c, text=c)
+            self.st_tree.column(c, width=w, anchor="w")
+        self.st_tree.pack(fill="both", expand=True)
+
+        act = ttk.Frame(self.tab_stations)
+        act.pack(fill="x", pady=6)
+        ttk.Button(act, text="全选有Key站点", command=self.select_all_key_stations).pack(side="left")
+        ttk.Button(act, text="选今日未测", command=self.select_unprobed_today).pack(side="left", padx=4)
+        ttk.Button(act, text="实测所选站点模型（支持多选/排队）",
+                   command=lambda: self.selected_all(self.st_tree) and self.enqueue_probe(self.selected_all(self.st_tree))
+                   ).pack(side="left", padx=8)
+        ttk.Button(act, text="单站查余额", command=lambda: self.selected(self.st_tree) and self.run(
+            ["station", "balance", self.selected(self.st_tree)])).pack(side="left", padx=4)
+        ttk.Button(act, text="单站签到", command=lambda: self.selected(self.st_tree) and self.run(
+            ["agy", "checkin", self.selected(self.st_tree)])).pack(side="left", padx=4)
+        ttk.Button(act, text="查看/修改 API Key", command=self.edit_station_key_dialog).pack(side="left", padx=4)
+        ttk.Button(act, text="删除所选", command=lambda: self.selected(self.st_tree) and self.run(
+            ["station", "rm", self.selected(self.st_tree)],
+            confirm=f"删除中转站 {self.selected(self.st_tree)}？")).pack(side="right")
+
+        add = ttk.LabelFrame(self.tab_stations, text="新增或更新中转站 / 签到账号（一账号对应一 Key）", padding=8)
+        add.pack(fill="x", pady=(4, 0))
+        r1 = ttk.Frame(add)
         r1.pack(fill="x")
-        self.s_name = self.entry(r1, "名字", 12)
-        self.s_url = self.entry(r1, "地址", 28)
-        self.s_user = self.entry(r1, "用户名或邮箱", 22)
-        r2 = ttk.Frame(st)
+        self.s_name = self.entry(r1, "名字", 13)
+        self.s_url = self.entry(r1, "地址", 26)
+        self.s_key = self.entry(r1, "API Key", 26, show="•")
+        ttk.Label(r1, text="签到方式").pack(side="left", padx=(8, 4))
+        self.s_mode = ttk.Combobox(r1, width=10, state="readonly", values=["none", "newapi", "login", "browser", "sub2api"])
+        self.s_mode.set("none")
+        self.s_mode.pack(side="left")
+
+        r2 = ttk.Frame(add)
         r2.pack(fill="x", pady=(6, 0))
-        self.s_uid = self.entry(r2, "用户 ID（可空）", 10)
-        self.s_tok = self.entry(r2, "系统访问令牌（可空）", 26)
-        self.s_pw = self.entry(r2, "密码", 16, show="•")
-        ttk.Button(r2, text="保存", command=lambda: (
-            self.run(["agy", "site", self.s_name.get(), self.s_url.get(), self.s_user.get(),
-                      self.s_uid.get(), self.s_tok.get()], self.s_pw.get()),
-            self.s_pw.delete(0, "end"))).pack(side="left", padx=8)
+        self.s_user = self.entry(r2, "用户名/邮箱(可空)", 18)
+        self.s_uid = self.entry(r2, "用户ID(可空)", 10)
+        self.s_pw = self.entry(r2, "签到密码(可空)", 16, show="•")
+        ttk.Button(r2, text="保存中转站", command=self.save_new_station).pack(side="left", padx=10)
 
-    def fill_checkin(self):
-        ck = self.state["checkin"]
+    def select_all_key_stations(self):
+        self.st_tree.selection_remove(*self.st_tree.selection())
+        for iid in self.st_tree.get_children():
+            vals = self.st_tree.item(iid, "values")
+            if vals and vals[1] != "未配Key":
+                self.st_tree.selection_add(iid)
+
+    def select_unprobed_today(self):
+        self.st_tree.selection_remove(*self.st_tree.selection())
+        for iid in self.st_tree.get_children():
+            vals = self.st_tree.item(iid, "values")
+            if vals and vals[1] != "未配Key" and str(vals[4]).startswith("0/"):
+                self.st_tree.selection_add(iid)
+
+    def edit_station_key_dialog(self):
+        name = self.selected(self.st_tree)
+        if not name:
+            return
+        code, cur_key = run_cli(["station", "key", name], timeout=15)
+        new_k = simpledialog.askstring("查看 / 修改 API Key", f"站点 {name} 的 API Key：",
+                                       initialvalue=cur_key if code == 0 else "", parent=self.root)
+        if new_k is not None and new_k.strip():
+            st = next((x for x in (self.state.get("stations") or []) if x["name"] == name), {})
+            self.run(["station", "save", name, "--url", st.get("url") or "", "--key", new_k.strip()])
+
+    def save_new_station(self):
+        n, u, k = self.s_name.get().strip(), self.s_url.get().strip(), self.s_key.get().strip()
+        if not n or not u:
+            return
+        args = ["station", "save", n, "--url", u, "--mode", self.s_mode.get(),
+                "--user", self.s_user.get().strip(), "--uid", self.s_uid.get().strip()]
+        if k:
+            args += ["--key", k]
+        pw = self.s_pw.get() or None
+        self.s_key.delete(0, "end")
+        self.s_pw.delete(0, "end")
+        self.run(args, stdin_text=pw)
+
+    def fill_stations(self):
+        if not self.state:
+            return
+        ck = self.state.get("checkin") or {}
         self.sched.set(bool(ck.get("scheduled")))
-        t = self.ck_tree
+        prev_sel = set(self.selected_all(self.st_tree))
+        t = self.st_tree
         t.delete(*t.get_children())
-        import datetime
         today = datetime.date.today().isoformat()
-        names = set(ck["records"]) | {s["name"] for s in self.state["agy"]["sites"]} | \
-            {p["name"] for p in self.state["agy"]["providers"] if p.get("account")}
-        for n in sorted(names):
-            r = ck["records"].get(n) or {}
-            if r.get("status") == "error":
-                day = "失败 " + (r.get("error") or "")
-            elif r.get("status") == "wait":
-                day = "暂无可领"
+        max_daily = ((self.state.get("probe") or {}).get("daily_max")) or 2
+        for st in self.state.get("stations") or []:
+            n = st["name"]
+            r = (ck.get("records") or {}).get(n) or {}
+            if st.get("checkin_mode", "none") == "none":
+                ck_txt = "仅 API Key"
+            elif r.get("status") == "error":
+                ck_txt = "失败"
             elif r.get("date") == today:
-                day = "已签"
+                aw = r.get("awarded")
+                ck_txt = "今日已签" + (f" +${aw:.2f}" if aw is not None else "")
             else:
-                day = "未签"
-            aw = r.get("awarded")
-            t.insert("", "end", values=(n, day, "—" if aw is None else f"+${aw:.2f}", money(r.get("balance")),
-                                        short(r.get("at"))))
+                ck_txt = "今日未签"
+            q_state = "检测中…" if n in self.active_probes else ("排队中" if n in self.probe_queue else "空闲")
+            avail = st.get("available_models") or []
+            avail_txt = ("✓ " + "、".join(avail)) if avail else ("✗ 无可用模型" if st.get("probed_at") else "尚未实测")
+            iid = t.insert("", "end", values=(
+                n,
+                ("…" + st.get("key_tail", "")) if st.get("has_key") else "未配Key",
+                fmt_balance(st.get("balance")),
+                ck_txt,
+                f"{st.get('today_probes', 0)}/{max_daily} 次",
+                q_state,
+                avail_txt,
+            ))
+            if n in prev_sel:
+                t.selection_add(iid)
 
-    # ---- accounts ----
+    # ---- Tab 6: Claude Official Accounts ----
 
     def build_accounts(self, title, prefix, note):
         f = ttk.Frame(self.nb, padding=10)
@@ -306,6 +761,7 @@ class App:
             n = self.selected(tree)
             if n:
                 self.run(prefix + [verb, n] + list(extra), confirm=confirm.format(n=n))
+
         ttk.Button(b, text="切换到所选", command=lambda: act("use", "切换到 {n}？")).pack(side="left")
         ttk.Button(b, text="用当前账号覆盖所选", command=lambda: act("save", "用当前登录的账号覆盖 {n}？", ["--force"])
                    ).pack(side="left", padx=6)
@@ -323,14 +779,6 @@ class App:
         for p in data["profiles"]:
             t.insert("", "end", values=(p["name"], p.get("email") or "", short(p.get("savedAt")),
                                         "✓" if p.get("current") else ""))
-
-    def build_mac_only(self):
-        f = ttk.Frame(self.nb, padding=16)
-        self.nb.add(f, text="Antigravity / Codex")
-        ttk.Label(f, justify="left", text=(
-            "Antigravity 第三方模式与 Codex 分流依赖 macOS 的后台服务，只在 macOS 版提供。\n\n"
-            "Windows 上可用：Claude 与 Gemini CLI 多账号、中转站管理与余额、每日签到（任务计划程序）。")
-        ).pack(anchor="w")
 
 
 def main():

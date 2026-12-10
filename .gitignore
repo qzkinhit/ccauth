@@ -2,4 +2,9 @@
 *.zip
 .DS_Store
 __pycache__/
+.devin_task/
 mac/build/
+dist/
+build/
+*.spec
+ccauth_cli.py

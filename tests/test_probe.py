@@ -1,3 +1,4 @@
+import base64
 import contextlib
 import importlib.machinery
 import importlib.util
@@ -24,10 +25,18 @@ loader.exec_module(cli)
 KEY = "fixture-secret-only-for-loopback"
 CHAT_OK = {"choices": [{"message": {"content": "pong"}, "finish_reason": "stop"}]}
 CLAUDE_OK = {"type": "message", "content": [{"type": "text", "text": "pong"}]}
+GEMINI_OK = {"candidates": [{"content": {"parts": [{"text": "pong"}]}}]}
+RESP_OK = {"status": "completed", "object": "response", "output": [{"type": "message"}]}
 
 
 def catalog(*models):
     return {"data": [{"id": model} for model in models]}
+
+
+def fake_jwt(email):
+    hdr = base64.urlsafe_b64encode(b'{"alg":"none"}').decode().rstrip("=")
+    pl = base64.urlsafe_b64encode(json.dumps({"email": email}).encode()).decode().rstrip("=")
+    return f"{hdr}.{pl}.sig"
 
 
 class ProbeTests(unittest.TestCase):
@@ -82,12 +91,53 @@ class ProbeTests(unittest.TestCase):
             conn.commit()
         return db
 
-    def probe(self, name=None):
+    def probe(self, name=None, all_catalog=True, include_ccswitch=False, targets=None, force=False):
         with contextlib.redirect_stdout(io.StringIO()) as out:
-            cli.cmd_probe(name)
+            cli.cmd_probe(name, targets=targets, all_catalog=all_catalog, include_ccswitch=include_ccswitch, force=force)
         state = cli.probe_state()
         self.assertNotIn(KEY, out.getvalue() + json.dumps(state))
         return state["results"], out.getvalue()
+
+    def test_default_common_models_ignore_ccswitch_and_isolate_single_429(self):
+        def answer(path, body):
+            if body is None:
+                return 200, catalog("gpt-6.1-sol", "gpt-6.2-sol", "gemini-4-neon1",
+                                    "gemini-4-neon-xhigh", "gemini-4-carbon", "gemini-4-neon-cc-format",
+                                    "claude-irrelevant")
+            model = body.get("model") or ""
+            if path.endswith("gemini-4-neon-xhigh:generateContent"):
+                return 429, {"error": {"message": "rate limit on neon"}}
+            if path.endswith(("gemini-4-neon1:generateContent", "gemini-4-carbon:generateContent")):
+                return 200, GEMINI_OK
+            if path.endswith("/responses") and model == "gpt-6.1-sol":
+                return 200, RESP_OK
+            return 400, {"error": {"message": "no available channel for model"}}
+
+        root, calls = self.relay(answer)
+        noise_root, noise_calls = self.relay(lambda p, b: (200, CHAT_OK))
+        self.save("main-station", root, folder="sites", mode="key")
+        self.switch([
+            ("kimi", "Kimi Noise", {"provider": {"base_url": noise_root + "/v1", "api_key": KEY + "-k"},
+                                    "models": {"k": {"model": "k3"}}}),
+        ])
+        rows, _ = self.probe(all_catalog=False, include_ccswitch=False)
+        self.assertFalse(noise_calls)
+        self.assertEqual({r["site"] for r in rows}, {"main-station"})
+        by_model = {r["model"]: r for r in rows}
+        # Step 1 queried /v1/models (discovering gemini-4-neon1 & neon-xhigh), plus explicit GPT targets so unlisted models are never missed!
+        self.assertEqual(set(by_model), {
+            "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.2-astra",
+            "gemini-4-neon1", "gemini-4-neon-xhigh", "gemini-4-carbon"
+        })
+        self.assertTrue(by_model["gpt-6.1-sol"]["available"])
+        self.assertTrue(by_model["gemini-4-neon1"]["available"])
+        self.assertFalse(by_model["gemini-4-neon-xhigh"]["available"])
+        self.assertEqual(by_model["gemini-4-neon-xhigh"]["reason"], "请求限流")
+        # Crucial: single 429 on neon-xhigh did NOT skip carbon or neon1!
+        self.assertTrue(by_model["gemini-4-carbon"]["available"])
+        # Crucial: "no available channel" did NOT waste a fallback call to /v1/chat/completions
+        no_chan_calls = [p for p, b, *_ in calls if b and b.get("model") == "gpt-6.2-sol"]
+        self.assertEqual(no_chan_calls, [cli.PROBE_RESPONSES])
 
     def test_native_protocols_fallback_and_output_caps(self):
         def answer(path, body):
@@ -132,27 +182,30 @@ class ProbeTests(unittest.TestCase):
             if body is None:
                 continue
             if path.endswith("/responses"):
-                self.assertEqual(body["input"][0]["content"], [{"type": "input_text", "text": "ping"}])
+                prompt_txt = body["input"][0]["content"][0]["text"]
+                self.assertIn("LeetCode Hot 100", prompt_txt)
                 self.assertTrue(body["stream"])
                 self.assertFalse(body["store"])
                 cap = body["max_output_tokens"]
             elif path.endswith(":generateContent"):
                 self.assertEqual(headers["x-goog-api-key"], KEY)
-                self.assertEqual(body["contents"][0]["parts"], [{"text": "ping"}])
+                prompt_txt = body["contents"][0]["parts"][0]["text"]
+                self.assertIn("LeetCode Hot 100", prompt_txt)
                 cap = body["generationConfig"]["maxOutputTokens"]
             else:
                 if path.endswith("/messages"):
                     self.assertEqual(headers["x-api-key"], KEY)
                     self.assertEqual(headers["anthropic-version"], "2023-06-01")
-                self.assertEqual(body["messages"], [{"role": "user", "content": "ping"}])
+                prompt_txt = body["messages"][0]["content"]
+                self.assertIn("LeetCode Hot 100", prompt_txt)
                 cap = body.get("max_tokens", body.get("max_completion_tokens"))
-            self.assertIn(cap, range(1, 9))
+            self.assertEqual(cap, cli.PROBE_OUTPUT_CAP)
 
     def test_cc_switch_active_credentials_aliases_and_saved_lists(self):
         root, calls = self.relay(lambda p, b: (404, {}) if b is None else (200, CHAT_OK))
         wrong, forbidden = self.relay(lambda p, b: (500, {}))
         self.save("local", root, ["cached-chat"], folder="sites", mode="key")
-        self.save("web-login", wrong, folder="sites", mode="browser")
+        self.save("web-login", wrong, folder="sites", mode="browser", key="")
         config = ('model_provider = "active"\nmodel = "gpt-saved"\n[model_providers.inactive]\n'
                   f'base_url = "{wrong}"\n[model_providers.active]\nbase_url = "{root}/v1"\n')
         db = self.switch([
@@ -170,11 +223,11 @@ class ProbeTests(unittest.TestCase):
             ("claude", "Placeholder", {"env": {"ANTHROPIC_BASE_URL": wrong, "ANTHROPIC_AUTH_TOKEN": "${KEY}"}}),
         ])
         before = db.read_bytes()
-        sites, _ = cli.probe_sites()
+        sites, _ = cli.probe_sites(include_ccswitch=True)
         self.assertEqual({s["name"]: s["models"] for s in sites}, {
             "local": ["cached-chat", "listed-chat", "gpt-saved"], "Claude": ["claude-saved"],
             "Gemini": ["gemini-saved"], "Kimi": ["kimi-saved"], "O": ["model-id"]})
-        results, _ = self.probe("Switch alias")
+        results, _ = self.probe("Switch alias", all_catalog=True, include_ccswitch=True)
         self.assertEqual({r["site"] for r in results}, {"local"})
         self.assertEqual({r["model"] for r in results}, {"cached-chat", "listed-chat", "gpt-saved"})
         self.assertEqual(sum(body is None for _, body, _, _ in calls), 1)
@@ -202,7 +255,7 @@ class ProbeTests(unittest.TestCase):
             ("gemini", "Gemini", {"env": {"GOOGLE_GEMINI_BASE_URL": first + "/v1beta", "GEMINI_API_KEY": KEY}}),
             ("claude", "Claude", {"env": {"ANTHROPIC_BASE_URL": second, "ANTHROPIC_AUTH_TOKEN": KEY + "-b"}}),
         ])
-        rows, _ = self.probe()
+        rows, _ = self.probe(all_catalog=True, include_ccswitch=True)
         self.assertEqual(len(rows), 4)
         self.assertTrue(all(r["available"] for r in rows))
         self.assertEqual(len(gemini_calls), 4)
@@ -222,7 +275,7 @@ class ProbeTests(unittest.TestCase):
                                          if b is None else (status, {"error": {"code": "insufficient_user_quota",
                                                                               "message": KEY}}))
                 self.save("one", root)
-                rows, _ = self.probe("one")
+                rows, _ = self.probe("one", force=True)
                 tested = next(r for r in rows if r["model"] == "gpt-first")
                 self.assertIs(tested["available"], False)
                 self.assertEqual(tested["http_status"], status)
@@ -233,16 +286,20 @@ class ProbeTests(unittest.TestCase):
                 self.assertTrue(all(r["available"] is None and r["http_status"] is None and
                                     r["endpoint"] is None and r["elapsed_ms"] is None for r in skipped))
 
-    def test_catalog_rate_limit_stops_same_host_but_not_other_hosts(self):
-        root, calls = self.relay(lambda p, b: (429, {"message": KEY}))
-        other, _ = self.relay(lambda p, b: (200, catalog("active")) if b is None else (200, CHAT_OK))
-        self.save("a", root, ["saved-model"])
-        self.save("b", root + "/second", ["another-model"], key=KEY + "-b")
-        self.save("c", other)
+    def test_catalog_auth_failure_skips_same_key_models_without_blocking_sibling_key(self):
+        def answer(path, body):
+            if path.startswith("/a/"):
+                return 401, {"message": KEY}
+            if body is None:
+                return 200, catalog("another-model")
+            return 200, CHAT_OK
+
+        root, calls = self.relay(answer)
+        self.save("a", root + "/a", ["saved-model"])
+        self.save("b", root + "/b", ["another-model"], key=KEY + "-b")
         rows, _ = self.probe()
-        self.assertEqual(len(calls), 1)
-        self.assertEqual([(r["site"], r["available"], r["http_status"]) for r in rows],
-                         [("a", None, 429), ("a", None, None), ("b", None, None), ("c", True, 200)])
+        self.assertEqual([(r["site"], r["model"], r["available"], r["http_status"]) for r in rows],
+                         [("a", "saved-model", None, None), ("b", "another-model", True, 200)])
 
     def test_unusable_responses_and_no_forwarding_on_redirect(self):
         target, forwarded = self.relay(lambda p, b: (200, CHAT_OK))
@@ -353,11 +410,12 @@ class ProbeTests(unittest.TestCase):
         cache.chmod(0o644)
         env = dict(os.environ, HOME=str(self.home), CCAUTH_HOME=str(self.store), CCAUTH_LANG="zh",
                    CCAUTH_AGY_PORT="0", CCAUTH_CODEX_PORT="0", CLAUDE_CONFIG_DIR=str(self.home / ".claude"))
+
         def invoke(*args):
             return subprocess.run([sys.executable, str(CLI), *args], check=True, env=env,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
-        result = invoke("probe", "example")
+        result = invoke("probe", "example", "--all")
         self.assertIn("claude-cli", result.stdout)
         self.assertIn(cli.PROBE_MESSAGES, result.stdout)
         self.assertNotIn(KEY, result.stdout + result.stderr + cache.read_text())
@@ -389,6 +447,248 @@ class ProbeTests(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 cli.cmd_probe()
         self.assertFalse(calls)
+
+    def test_station_registry_persists_last_known_balance_across_outage(self):
+        cli.station_save("demo", url="https://relay.example.invalid/v1", key=KEY, checkin_mode="none")
+        info = cli.station_read("demo")
+        self.assertEqual(info["url"], "https://relay.example.invalid")
+        self.assertEqual(info["key"], KEY)
+        cli.station_record_balance("demo", left=128.5)
+        self.assertEqual(cli.station_saved_balance("demo")["left"], 128.5)
+        # Subsequent upstream error MUST retain last known left=128.5
+        after = cli.station_record_balance("demo", err="TLS handshake EOF")
+        self.assertEqual(after["left"], 128.5)
+        self.assertEqual(after["error"], "TLS handshake EOF")
+
+    def test_codex_official_accounts_and_standalone_sync(self):
+        codex_dir = self.home / ".codex"
+        codex_dir.mkdir(parents=True, exist_ok=True)
+        (codex_dir / "config.toml").write_text('model = "gpt-5.3-codex"\n')
+        (codex_dir / "auth.json").write_text(json.dumps({
+            "auth_mode": "chatgpt",
+            "tokens": {"id_token": fake_jwt("alice@example.com"), "access_token": "tok-a", "account_id": "acc-1"}
+        }))
+        with contextlib.redirect_stdout(io.StringIO()):
+            cli.ccmd_save_official("alice", force=True)
+        cli.codex_official_write("bob", {
+            "auth_mode": "chatgpt",
+            "tokens": {"id_token": fake_jwt("bob@example.com"), "access_token": "tok-b", "account_id": "acc-2"}
+        })
+        self.assertEqual(cli.codex_official_names(), ["alice", "bob"])
+        # Test standalone codex_sync when config.toml had no model_provider
+        cli.station_save("s1", url="https://s1.example.invalid", key=KEY)
+        st = cli.codex_state()
+        st["enabled"] = True
+        st["relay"] = "s1"
+        st["main"] = "gpt-6.1-sol"
+        cli.codex_state_save(st)
+        cli.codex_sync(quiet=True, force=True)
+        cfg_txt = (codex_dir / "config.toml").read_text()
+        self.assertIn('model_provider = "ccauth"', cfg_txt)
+        self.assertIn("[model_providers.ccauth]", cfg_txt)
+
+    def test_collab_six_roles_gemini_lead_and_unified_logs_exclude_claude(self):
+        cli.station_save("gem-relay", url="https://gem.example.invalid", key=KEY)
+        st = cli.collab_state()
+        st.update({
+            "enabled": True,
+            "lead": "gemini",
+            "provider": "gem-relay",
+            "idea_model": "gemini-4-neon",
+            "executor": "gpt-6.1-sol",
+            "defender": "gpt-6.2-astra",
+            "fig_draft": "gemini-4-neon",
+            "fig_trace": "gpt-6.1-sol",
+            "fig_refine": "gemini-4-neon",
+        })
+        cli.collab_state_save(st)
+        cli.collab_write_blocks(True)
+
+        gem_md = self.home / ".gemini" / "config" / "GEMINI.md"
+        gem_link = self.home / ".gemini" / "GEMINI.md"
+        agents_md = self.home / ".codex" / "AGENTS.md"
+        claude_md = self.home / ".claude" / "CLAUDE.md"
+
+        self.assertTrue(gem_md.exists())
+        self.assertTrue(gem_link.exists())
+        text = gem_md.read_text(encoding="utf-8")
+        self.assertIn("反重力 Antigravity (Gemini)", text)
+        self.assertIn("ccauth collab defend", text)
+        self.assertIn("ccauth collab ideas", text)
+        self.assertIn("ccauth collab draw", text)
+        self.assertTrue(agents_md.exists())
+        self.assertFalse(claude_md.exists())
+
+        # Create a mock Antigravity transcript containing both a Gemini call and a Claude call
+        tdir = self.home / ".gemini" / "antigravity" / "brain" / "conv-1" / ".system_generated" / "logs"
+        tdir.mkdir(parents=True, exist_ok=True)
+        (tdir / "transcript.jsonl").write_text("\n".join([
+            json.dumps({"type": "USER_INPUT", "content": "<USER_REQUEST>hello research</USER_REQUEST>"}),
+            json.dumps({"type": "PLANNER_RESPONSE", "created_at": "2026-12-10T10:00:00Z",
+                        "model": "gemini-3.1-pro", "input_tokens": 100, "output_tokens": 50,
+                        "content": "gemini answer", "status": "DONE"}),
+            json.dumps({"type": "PLANNER_RESPONSE", "created_at": "2026-12-10T10:01:00Z",
+                        "model": "claude-opus-4-6", "content": "claude answer must be excluded", "status": "DONE"}),
+        ]) + "\n", encoding="utf-8")
+
+        logs = cli.unified_log_lines(n=20)
+        models_logged = [r.get("model") for r in logs]
+        self.assertIn("gemini-3.1-pro", models_logged)
+        self.assertTrue(all("claude" not in (m or "").lower() for m in models_logged))
+
+    def test_config_export_and_import_roundtrip(self):
+        cli.station_save("share-site", url="https://share.example.invalid", key=KEY, checkin_mode="login",
+                         username="researcher", user_id="42", access_token="tok-secret", password="pw-secret")
+        cli.station_record_balance("share-site", left=88.0)
+        st = cli.collab_state()
+        st["lead"] = "gemini"
+        st["defender"] = "gpt-6.2-astra"
+        cli.collab_state_save(st)
+
+        full_bundle = self.home / "full.json"
+        safe_bundle = self.home / "safe.json"
+        with contextlib.redirect_stdout(io.StringIO()):
+            cli.cmd_export([str(full_bundle)])
+            cli.cmd_export([str(safe_bundle), "--no-keys"])
+
+        self.assertIn(KEY, full_bundle.read_text())
+        self.assertNotIn("pw-secret", full_bundle.read_text())
+        self.assertNotIn(KEY, safe_bundle.read_text())
+
+        # Import full_bundle into a fresh STORE
+        other_store = self.home / ".ccauth-friend"
+        with patch.object(cli, "STORE", str(other_store)), contextlib.redirect_stdout(io.StringIO()):
+            cli.cmd_import([str(full_bundle)])
+            imported = cli.station_read("share-site")
+            self.assertEqual(imported["url"], "https://share.example.invalid")
+            self.assertEqual(imported["key"], KEY)
+            self.assertEqual(imported["password"], "")
+            self.assertEqual(cli.station_saved_balance("share-site")["left"], 88.0)
+            self.assertEqual(cli.collab_state()["lead"], "gemini")
+
+    def test_hot100_multi_select_probe_and_daily_antiban_limit(self):
+        r1, c1 = self.relay(lambda p, b: (200, catalog("gpt-6.1-sol")) if b is None else (200, RESP_OK))
+        r2, c2 = self.relay(lambda p, b: (200, catalog("gemini-4-neon1")) if b is None else (200, GEMINI_OK))
+        r3, c3 = self.relay(lambda p, b: (200, catalog("gpt-6-astra")) if b is None else (200, RESP_OK))
+        cli.station_save("s1", url=r1, key=KEY + "-1")
+        cli.station_save("s2", url=r2, key=KEY + "-2")
+        cli.station_save("s3", url=r3, key=KEY + "-3")
+
+        # 1. Multi-select list ["s1", "s2"] probes s1 and s2 only, leaving s3 untouched.
+        rows, _ = self.probe(["s1", "s2"], all_catalog=True)
+        self.assertEqual({r["site"] for r in rows}, {"s1", "s2"})
+        self.assertFalse(c3)
+        st_ui = {x["name"]: x for x in cli.gui_state()["stations"]}
+        self.assertEqual(st_ui["s1"]["today_probes"], 1)
+        self.assertEqual(st_ui["s2"]["today_probes"], 1)
+        self.assertEqual(st_ui["s3"]["today_probes"], 0)
+
+        # 2. Comma-separated multi-select "s1,s3" increments s1->2, s3->1, preserving s2's rows!
+        rows2, _ = self.probe("s1,s3", all_catalog=True)
+        self.assertEqual({r["site"] for r in rows2}, {"s1", "s2", "s3"})
+        st_ui2 = {x["name"]: x for x in cli.gui_state()["stations"]}
+        self.assertEqual(st_ui2["s1"]["today_probes"], 2)
+        self.assertEqual(st_ui2["s2"]["today_probes"], 1)
+        self.assertEqual(st_ui2["s3"]["today_probes"], 1)
+
+        # 3. Third probe on s1 same day is blocked by PROBE_DAILY_MAX=2 anti-ban guard without hitting upstream!
+        c1.clear()
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            cli.cmd_probe("s1", all_catalog=True)
+        self.assertFalse(c1)
+
+        # 4. Mixed batch "s1,s2" skips throttled s1 (preserving s1's rows) while probing s2 (1 -> 2).
+        c1.clear()
+        rows3, out3 = self.probe("s1,s2", all_catalog=True)
+        self.assertIn("防封号保护", out3)
+        self.assertFalse(c1)
+        self.assertEqual({r["site"] for r in rows3}, {"s1", "s2", "s3"})
+        self.assertEqual({x["name"]: x["today_probes"] for x in cli.gui_state()["stations"]},
+                         {"s1": 2, "s2": 2, "s3": 1})
+
+        # 5. Explicit --force overrides daily anti-ban limit.
+        self.probe("s1", all_catalog=True, force=True)
+        self.assertTrue(c1)
+        st_ui3 = {x["name"]: x for x in cli.gui_state()["stations"]}
+        self.assertEqual(st_ui3["s1"]["today_probes"], 3)
+
+    def test_one_click_sync_available_prunes_dead_relays_while_preserving_stations(self):
+        gem_url, _ = self.relay(lambda p, b: (200, catalog("gemini-4-neon1")) if b is None else (200, GEMINI_OK))
+        cdx_url, _ = self.relay(lambda p, b: (200, catalog("gpt-6.1-sol", "gpt-6.2-astra")) if b is None else (200, RESP_OK))
+        dead_url, _ = self.relay(lambda p, b: (200, catalog("gpt-6.1-sol", "gemini-4-neon"))
+                                 if b is None else (400, {"error": {"message": "no available channel"}}))
+
+        cli.station_save("gem-ok", url=gem_url, key=KEY + "-g")
+        cli.station_save("cdx-ok", url=cdx_url, key=KEY + "-c")
+        cli.station_save("dead-relay", url=dead_url, key=KEY + "-d")
+
+        # Seed dead-relay into both Tab 1 (Antigravity) and Tab 2 (Codex)
+        with contextlib.redirect_stdout(io.StringIO()):
+            cli.acmd_add_from_station("dead-relay")
+            cli.ccmd_route_add("dead-relay", "gpt-6.1-sol")
+        self.assertIn("dead-relay", cli.agy_provider_names())
+        self.assertIn("dead-relay", cli.codex_enabled_stations())
+
+        self.probe(all_catalog=True)
+        with contextlib.redirect_stdout(io.StringIO()):
+            cli.acmd_sync_available()
+            cli.ccmd_sync_available()
+
+        # Tab 1 keeps only gem-ok with gemini-4-neon1; dead-relay is pruned from Tab 1
+        self.assertEqual(cli.agy_provider_names(), ["gem-ok"])
+        self.assertEqual(cli.agy_provider("gem-ok")["models"], ["gemini-4-neon1"])
+
+        # Tab 2 keeps only cdx-ok with verified GPT tiers; dead-relay is pruned from Tab 2
+        self.assertEqual(cli.codex_enabled_stations(), ["cdx-ok"])
+        route_models = [tier[0]["model"] for tier in cli.codex_state()["routes"]]
+        self.assertEqual(set(route_models), {"gpt-6.1-sol", "gpt-6.2-astra"})
+
+        # Tab 5 (Station Management) still preserves all 3 stations & keys intact!
+        self.assertEqual(set(cli.station_names()), {"gem-ok", "cdx-ok", "dead-relay"})
+        self.assertEqual(cli.station_read("dead-relay")["key"], KEY + "-d")
+
+    def test_collab_official_antigravity_account_provider(self):
+        bin_dir = self.home / ".local" / "bin"
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        fake_agy = bin_dir / "agy"
+        fake_agy.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "assert 'GEMINI_API_KEY' not in os.environ\n"
+            "assert os.path.exists('collab_input.md')\n"
+            "txt = open('collab_input.md', encoding='utf-8').read()\n"
+            "assert 'Theorem 4.2' in txt\n"
+            "print(json.dumps({'status': 'SUCCESS', 'response': 'OFFICIAL_AGY_REVIEW_DONE', "
+            "'usage': {'input_tokens': 321, 'output_tokens': 64}}))\n",
+            encoding="utf-8",
+        )
+        fake_agy.chmod(0o755)
+
+        blob = "go-keyring-base64:" + base64.b64encode(
+            json.dumps({"id_token_email": "researcher@example.edu", "token": "{}"}).encode()
+        ).decode()
+        cli.agy_official_write("edu", blob)
+        st = cli.agy_state()
+        st["official_profile"] = "edu"
+        cli.agy_state_save(st)
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            cli.collab_main(["provider", "official"])
+
+        c_ui = cli.gui_collab()
+        self.assertEqual(c_ui["provider"], "official")
+        self.assertEqual(c_ui["provider_setting"], "official")
+        self.assertTrue(any(o["tag"] == "official:edu" for o in c_ui["official_options"]))
+
+        manuscript = self.home / "paper.md"
+        review_out = self.home / "review.md"
+        manuscript.write_text("Theorem 4.2 establishes convergence.", encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()):
+            cli.collab_call("review", [str(manuscript)], str(review_out), None)
+        self.assertEqual(review_out.read_text(encoding="utf-8").strip(), "OFFICIAL_AGY_REVIEW_DONE")
+
+        logs = cli.unified_log_lines(n=10, source="collab")
+        self.assertTrue(any("official" in (r.get("route") or "") and r.get("in_tokens") == 321 for r in logs))
 
 
 if __name__ == "__main__":
