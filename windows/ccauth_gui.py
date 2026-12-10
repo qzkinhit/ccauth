@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import tkinter as tk
+import webbrowser
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from tkinter.scrolledtext import ScrolledText
 
@@ -98,6 +99,7 @@ class App:
         self.build_agy()
         self.build_codex()
         self.build_collab()
+        self.build_writing()
         self.build_logs()
         self.build_stations()
         self.claude = self.build_accounts("Claude 账号", [], "切换后重启 claude 会话生效；ccauth 绝不代理或监控 Claude 官方请求。")
@@ -175,6 +177,7 @@ class App:
         self.fill_agy()
         self.fill_codex()
         self.fill_collab()
+        self.fill_writing()
         self.fill_stations()
         self.fill_accounts(self.claude, self.state["claude"])
         if self.selftest and self.selftest_ok is None:
@@ -555,7 +558,119 @@ class App:
             if val:
                 cb.set(val)
 
-    # ---- Tab 4: Unified Call Logs (调用日志) ----
+    # ---- Tab 4: Scientific Writing Rules (写作规则，默认开启 + research-builder 提取) ----
+
+    def build_writing(self):
+        f = ttk.Frame(self.nb, padding=10)
+        self.nb.add(f, text="写作规则")
+
+        top = ttk.Frame(f)
+        top.pack(fill="x", pady=(0, 6))
+        self.wrt_on = tk.BooleanVar(value=True)
+        ttk.Checkbutton(top, text="启用科研与技术写作规则提示词自动注入（默认开启，可随时关闭）", variable=self.wrt_on,
+                        command=lambda: self.run(["writing", "on" if self.wrt_on.get() else "off"])).pack(side="left")
+        ttk.Button(top, text="扫描文稿违禁词…", command=self.check_manuscript_dialog).pack(side="right", padx=3)
+        ttk.Button(top, text="开源主页 research-builder",
+                   command=lambda: webbrowser.open("https://github.com/qzkinhit/research-builder")).pack(side="right", padx=3)
+        ttk.Button(top, text="从 research-builder 自动提取最新词库",
+                   command=lambda: self.run(["writing", "sync-rb"])).pack(side="right", padx=3)
+
+        core = ttk.LabelFrame(f, text="软件内置三大核心总则（写死底座，源自开源体系 github.com/qzkinhit/research-builder）", padding=8)
+        core.pack(fill="x", pady=(0, 6))
+        ttk.Label(core, justify="left", wraplength=1040, foreground="#333", text=(
+            "1. Remove all mannered prose：科学严谨，正文严禁破折号（—— / — / ---）和分号（；/ ;）句式，不滥用冒号解释与括号夹注，禁用修辞短句、对仗排比与拟人化表达。\n"
+            "2. 格赖斯合作原则与四项会话准则：信息充分不冗余、论述真实有依据、回应紧扣问题、表达清晰有序，彻底杜绝 AI 口吻、元话术铺垫与谜语人悬念。\n"
+            "3. 大同行线性可读性：假定审稿人为大同行，保证从前往后顺畅读懂，首次出现即给定义，图注表注自足，减少读者往后翻找定义。"
+        )).pack(anchor="w")
+
+        mid = ttk.Frame(f)
+        mid.pack(fill="both", expand=True)
+
+        # Left pane: Banned words
+        left = ttk.LabelFrame(mid, text="科研写作禁用词红线（中英文双语 + 自定义）", padding=6)
+        left.pack(side="left", fill="both", expand=True, padx=(0, 4))
+        bcols = ("禁用词", "语种", "分类/来源", "状态")
+        self.ban_tree = ttk.Treeview(left, columns=bcols, show="headings", height=7)
+        for c, w in zip(bcols, (140, 50, 140, 60)):
+            self.ban_tree.heading(c, text=c)
+            self.ban_tree.column(c, width=w, anchor="w")
+        self.ban_tree.pack(fill="both", expand=True)
+        bb = ttk.Frame(left)
+        bb.pack(fill="x", pady=(6, 0))
+        self.ban_entry = ttk.Entry(bb, width=22)
+        self.ban_entry.pack(side="left")
+        ttk.Button(bb, text="添加违禁词", command=self.add_banned_word).pack(side="left", padx=4)
+        ttk.Button(bb, text="停用/删除所选", command=self.toggle_selected_banned).pack(side="right")
+
+        # Right pane: Terminology normalization
+        right = ttk.LabelFrame(mid, text="科研术语规范对照（误用词 → 标准严谨术语）", padding=6)
+        right.pack(side="left", fill="both", expand=True, padx=(4, 0))
+        tcols = ("误用/不规范词", "标准严谨术语", "说明", "状态")
+        self.term_tree = ttk.Treeview(right, columns=tcols, show="headings", height=7)
+        for c, w in zip(tcols, (145, 195, 220, 55)):
+            self.term_tree.heading(c, text=c)
+            self.term_tree.column(c, width=w, anchor="w")
+        self.term_tree.pack(fill="both", expand=True)
+        tb = ttk.Frame(right)
+        tb.pack(fill="x", pady=(6, 0))
+        self.term_bad_e = self.entry(tb, "误用词", 12)
+        self.term_good_e = self.entry(tb, "→ 标准术语", 16)
+        ttk.Button(tb, text="添加规范", command=self.add_term_norm).pack(side="left", padx=6)
+        ttk.Button(tb, text="停用/删除所选", command=self.toggle_selected_term).pack(side="right")
+
+    def check_manuscript_dialog(self):
+        paths = filedialog.askopenfilenames(
+            title="选择待检文稿（.tex / .md / .txt / .docx / .pptx）",
+            filetypes=[("学术与技术文稿", "*.tex *.md *.txt *.docx *.pptx"), ("所有文件", "*.*")])
+        if paths:
+            self.run(["writing", "check"] + list(paths))
+
+    def add_banned_word(self):
+        v = self.ban_entry.get().strip()
+        if v:
+            self.ban_entry.delete(0, "end")
+            self.run(["writing", "ban", "add", v])
+
+    def toggle_selected_banned(self):
+        sel = self.ban_tree.selection()
+        if not sel:
+            return
+        vals = self.ban_tree.item(sel[0], "values")
+        word, status = vals[0], vals[3]
+        self.run(["writing", "ban", "rm" if status == "生效" else "enable", word])
+
+    def add_term_norm(self):
+        b, g = self.term_bad_e.get().strip(), self.term_good_e.get().strip()
+        if b and g:
+            self.term_bad_e.delete(0, "end")
+            self.term_good_e.delete(0, "end")
+            self.run(["writing", "term", "add", b, g])
+
+    def toggle_selected_term(self):
+        sel = self.term_tree.selection()
+        if not sel:
+            return
+        vals = self.term_tree.item(sel[0], "values")
+        bad_w, status = vals[0], vals[3]
+        self.run(["writing", "term", "rm" if status == "生效" else "enable", bad_w])
+
+    def fill_writing(self):
+        w = (self.state or {}).get("writing") or {}
+        self.wrt_on.set(bool(w.get("enabled", True)))
+        bt = self.ban_tree
+        bt.delete(*bt.get_children())
+        for item in w.get("banned_items") or []:
+            bt.insert("", "end", values=(
+                item["term"], item["lang"], item["cat"], "生效" if item.get("enabled") else "已停用"
+            ))
+        tt_tree = self.term_tree
+        tt_tree.delete(*tt_tree.get_children())
+        for item in w.get("term_items") or []:
+            tt_tree.insert("", "end", values=(
+                item["bad"], item["good"], item.get("note") or "", "生效" if item.get("enabled") else "已停用"
+            ))
+
+    # ---- Tab 5: Unified Call Logs (调用日志) ----
 
     def build_logs(self):
         f = ttk.Frame(self.nb, padding=10)

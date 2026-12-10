@@ -11,8 +11,10 @@ Repository: https://github.com/qzkinhit/ccauth
 License: MIT
 """
 
+import ast
 import base64
 import hashlib
+import html
 import io
 import json
 import os
@@ -26,6 +28,7 @@ import tempfile
 import time
 import unicodedata
 import urllib.parse
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime
@@ -36,11 +39,11 @@ if os.name == "nt":
 else:
     import fcntl
 
-VERSION = "1.7.0"
+VERSION = "1.8.0"
 NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
 RESERVED = {"save", "use", "list", "ls", "status", "current", "rm", "remove",
             "help", "version", "path", "gemini", "agy", "official", "codex", "state", "collab",
-            "station", "stations", "log", "logs", "export", "import", "daily"}
+            "station", "stations", "log", "logs", "export", "import", "daily", "writing", "write-rules"}
 
 # Account-scoped caches in the global config. They describe the previous
 # account's subscription and model entitlements, so they must be dropped on
@@ -7581,6 +7584,8 @@ def collab_call(task, files, out, note, model=None, provider=None, search=False,
               "ideas": COLLAB_IDEAS_ZH if zh else COLLAB_IDEAS_EN}[task]
     if venue and task == "review":
         system += "\n" + (COLLAB_VENUE_ZH if zh else COLLAB_VENUE_EN).format(venue=venue)
+    if task in ("review", "explain") and writing_enabled():
+        system += "\n\n" + writing_render_block(compact=True)
     text = "\n\n".join(parts)
     if note:
         text = (tt("Extra instruction: ", "额外要求：") + note + "\n\n" + text)
@@ -9457,6 +9462,7 @@ def cmd_export(rest):
     codex_out = {k: cs.get(k) for k in ("main", "subagent", "subagent_effort", "relay",
                                         "fallback_models", "routes", "stations", "enabled")}
     col_out = dict(collab_state())
+    wrt_out = dict(writing_state())
 
     bundle = {
         "ccauth_export_version": 1,
@@ -9473,6 +9479,7 @@ def cmd_export(rest):
         "agy_active": agy_state().get("active") if agy_state().get("active") != "official" else "official",
         "codex": codex_out,
         "collab": col_out,
+        "writing": wrt_out,
     }
     if inc_official:
         bundle["official_accounts"] = {
@@ -9583,6 +9590,12 @@ def cmd_import(rest):
         if col.get("enabled"):
             collab_write_blocks(True)
 
+    if isinstance(bundle.get("writing"), dict):
+        wrt = writing_state() if not replace else {}
+        wrt.update(bundle["writing"])
+        writing_state_save(wrt)
+        writing_write_blocks(writing_enabled(wrt))
+
     offs = bundle.get("official_accounts")
     if isinstance(offs, dict):
         for n, d in (offs.get("claude") or {}).items():
@@ -9599,6 +9612,1035 @@ def cmd_import(rest):
     tail_note = f"（其中 {', '.join(missing_keys)} 尚未填 API Key，可在「中转站管理与签到」中补充）" if missing_keys else ""
     print(tt(f"Imported {imported_stations} stations, {imported_agy} Antigravity configs, Codex routes and Collaboration settings.",
              f"已成功导入 {imported_stations} 个中转站、{imported_agy} 个反重力配置、Codex 分流与协作模式配置{tail_note}"))
+
+
+# ---- scientific writing rules, banned terms & terminology normalization ----
+# Derived from and syncable with https://github.com/qzkinhit/research-builder
+
+RESEARCH_BUILDER_URL = "https://github.com/qzkinhit/research-builder"
+BIWRITE_URL = "https://github.com/zzccppp/biwrite"
+WRITING_BEGIN = "<!-- ccauth writing: begin -->"
+WRITING_END = "<!-- ccauth writing: end -->"
+WRITING_CLIENTS = ("claude", "gemini", "codex")
+
+WRITING_CORE_PRINCIPLES_ZH = [
+    {
+        "id": "no_mannered_prose",
+        "title": "去矫饰文风与标点句式硬禁令（Remove all mannered prose）",
+        "detail": (
+            "Remove all mannered prose，全程保持科学严谨、平实克制的学术陈述。"
+            "正文严禁使用破折号（中文 ——、英文 — / – /  -- 、LaTeX ---）和分号（；与 ;）句式"
+            "（长句一律拆为独立短句或改用逗号加明确连词，代码、公式 \\; 与数值区间除外），"
+            "不要滥用冒号做解释说明，尽量不要滥用括号夹注，不要使用修辞性短句、戏剧化单句收尾、"
+            "凑三项对仗排比、「不是 A 而是 B / 不仅是 A 更是 B / not merely X, but Y」式膨胀对照"
+            "以及任何拟人化表达（模型、方法与系统没有心智，严禁写「认为 / 意识到 / 察觉 / 拒绝 / 想要 / 学会 / "
+            "believes / realizes / refuses / knows」，直接写其数学运算、输入输出与判定条件）。"
+        ),
+    },
+    {
+        "id": "grice_maxims",
+        "title": "格赖斯合作原则与四项会话准则（拒绝 AI 口吻、套话与谜语人）",
+        "detail": (
+            "以格赖斯合作原则（Grice's Cooperative Principle）及量、质、关系、方式四项会话准则为指导："
+            "信息充分而不冗余（同一观点只写一次，不复述读者已知背景或图表已有数字），"
+            "论述真实且有依据（每个数字对齐唯一实验记录出处，论断可证伪，不堆砌「本文并不声称 / 在一定程度上可能」等防御性免责套话），"
+            "回应紧扣问题（每段首句直给核心论点或结论，删去铺垫寒暄），"
+            "表达清晰有序（主谓宾明确）；在不牺牲准确性与必要深度的前提下提高沟通效率，"
+            "彻底杜绝 AI 口吻、元话术铺垫与「谜语人」式悬念卖关子（引用图表时直接写明该图表证实的具体结论）。"
+        ),
+    },
+    {
+        "id": "linear_readability",
+        "title": "面向大同行审稿人的自前向后线性可读性（减少往后翻找定义）",
+        "detail": (
+            "假定审稿人是大同行而非细分小方向专家，行文必须让读者从前往后顺畅读懂，"
+            "严禁先抛出未定义的符号、缩写或自造黑话而迫使读者往后翻找定义。"
+            "每个术语、数学符号与缩写在首次出现处即给出清晰定义或同位语说明，全文严格一词一义、一符一义。"
+            "图注与表注必须自足（在题注内展开图表出现的缩写与数学符号，并点明一句核心结论），确保审稿人先看图表也能独立读懂。"
+        ),
+    },
+]
+
+WRITING_BUILTIN_BANNED = [
+    # 中文 AI 黑话与空洞管理词
+    {"term": "红线", "lang": "zh", "cat": "AI黑话与空洞词"},
+    {"term": "闭环", "lang": "zh", "cat": "AI黑话与空洞词"},
+    {"term": "抓手", "lang": "zh", "cat": "AI黑话与空洞词"},
+    {"term": "赋能", "lang": "zh", "cat": "AI黑话与空洞词"},
+    {"term": "护城河", "lang": "zh", "cat": "AI黑话与空洞词"},
+    {"term": "组合拳", "lang": "zh", "cat": "AI黑话与空洞词"},
+    {"term": "底座", "lang": "zh", "cat": "AI黑话与空洞词"},
+    {"term": "打通", "lang": "zh", "cat": "AI黑话与空洞词"},
+    {"term": "新范式", "lang": "zh", "cat": "AI黑话与空洞词"},
+    {"term": "颗粒度", "lang": "zh", "cat": "AI黑话与空洞词"},
+    {"term": "心智", "lang": "zh", "cat": "AI黑话与空洞词"},
+    {"term": "兜底", "lang": "zh", "cat": "AI黑话与空洞词"},
+    {"term": "深度融合", "lang": "zh", "cat": "AI黑话与空洞词"},
+    {"term": "全方位", "lang": "zh", "cat": "AI黑话与空洞词"},
+    {"term": "多维度", "lang": "zh", "cat": "AI黑话与空洞词"},
+    # 中文元话术与夸大铺垫
+    {"term": "值得注意的是", "lang": "zh", "cat": "元话术与铺垫"},
+    {"term": "值得一提的是", "lang": "zh", "cat": "元话术与铺垫"},
+    {"term": "需要指出的是", "lang": "zh", "cat": "元话术与铺垫"},
+    {"term": "需要强调的是", "lang": "zh", "cat": "元话术与铺垫"},
+    {"term": "需要诚实指出", "lang": "zh", "cat": "元话术与铺垫"},
+    {"term": "不难看出", "lang": "zh", "cat": "元话术与铺垫"},
+    {"term": "不难发现", "lang": "zh", "cat": "元话术与铺垫"},
+    {"term": "显而易见", "lang": "zh", "cat": "元话术与铺垫"},
+    {"term": "众所周知", "lang": "zh", "cat": "元话术与铺垫"},
+    {"term": "综上所述", "lang": "zh", "cat": "元话术与铺垫"},
+    {"term": "总而言之", "lang": "zh", "cat": "元话术与铺垫"},
+    {"term": "归根结底", "lang": "zh", "cat": "元话术与铺垫"},
+    {"term": "问题的本质在于", "lang": "zh", "cat": "元话术与铺垫"},
+    {"term": "具有里程碑意义", "lang": "zh", "cat": "元话术与铺垫"},
+    {"term": "填补了空白", "lang": "zh", "cat": "元话术与铺垫"},
+    {"term": "开创了先河", "lang": "zh", "cat": "元话术与铺垫"},
+    # 中文口语战报与生硬词（源自 research-builder）
+    {"term": "通吃", "lang": "zh", "cat": "口语与战报夸张"},
+    {"term": "崩盘", "lang": "zh", "cat": "口语与战报夸张"},
+    {"term": "垫底", "lang": "zh", "cat": "口语与战报夸张"},
+    {"term": "死穴", "lang": "zh", "cat": "口语与战报夸张"},
+    {"term": "翻盘", "lang": "zh", "cat": "口语与战报夸张"},
+    {"term": "卖点", "lang": "zh", "cat": "口语与战报夸张"},
+    {"term": "无敌", "lang": "zh", "cat": "口语与战报夸张"},
+    {"term": "打脸", "lang": "zh", "cat": "口语与战报夸张"},
+    {"term": "碾压", "lang": "zh", "cat": "口语与战报夸张"},
+    {"term": "吊打", "lang": "zh", "cat": "口语与战报夸张"},
+    {"term": "秒杀", "lang": "zh", "cat": "口语与战报夸张"},
+    {"term": "夺冠", "lang": "zh", "cat": "口语与战报夸张"},
+    {"term": "称王", "lang": "zh", "cat": "口语与战报夸张"},
+    {"term": "登顶", "lang": "zh", "cat": "口语与战报夸张"},
+    {"term": "问鼎", "lang": "zh", "cat": "口语与战报夸张"},
+    {"term": "拉胯", "lang": "zh", "cat": "口语与战报夸张"},
+    {"term": "翻车", "lang": "zh", "cat": "口语与战报夸张"},
+    {"term": "遥遥领先", "lang": "zh", "cat": "口语与战报夸张"},
+    {"term": "一骑绝尘", "lang": "zh", "cat": "口语与战报夸张"},
+    {"term": "快照", "lang": "zh", "cat": "正文禁用工程词"},
+    {"term": "重跑", "lang": "zh", "cat": "正文禁用工程词"},
+    {"term": "诚实边界", "lang": "zh", "cat": "正文禁用工程词"},
+    {"term": "平局组", "lang": "zh", "cat": "正文禁用工程词"},
+    {"term": "证据组", "lang": "zh", "cat": "正文禁用工程词"},
+    # 英文高频 AI 腔与夸张词（源自 research-builder）
+    {"term": "delve", "lang": "en", "cat": "English AI Cliché"},
+    {"term": "tapestry", "lang": "en", "cat": "English AI Cliché"},
+    {"term": "testament", "lang": "en", "cat": "English AI Cliché"},
+    {"term": "pivotal", "lang": "en", "cat": "English AI Cliché"},
+    {"term": "crucially", "lang": "en", "cat": "English AI Cliché"},
+    {"term": "notably", "lang": "en", "cat": "English AI Cliché"},
+    {"term": "leverage", "lang": "en", "cat": "English AI Cliché"},
+    {"term": "showcase", "lang": "en", "cat": "English AI Cliché"},
+    {"term": "underscore", "lang": "en", "cat": "English AI Cliché"},
+    {"term": "meticulous", "lang": "en", "cat": "English AI Cliché"},
+    {"term": "interplay", "lang": "en", "cat": "English AI Cliché"},
+    {"term": "intricate", "lang": "en", "cat": "English AI Cliché"},
+    {"term": "vibrant", "lang": "en", "cat": "English AI Cliché"},
+    {"term": "bolster", "lang": "en", "cat": "English AI Cliché"},
+    {"term": "garner", "lang": "en", "cat": "English AI Cliché"},
+    {"term": "enduring", "lang": "en", "cat": "English AI Cliché"},
+    {"term": "groundbreaking", "lang": "en", "cat": "English AI Cliché"},
+    {"term": "cutting-edge", "lang": "en", "cat": "English AI Cliché"},
+    {"term": "unprecedented", "lang": "en", "cat": "English AI Cliché"},
+    {"term": "seamless", "lang": "en", "cat": "English AI Cliché"},
+    {"term": "holistic", "lang": "en", "cat": "English AI Cliché"},
+    {"term": "synergy", "lang": "en", "cat": "English AI Cliché"},
+    {"term": "game-changer", "lang": "en", "cat": "English AI Cliché"},
+    {"term": "silver bullet", "lang": "en", "cat": "English AI Cliché"},
+    {"term": "paradigm shift", "lang": "en", "cat": "English AI Cliché"},
+    {"term": "it is worth noting", "lang": "en", "cat": "English AI Cliché"},
+    {"term": "at its core", "lang": "en", "cat": "English AI Cliché"},
+    {"term": "paves the way", "lang": "en", "cat": "English AI Cliché"},
+    {"term": "plays a pivotal role", "lang": "en", "cat": "English AI Cliché"},
+    {"term": "let's dive in", "lang": "en", "cat": "English AI Cliché"},
+    {"term": "to be clear", "lang": "en", "cat": "English AI Cliché"},
+    {"term": "pipeline", "lang": "en", "cat": "正文禁用工程词"},
+    {"term": "hyperparameter", "lang": "en", "cat": "正文禁用工程词"},
+    {"term": "snapshot", "lang": "en", "cat": "正文禁用工程词"},
+    {"term": "manifest", "lang": "en", "cat": "正文禁用工程词"},
+    {"term": "re-implemented", "lang": "en", "cat": "正文禁用工程词"},
+    {"term": "re-executed", "lang": "en", "cat": "正文禁用工程词"},
+    {"term": "winner's-curse", "lang": "en", "cat": "正文禁用工程词"},
+]
+
+WRITING_BUILTIN_TERMS = [
+    {
+        "bad": "污染 / 数据污染",
+        "good": "数据错误 / 错误（data error）",
+        "note": "泛指数据集异常、缺失或不一致时统一称「数据错误 / 错误」；仅专指对抗投毒攻击时才用 data poisoning",
+    },
+    {
+        "bad": "噪声 / 数据噪声",
+        "good": "错误 / 错误值（error / erroneous value）",
+        "note": "指代单元格错误、键值错误、违反约束或标签错误时统一称「错误」；仅连续传感器随机测量扰动称观测噪声 observation noise",
+    },
+    {
+        "bad": "拒绝约束",
+        "good": "否定约束（Denial Constraint, DC）",
+        "note": "数据库与数据清洗领域标准学术译名为「否定约束」，切勿误写为「拒绝约束」",
+    },
+    {
+        "bad": "data pollution / dirty noise",
+        "good": "data errors / erroneous values",
+        "note": "英文论文泛指脏数据时不用 data pollution，统一用 data errors、erroneous cells 或 corrupted entries",
+    },
+    {
+        "bad": "rejection constraint",
+        "good": "denial constraint (DC)",
+        "note": "英文固定术语为 denial constraint，避免由中文「拒绝」反译出错",
+    },
+    {
+        "bad": "修复污染 / 改错引入噪声",
+        "good": "修复引入错误 / 误修复（repair-induced error / false repair）",
+        "note": "清洗算法误改干净单元格产生的新错误，统一称「误修复」或「修复引入错误」",
+    },
+    {
+        "bad": "污染率 / 脏率 / 噪声比例",
+        "good": "错误率（error rate）",
+        "note": "含错误单元格或错误元组的比例统一称「错误率」",
+    },
+    {
+        "bad": "依赖限制 / 依赖规则约束",
+        "good": "函数依赖（FD） / 条件函数依赖（CFD）",
+        "note": "采用数据库领域标准约束术语，不混称为「限制」",
+    },
+    {
+        "bad": "稳健 / 稳健性",
+        "good": "鲁棒 / 鲁棒性（robust / robustness）",
+        "note": "计算机与机器学习论文统一使用「鲁棒 / 鲁棒性」",
+    },
+    {
+        "bad": "审计（指代码或结果核对）",
+        "good": "核查 / 检验（check / verification）",
+        "note": "常规实验与方法校验不用「审计 / audit」",
+    },
+    {
+        "bad": "主张（如「本文主张…」）",
+        "good": "论点 / 核心结论（claim / main argument）",
+        "note": "去除生硬翻译腔，改用「本文的核心论点是…」或直接陈述结论",
+    },
+    {
+        "bad": "口径（如统计口径 / 评测口径）",
+        "good": "统计方式 / 评测协议（statistic / evaluation protocol）",
+        "note": "去除业务报表行话，使用标准学术表述",
+    },
+    {
+        "bad": "门控 / 闸门（非 MoE 专名）",
+        "good": "判定条件 / 筛选规则（threshold condition / selection rule）",
+        "note": "除引用他人命名的 gating network 外，直接写出具体判定条件",
+    },
+    {
+        "bad": "落地",
+        "good": "部署 / 实际应用（deployment / application）",
+        "note": "去除互联网汇报口语",
+    },
+    {
+        "bad": "model believes / realizes / refuses / knows",
+        "good": "the model assigns / predicts / filters / satisfies",
+        "note": "消除拟人化动词，改为具体数学运算或判定动作",
+    },
+]
+
+
+def writing_dir():
+    return os.path.join(STORE, "writing")
+
+
+def writing_state_file():
+    return os.path.join(writing_dir(), "state.json")
+
+
+def writing_state():
+    return _read_json(writing_state_file(), {}) or {}
+
+
+def writing_state_save(st):
+    os.makedirs(writing_dir(), exist_ok=True)
+    _write_private(writing_state_file(), json.dumps(st, indent=2, ensure_ascii=False))
+
+
+def writing_enabled(st=None):
+    st = st if st is not None else writing_state()
+    return bool(st.get("enabled", True))
+
+
+def writing_active_targets(st=None):
+    st = st if st is not None else writing_state()
+    raw = st.get("targets")
+    if isinstance(raw, list):
+        out = [c for c in raw if c in WRITING_CLIENTS]
+        return out
+    return list(WRITING_CLIENTS)
+
+
+def writing_target_map():
+    cfg_md, _ = collab_gemini_rule_paths()
+    return {
+        "claude": os.path.join(HOME, ".claude", "CLAUDE.md"),
+        "gemini": cfg_md,
+        "codex": os.path.join(HOME, ".codex", "AGENTS.md"),
+    }
+
+
+def writing_strip(text):
+    return re.sub(r"\n*" + re.escape(WRITING_BEGIN) + r".*?" + re.escape(WRITING_END) + r"\n?", "\n",
+                  text, flags=re.S).rstrip("\n") + ("\n" if text.strip() else "")
+
+
+def writing_effective_banned(st=None):
+    """Returns (active_terms_list, full_items_for_ui)."""
+    st = st if st is not None else writing_state()
+    disabled = {str(x).strip().lower() for x in (st.get("disabled_banned") or []) if str(x).strip()}
+    custom = [str(x).strip() for x in (st.get("custom_banned") or []) if str(x).strip()]
+    rb_synced = [str(x).strip() for x in (st.get("rb_synced_banned") or []) if str(x).strip()]
+
+    ui_items = []
+    seen_low = set()
+    active = []
+
+    for item in WRITING_BUILTIN_BANNED:
+        t = item["term"]
+        tl = t.lower()
+        seen_low.add(tl)
+        on = tl not in disabled
+        if on:
+            active.append(t)
+        ui_items.append({"term": t, "lang": item["lang"], "cat": item["cat"], "source": "builtin", "enabled": on})
+
+    for t in rb_synced:
+        tl = t.lower()
+        if tl in seen_low:
+            continue
+        seen_low.add(tl)
+        lang = "en" if re.fullmatch(r"[A-Za-z0-9' -]+", t) else "zh"
+        on = tl not in disabled
+        if on:
+            active.append(t)
+        ui_items.append({"term": t, "lang": lang, "cat": "research-builder同步", "source": "rb", "enabled": on})
+
+    for t in custom:
+        tl = t.lower()
+        if tl in seen_low:
+            # If user explicitly added a previously disabled builtin term, ensure it is active
+            if tl in disabled:
+                active.append(t)
+                for u in ui_items:
+                    if u["term"].lower() == tl:
+                        u["enabled"] = True
+            continue
+        seen_low.add(tl)
+        lang = "en" if re.fullmatch(r"[A-Za-z0-9' -]+", t) else "zh"
+        active.append(t)
+        ui_items.append({"term": t, "lang": lang, "cat": "用户自定义", "source": "custom", "enabled": True})
+
+    return active, ui_items
+
+
+def writing_effective_terms(st=None):
+    """Returns (active_term_dicts, full_term_dicts_for_ui)."""
+    st = st if st is not None else writing_state()
+    disabled = {str(x).strip().lower() for x in (st.get("disabled_terms") or []) if str(x).strip()}
+    custom = [x for x in (st.get("custom_terms") or []) if isinstance(x, dict) and x.get("bad") and x.get("good")]
+    rb_synced = [x for x in (st.get("rb_synced_terms") or []) if isinstance(x, dict) and x.get("bad") and x.get("good")]
+
+    ui_items = []
+    active = []
+    seen_bad = set()
+
+    # Custom overrides take highest precedence if user redefined a built-in bad term
+    custom_by_bad = {str(x["bad"]).strip().lower(): x for x in custom}
+
+    for item in WRITING_BUILTIN_TERMS:
+        b = item["bad"].strip()
+        bl = b.lower()
+        if bl in custom_by_bad:
+            c = custom_by_bad[bl]
+            seen_bad.add(bl)
+            rec = {"bad": str(c["bad"]).strip(), "good": str(c["good"]).strip(),
+                   "note": str(c.get("note") or item.get("note") or "").strip(),
+                   "source": "custom", "enabled": True}
+            active.append(rec)
+            ui_items.append(rec)
+            continue
+        seen_bad.add(bl)
+        on = bl not in disabled
+        rec = {"bad": b, "good": item["good"], "note": item.get("note") or "", "source": "builtin", "enabled": on}
+        if on:
+            active.append(rec)
+        ui_items.append(rec)
+
+    for item in rb_synced:
+        b = str(item["bad"]).strip()
+        bl = b.lower()
+        if bl in seen_bad or bl in custom_by_bad:
+            continue
+        seen_bad.add(bl)
+        on = bl not in disabled
+        rec = {"bad": b, "good": str(item["good"]).strip(), "note": str(item.get("note") or "源自 research-builder"),
+               "source": "rb", "enabled": on}
+        if on:
+            active.append(rec)
+        ui_items.append(rec)
+
+    for c in custom:
+        b = str(c["bad"]).strip()
+        bl = b.lower()
+        if bl in seen_bad:
+            continue
+        seen_bad.add(bl)
+        rec = {"bad": b, "good": str(c["good"]).strip(), "note": str(c.get("note") or "").strip(),
+               "source": "custom", "enabled": True}
+        active.append(rec)
+        ui_items.append(rec)
+
+    return active, ui_items
+
+
+def writing_render_block(st=None, compact=False):
+    st = st if st is not None else writing_state()
+    active_banned, _ = writing_effective_banned(st)
+    active_terms, _ = writing_effective_terms(st)
+    custom_rules = [str(r).strip() for r in (st.get("custom_rules") or []) if str(r).strip()]
+
+    zh_banned = [w for w in active_banned if not re.fullmatch(r"[A-Za-z0-9' -]+", w)]
+    en_banned = [w for w in active_banned if re.fullmatch(r"[A-Za-z0-9' -]+", w)]
+
+    lines = [
+        "## 科研与技术写作规则（由 ccauth writing 自动注入，关闭该模块时本节自动移除）",
+        "",
+        "撰写或修改论文（中英文 LaTeX / Word）、审稿回复（Rebuttal）、基金本子、技术方案、PPT 文案与面向用户的长篇报告时，必须严格遵守以下写作纪律（代码实现与原始命令块除外）：",
+        "",
+    ]
+    for idx, p in enumerate(WRITING_CORE_PRINCIPLES_ZH, 1):
+        lines.append(f"{idx}. **{p['title']}**：{p['detail']}")
+    for extra_idx, cr in enumerate(custom_rules, len(WRITING_CORE_PRINCIPLES_ZH) + 1):
+        lines.append(f"{extra_idx}. **自定义补充要求**：{cr}")
+
+    if zh_banned or en_banned:
+        lines.append("")
+        lines.append("### 科研写作禁用词红线（正文中严禁出现，见到必须改写为具体机理或平实事实）")
+        if zh_banned:
+            lines.append("- **中文禁用词**：" + "、".join(zh_banned))
+        if en_banned:
+            lines.append("- **英文禁用词**：" + ", ".join(en_banned))
+
+    if active_terms:
+        lines.append("")
+        lines.append("### 科研术语规范对照（严禁混用不规范说法，全文固定标准译名与英文术语）")
+        for t in active_terms:
+            note_s = f"（{t['note']}）" if (t.get("note") and not compact) else ""
+            lines.append(f"- 严禁将「{t['bad']}」混用或误写，应统一规范为：**{t['good']}**{note_s}")
+
+    if not compact:
+        lines.extend([
+            "",
+            f"- **完稿自检与词库维护**：文稿落盘后可运行 `ccauth writing check <文件路径...>` 自动扫描破折号、分号、违禁词与不规范术语（支持 `.tex` / `.md` / `.docx` / `.pptx`）；用户提及新违禁词或术语约定时，可通过 `ccauth writing ban add <词>` 或 `ccauth writing term add <误用词> <标准术语>` 持久写入规则库。完整 32 条去 AI 腔模式与五阶段科研规范参见开源项目 research-builder（{RESEARCH_BUILDER_URL}）。",
+        ])
+    return "\n".join(lines)
+
+
+def writing_write_blocks(on=None):
+    st = writing_state()
+    if on is None:
+        on = writing_enabled(st)
+    targets = set(writing_active_targets(st))
+    block = writing_render_block(st)
+    tmap = writing_target_map()
+
+    _sync_gemini_rule_symlink()
+    for client_key, path in tmap.items():
+        should_have = bool(on and (client_key in targets))
+        old = ""
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                old = f.read()
+        elif not should_have:
+            continue
+        stripped = writing_strip(old) if old else ""
+        if should_have:
+            new = (stripped.rstrip("\n") + "\n\n" if stripped.strip() else "") + \
+                WRITING_BEGIN + "\n" + block.rstrip("\n") + "\n" + WRITING_END + "\n"
+        else:
+            new = stripped
+        if new != old:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(new)
+    _sync_gemini_rule_symlink()
+
+
+def writing_is_injected(st=None):
+    st = st if st is not None else writing_state()
+    if not writing_enabled(st):
+        return False
+    tmap = writing_target_map()
+    for c in writing_active_targets(st):
+        p = tmap.get(c)
+        if p and os.path.exists(p):
+            try:
+                with open(p, encoding="utf-8", errors="ignore") as fh:
+                    if WRITING_BEGIN in fh.read():
+                        return True
+            except OSError:
+                pass
+    return False
+
+
+def writing_ensure_default_initialized():
+    """Writing Rules module is enabled by default! Initialize and inject on first state load unless disabled."""
+    if os.path.exists(writing_state_file()):
+        st = writing_state()
+        if writing_enabled(st) and not writing_is_injected(st):
+            writing_write_blocks(True)
+        return
+    st = {"enabled": True, "targets": list(WRITING_CLIENTS)}
+    writing_state_save(st)
+    writing_write_blocks(True)
+
+
+def _fetch_text_url_or_file(base_source, rel_path, timeout=20):
+    if os.path.isdir(base_source):
+        fp = os.path.join(base_source, rel_path)
+        if os.path.isfile(fp):
+            with open(fp, encoding="utf-8", errors="replace") as fh:
+                return fh.read()
+        return None
+    # Convert GitHub repo URL https://github.com/owner/repo[/...] -> raw URLs
+    src = base_source.rstrip("/")
+    m = re.match(r"^https?://github\.com/([^/]+)/([^/]+)(?:/tree/([^/]+))?$", src)
+    raw_bases = []
+    if m:
+        owner, repo, branch = m.group(1), m.group(2), m.group(3)
+        if repo.endswith(".git"):
+            repo = repo[:-4]
+        branches = [branch] if branch else ["main", "master"]
+        for br in branches:
+            raw_bases.append(f"https://raw.githubusercontent.com/{owner}/{repo}/{br}")
+    else:
+        raw_bases.append(src)
+
+    px = system_https_proxy()
+    direct_op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    openers = ([direct_op, urllib.request.build_opener(urllib.request.ProxyHandler({"http": px, "https": px}))]
+               if px else [direct_op])
+    for rb in raw_bases:
+        url = rb.rstrip("/") + "/" + rel_path.lstrip("/")
+        for op in openers:
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "ccauth/" + VERSION})
+                with op.open(req, timeout=timeout) as r:
+                    if getattr(r, "status", 200) == 200:
+                        return r.read().decode("utf-8", "replace")
+            except urllib.error.HTTPError as he:
+                if he.code == 404:
+                    break
+            except Exception:
+                continue
+    return None
+
+
+def _ast_extract_assigns(py_source, target_names):
+    """Safely extract literal top-level assignments (lists/dicts/tuples of strings) via ast.literal_eval."""
+    out = {}
+    if not py_source:
+        return out
+    try:
+        tree = ast.parse(py_source)
+    except SyntaxError:
+        return out
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for t in node.targets:
+                if isinstance(t, ast.Name) and t.id in target_names:
+                    try:
+                        out[t.id] = ast.literal_eval(node.value)
+                    except Exception:
+                        pass
+    return out
+
+
+def writing_sync_from_research_builder(source=None):
+    """Extract banned academic/AI terms & terminology normalizations from https://github.com/qzkinhit/research-builder."""
+    src = (source or RESEARCH_BUILDER_URL).strip()
+    audit_py = _fetch_text_url_or_file(src, "tools/audit_tex.py")
+    polish_py = _fetch_text_url_or_file(src, "tools/polish_check.py")
+    deai_py = _fetch_text_url_or_file(src, "tools/docx_deai.py")
+
+    # Offline fallback to local installed research-builder skill if GitHub is temporarily unreachable
+    used_source = src
+    if not (audit_py or polish_py or deai_py) and not os.path.isdir(src):
+        local_fallbacks = [
+            os.path.join(HOME, ".gemini", "config", "skills", "research-builder"),
+            os.path.join(HOME, ".claude", "skills", "research-builder"),
+            os.path.join(HOME, ".agents", "skills", "research-builder"),
+        ]
+        for lf in local_fallbacks:
+            if os.path.isdir(lf):
+                audit_py = _fetch_text_url_or_file(lf, "tools/audit_tex.py")
+                polish_py = _fetch_text_url_or_file(lf, "tools/polish_check.py")
+                deai_py = _fetch_text_url_or_file(lf, "tools/docx_deai.py")
+                if audit_py or polish_py or deai_py:
+                    used_source = f"{lf}（GitHub 离线回退）"
+                    break
+
+    if not (audit_py or polish_py or deai_py):
+        agy_die(f"Could not fetch writing rules from {src}. Check network or pass --source <local_dir>.",
+                f"无法从 {src} 获取 research-builder 词库，请检查网络或用 --source 指定本地目录")
+
+    extracted_banned = []
+    extracted_terms = []
+
+    a_vars = _ast_extract_assigns(audit_py, {"DEFAULT_BANNED"})
+    for w in (a_vars.get("DEFAULT_BANNED") or []):
+        if isinstance(w, str) and w.strip():
+            extracted_banned.append(w.strip())
+
+    p_vars = _ast_extract_assigns(polish_py, {"ZH_META", "WEIRD"})
+    for w in (p_vars.get("ZH_META") or []):
+        if isinstance(w, str) and w.strip():
+            extracted_banned.append(w.strip())
+    weird_map = p_vars.get("WEIRD")
+    if isinstance(weird_map, dict):
+        for bad_w, good_w in weird_map.items():
+            if not isinstance(bad_w, str) or not isinstance(good_w, str):
+                continue
+            bw, gw = bad_w.strip(), good_w.strip()
+            if not bw or not gw:
+                continue
+            if "写出" in gw:
+                extracted_banned.append(bw)
+            else:
+                extracted_terms.append({"bad": bw, "good": gw, "note": "源自 research-builder 词库规范"})
+
+    d_vars = _ast_extract_assigns(deai_py, {"REPL"})
+    for pair in (d_vars.get("REPL") or []):
+        if isinstance(pair, (tuple, list)) and len(pair) == 2 and isinstance(pair[0], str) and isinstance(pair[1], str):
+            bw = pair[0].strip().strip("，, ")
+            gw = pair[1].strip()
+            if len(bw) < 2:
+                continue
+            if not gw:
+                extracted_banned.append(bw)
+
+    st = writing_state()
+    builtin_b_low = {x["term"].lower() for x in WRITING_BUILTIN_BANNED}
+    cur_rb_b = list(st.get("rb_synced_banned") or [])
+    seen_b = builtin_b_low | {x.lower() for x in cur_rb_b}
+    added_b = 0
+    for w in extracted_banned:
+        if w.lower() not in seen_b:
+            cur_rb_b.append(w)
+            seen_b.add(w.lower())
+            added_b += 1
+
+    builtin_t_low = {x["bad"].lower() for x in WRITING_BUILTIN_TERMS}
+    # Also avoid duplicating individual words already covered by composite built-in bad keys (e.g. "稳健 / 稳健性")
+    for bt in WRITING_BUILTIN_TERMS:
+        for part in re.split(r"[/、，,（(]", bt["bad"]):
+            if part.strip():
+                builtin_t_low.add(part.strip().lower())
+    cur_rb_t = list(st.get("rb_synced_terms") or [])
+    seen_t = builtin_t_low | {str(x.get("bad", "")).lower() for x in cur_rb_t}
+    added_t = 0
+    for item in extracted_terms:
+        bl = item["bad"].lower()
+        if bl not in seen_t:
+            cur_rb_t.append(item)
+            seen_t.add(bl)
+            added_t += 1
+
+    st["rb_synced_banned"] = cur_rb_b
+    st["rb_synced_terms"] = cur_rb_t
+    st["rb_synced_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
+    st["rb_source"] = used_source
+    writing_state_save(st)
+    if writing_enabled(st):
+        writing_write_blocks(True)
+
+    act_b, _ = writing_effective_banned(st)
+    act_t, _ = writing_effective_terms(st)
+    print(tt(
+        f"Synced writing redlines from {used_source}: +{added_b} new banned terms, +{added_t} new terminology mappings "
+        f"(total active: {len(act_b)} banned terms, {len(act_t)} terminology rules).\n"
+        f"  Open-source skill suite: {RESEARCH_BUILDER_URL}",
+        f"已从 {used_source} 自动提取并更新科研写作词库：新增 {added_b} 个禁用词、新增 {added_t} 条术语规范"
+        f"（当前生效共 {len(act_b)} 个禁用词、{len(act_t)} 条科研术语规范）。\n"
+        f"  完整五阶段科研工作流与 32 条去 AI 腔手册开源地址：{RESEARCH_BUILDER_URL}"
+    ))
+
+
+def _writing_extract_prose(path):
+    """Extract prose text from .tex, .md, .txt, .docx or .pptx using pure Python stdlib."""
+    low_p = path.lower()
+    if low_p.endswith(".docx"):
+        with zipfile.ZipFile(path) as z:
+            xml = z.read("word/document.xml").decode("utf-8", "ignore")
+        paras = ["".join(re.findall(r"<w:t[^>]*>([^<]*)</w:t>", p)) for p in xml.split("</w:p>")]
+        return html.unescape("\n".join(p for p in paras if p.strip()))
+    if low_p.endswith(".pptx"):
+        out = []
+        with zipfile.ZipFile(path) as z:
+            slides = sorted((n for n in z.namelist() if re.match(r"ppt/slides/slide\d+\.xml$", n)),
+                            key=lambda n: int(re.findall(r"\d+", n)[-1]))
+            for n in slides:
+                raw = z.read(n).decode("utf-8", "ignore")
+                for p in raw.split("</a:p>"):
+                    t = html.unescape("".join(re.findall(r"<a:t>([^<]*)</a:t>", p)))
+                    if t.strip():
+                        out.append(t)
+        return "\n".join(out)
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        s = fh.read()
+    if low_p.endswith(".tex"):
+        if "\\begin{document}" in s:
+            s = s.split("\\begin{document}", 1)[1]
+        s = re.sub(r"\\begin\{(verbatim\*?|lstlisting|minted|equation\*?|align\*?|gather\*?|tikzpicture|algorithmic)\}.*?\\end\{\1\}",
+                   " ", s, flags=re.S)
+        s = "\n".join(re.sub(r"((?:^|[^\\])(?:\\\\)*)%.*", r"\1", ln) for ln in s.split("\n"))
+        s = re.sub(r"\\\[.*?\\\]|\\\(.*?\\\)|(?<!\\)\$\$.*?(?<!\\)\$\$|(?<!\\)\$.*?(?<!\\)\$", " ", s, flags=re.S)
+        s = re.sub(r"\\(?:cite[tp]?|ref|eqref|autoref|cref|Cref|label|url|href|includegraphics)\*?(?:\[[^\]]*\])?\{[^}]*\}",
+                   " ", s)
+        s = s.replace("\\;", " ")
+        return s
+    if low_p.endswith(".md"):
+        s = re.sub(r"```.*?```", "", s, flags=re.S)
+        s = re.sub(r"`[^`\n]+`", "", s)
+        s = re.sub(r"\]\([^)]*\)", "]", s)
+        s = re.sub(r"https?://\S+", "", s)
+        s = re.sub(r"^\s*\|?\s*:?-{3,}.*$", "", s, flags=re.M)
+    return s
+
+
+def _term_match_hit(needle, low_text):
+    t = needle.strip().lower()
+    if not t:
+        return 0
+    if re.fullmatch(r"[a-z][a-z' -]*", t):
+        return len(re.findall(r"(?<![a-z])" + re.escape(t) + r"(?:s|es|d|ed|ing)?(?![a-z])", low_text))
+    return low_text.count(t)
+
+
+def writing_check_files(paths):
+    if not paths:
+        agy_die("Usage: ccauth writing check <file...>", "用法：ccauth writing check <待检文稿路径...>")
+    st = writing_state()
+    active_banned, _ = writing_effective_banned(st)
+    active_terms, _ = writing_effective_terms(st)
+    exit_code = 0
+    for p in paths:
+        ep = os.path.expanduser(p)
+        if not os.path.isfile(ep):
+            agy_die(f"File not found: {ep}", f"找不到文件：{ep}")
+        prose = _writing_extract_prose(ep)
+        low = prose.lower()
+        issues = []
+
+        # 1. Hard punctuation bans (em-dash & semicolon)
+        dashes = re.findall(r"---|——|—|–|(?<=\w) -- (?=\w)", prose)
+        if dashes:
+            issues.append(f"[标点硬禁令] 破折号 {len(dashes)} 处（示例: {dashes[:3]}）→ 请改为句号、逗号或拆为独立分句")
+        semis = re.findall(r"[；;]", prose)
+        if semis:
+            issues.append(f"[标点硬禁令] 分号 {len(semis)} 处 → 请拆成两句或改用逗号加明确连词")
+
+        # 2. Banned terms
+        for bw in active_banned:
+            cnt = _term_match_hit(bw, low)
+            if cnt > 0:
+                issues.append(f"[禁用词红线] 「{bw}」命中 {cnt} 处 → 请删去套话或改写为具体机理与实测事实")
+
+        # 3. Terminology normalization warnings
+        term_notes = []
+        for tr in active_terms:
+            raw_bad = re.sub(r"（.*?）|\(.*?\)", "", tr["bad"])
+            variants = [v.strip() for v in re.split(r"[/、，,]", raw_bad) if len(v.strip()) >= 2]
+            hit_v = []
+            for v in variants:
+                c = _term_match_hit(v, low)
+                if c > 0:
+                    hit_v.append(f"{v}({c}处)")
+            if hit_v:
+                term_notes.append(f"[术语规范提醒] 检测到 {', '.join(hit_v)} → 建议核对并统一规范为：{tr['good']}")
+
+        if issues or term_notes:
+            if issues:
+                exit_code = 1
+            print(f"=== {ep}：红线 {len(issues)} 项，术语规范提醒 {len(term_notes)} 项 ===")
+            for ln in issues + term_notes:
+                print("  " + ln)
+        else:
+            print(f"✓ {ep}：零违禁词、零破折号/分号红线、术语规范自检通过")
+    return exit_code
+
+
+def gui_writing():
+    writing_ensure_default_initialized()
+    st = writing_state()
+    active_b, ui_b = writing_effective_banned(st)
+    active_t, ui_t = writing_effective_terms(st)
+    return {
+        "enabled": writing_enabled(st),
+        "injected": writing_is_injected(st),
+        "targets": writing_active_targets(st),
+        "principles": WRITING_CORE_PRINCIPLES_ZH,
+        "custom_rules": [str(r).strip() for r in (st.get("custom_rules") or []) if str(r).strip()],
+        "banned_items": ui_b,
+        "active_banned_count": len(active_b),
+        "term_items": ui_t,
+        "active_term_count": len(active_t),
+        "rb_url": RESEARCH_BUILDER_URL,
+        "biwrite_url": BIWRITE_URL,
+        "rb_synced_at": st.get("rb_synced_at"),
+        "rb_source": st.get("rb_source"),
+        "preview": writing_render_block(st),
+    }
+
+
+def writing_main(argv):
+    usage = tt(f"""ccauth writing - scientific writing discipline, banned words & terminology normalizer (default: ON)
+  Inspired by & syncable with research-builder: {RESEARCH_BUILDER_URL}
+
+  ccauth writing [status]                                show status, active counts & open-source link
+  ccauth writing on | off                                enable (default) or disable global prompt injection
+  ccauth writing targets claude,gemini,codex|all         choose which coding clients receive writing rules
+  ccauth writing ban add <word1>[,<word2>...]            insert custom banned word(s)
+  ccauth writing ban rm <word>                           remove custom word or disable a built-in banned word
+  ccauth writing ban enable <word>                       re-enable a disabled built-in banned word
+  ccauth writing ban list                                list all active banned words
+  ccauth writing term add <bad> <standard> [--note "..."] add/override a scientific terminology rule
+  ccauth writing term rm <bad>                           remove custom rule or disable a built-in term rule
+  ccauth writing term enable <bad>                       re-enable a disabled built-in term rule
+  ccauth writing term list                               list all active terminology normalizations
+  ccauth writing rule add "<extra writing rule>"         append a custom prose rule
+  ccauth writing rule rm <index>                         remove a custom prose rule (1-based)
+  ccauth writing sync-rb [--source <url_or_dir>]         auto-extract latest redlines from research-builder
+  ccauth writing check <file.tex|md|docx|pptx...>        scan manuscripts for banned words, dashes & non-standard terms
+  ccauth writing preview                                 print the full injected Markdown rule block
+  ccauth writing reset                                   reset custom/disabled overrides to built-in defaults""",
+               f"""ccauth writing - 科研与技术写作规则、禁用词红线与学术术语规范（默认启用，可随时关闭）
+  源自并支持自动同步开源科研体系 research-builder：{RESEARCH_BUILDER_URL}
+
+  ccauth writing [status]                                查看启用状态、生效客户端、词库统计与开源链接
+  ccauth writing on | off                                开启（默认）或关闭全局写作规则提示词注入
+  ccauth writing targets claude,gemini,codex|all         选择将写作规则注入哪些客户端（默认全部注入）
+  ccauth writing ban add <违禁词1>[,<违禁词2>...]         插入自定义违禁词并立即更新注入规则
+  ccauth writing ban rm <违禁词>                         删除自定义违禁词（内置词则设为停用）
+  ccauth writing ban enable <违禁词>                     重新启用某个被停用的内置违禁词
+  ccauth writing ban list                                列出当前全部生效的违禁词
+  ccauth writing term add <误用词> <规范术语> [--note "说明"]  新增或覆盖科研术语规范（如 污染 -> 数据错误）
+  ccauth writing term rm <误用词>                        删除自定义术语规范（内置项则设为停用）
+  ccauth writing term enable <误用词>                    重新启用被停用的内置术语规范
+  ccauth writing term list                               列出当前全部生效的科研术语规范
+  ccauth writing rule add "<自定义补充写作规则>"          追加自定义写作句子要求
+  ccauth writing rule rm <序号>                          按序号（从 1 开始）删除自定义补充规则
+  ccauth writing sync-rb [--source <仓库URL或本地目录>]   一键从 {RESEARCH_BUILDER_URL} 自动提取最新词库
+  ccauth writing check <稿件.tex|md|docx|pptx...>        扫描文稿中的破折号、分号、违禁词与不规范术语
+  ccauth writing preview                                 预览当前注入到全局规则文件中的完整提示词段落
+  ccauth writing reset                                   恢复内置默认词库与规则设置""")
+
+    if argv and argv[0] in ("help", "-h", "--help"):
+        print(usage)
+        return
+    writing_ensure_default_initialized()
+    if not argv or argv[0] == "status":
+        st = writing_state()
+        on = writing_enabled(st)
+        act_b, _ = writing_effective_banned(st)
+        act_t, _ = writing_effective_terms(st)
+        tgs = ", ".join(writing_active_targets(st)) or "none"
+        print(f"写作规则模块：{'已启用（默认）' if on else '已关闭'}  ｜  注入客户端：{tgs}")
+        print(f"内置三大总则：Remove all mannered prose（禁破折号/分号/冒号括号滥用/修辞碎句/拟人） + 格赖斯四项准则去AI腔与谜语人 + 大同行线性可读性")
+        print(f"生效禁用词：{len(act_b)} 个  ｜  生效科研术语规范：{len(act_t)} 条  ｜  自定义补充规则：{len(st.get('custom_rules') or [])} 条")
+        if st.get("rb_synced_at"):
+            print(f"最近从 research-builder 提取：{st['rb_synced_at'][:16].replace('T', ' ')}（来源：{st.get('rb_source') or RESEARCH_BUILDER_URL}）")
+        print(f"开源科研写作体系推荐：{RESEARCH_BUILDER_URL} （双语论文编辑器 BiWrite：{BIWRITE_URL}）")
+        return
+
+    cmd, rest = argv[0], list(argv[1:])
+    st = writing_state()
+    if cmd == "on":
+        st["enabled"] = True
+        if not st.get("targets"):
+            st["targets"] = list(WRITING_CLIENTS)
+        writing_state_save(st)
+        writing_write_blocks(True)
+        print("写作规则模块已开启，规范与词库已写入客户端全局规则文件（新开会话即自动生效）。")
+    elif cmd == "off":
+        st["enabled"] = False
+        writing_state_save(st)
+        writing_write_blocks(False)
+        print("写作规则模块已关闭，已从 CLAUDE.md、GEMINI.md 与 AGENTS.md 移除写作规则段落。")
+    elif cmd == "targets" and len(rest) == 1:
+        spec = rest[0].strip().lower()
+        if spec == "all":
+            chosen = list(WRITING_CLIENTS)
+        elif spec in ("none", "off"):
+            chosen = []
+        else:
+            chosen = [c.strip() for c in spec.replace("，", ",").split(",") if c.strip() in WRITING_CLIENTS]
+        st["targets"] = chosen
+        writing_state_save(st)
+        writing_write_blocks(writing_enabled(st))
+        print("写作规则注入目标客户端已更新为：" + (", ".join(chosen) if chosen else "无"))
+    elif cmd == "ban" and rest:
+        sub = rest[0]
+        args = rest[1:]
+        if sub == "list":
+            act_b, _ = writing_effective_banned(st)
+            print(f"当前生效禁用词（共 {len(act_b)} 个）：\n  " + "、".join(act_b))
+            return
+        if sub == "add" and args:
+            words = []
+            for raw in args:
+                for w in raw.replace("，", ",").replace("、", ",").split(","):
+                    if w.strip() and w.strip() not in words:
+                        words.append(w.strip())
+            if not words:
+                agy_die("Provide at least one word.", "请至少提供一个违禁词")
+            cur = list(st.get("custom_banned") or [])
+            dis = [x for x in (st.get("disabled_banned") or []) if x.lower() not in {w.lower() for w in words}]
+            added = []
+            for w in words:
+                if w.lower() not in {x.lower() for x in cur}:
+                    cur.append(w)
+                    added.append(w)
+            st["custom_banned"] = cur
+            st["disabled_banned"] = dis
+            writing_state_save(st)
+            if writing_enabled(st):
+                writing_write_blocks(True)
+            print("已插入禁用词并更新全局写作提示词：" + "、".join(words))
+            return
+        if sub in ("rm", "remove", "disable") and len(args) >= 1:
+            target_w = " ".join(args).strip()
+            tl = target_w.lower()
+            cur = [x for x in (st.get("custom_banned") or []) if x.lower() != tl]
+            is_builtin_or_rb = any(x["term"].lower() == tl for x in WRITING_BUILTIN_BANNED) or \
+                any(str(x).lower() == tl for x in (st.get("rb_synced_banned") or []))
+            dis = list(st.get("disabled_banned") or [])
+            if is_builtin_or_rb and tl not in {x.lower() for x in dis}:
+                dis.append(target_w)
+            st["custom_banned"] = cur
+            st["disabled_banned"] = dis
+            writing_state_save(st)
+            if writing_enabled(st):
+                writing_write_blocks(True)
+            print(f"已移除/停用禁用词：{target_w}")
+            return
+        if sub == "enable" and len(args) >= 1:
+            target_w = " ".join(args).strip()
+            tl = target_w.lower()
+            st["disabled_banned"] = [x for x in (st.get("disabled_banned") or []) if x.lower() != tl]
+            writing_state_save(st)
+            if writing_enabled(st):
+                writing_write_blocks(True)
+            print(f"已重新启用内置禁用词：{target_w}")
+            return
+        print(usage)
+        sys.exit(1)
+    elif cmd == "term" and rest:
+        sub = rest[0]
+        args = list(rest[1:])
+        if sub == "list":
+            act_t, _ = writing_effective_terms(st)
+            for t in act_t:
+                note_s = f"  ({t['note']})" if t.get("note") else ""
+                print(f"  {t['bad']}  ->  {t['good']}{note_s}")
+            return
+        if sub == "add":
+            note = _opt(args, "--note") or ""
+            if len(args) < 2:
+                agy_die("Usage: ccauth writing term add <bad_term> <standard_term> [--note \"...\"]",
+                        "用法：ccauth writing term add <不规范词> <标准术语> [--note \"说明\"]")
+            bad_t, good_t = args[0].strip(), args[1].strip()
+            bl = bad_t.lower()
+            cur = [x for x in (st.get("custom_terms") or []) if str(x.get("bad", "")).strip().lower() != bl]
+            cur.append({"bad": bad_t, "good": good_t, "note": note.strip()})
+            st["custom_terms"] = cur
+            st["disabled_terms"] = [x for x in (st.get("disabled_terms") or []) if x.lower() != bl]
+            writing_state_save(st)
+            if writing_enabled(st):
+                writing_write_blocks(True)
+            print(f"已保存科研术语规范：{bad_t}  →  {good_t}")
+            return
+        if sub in ("rm", "remove", "disable") and len(args) >= 1:
+            bad_t = " ".join(args).strip()
+            bl = bad_t.lower()
+            st["custom_terms"] = [x for x in (st.get("custom_terms") or []) if str(x.get("bad", "")).strip().lower() != bl]
+            is_builtin_or_rb = any(x["bad"].lower() == bl for x in WRITING_BUILTIN_TERMS) or \
+                any(str(x.get("bad", "")).lower() == bl for x in (st.get("rb_synced_terms") or []))
+            dis = list(st.get("disabled_terms") or [])
+            if is_builtin_or_rb and bl not in {x.lower() for x in dis}:
+                dis.append(bad_t)
+            st["disabled_terms"] = dis
+            writing_state_save(st)
+            if writing_enabled(st):
+                writing_write_blocks(True)
+            print(f"已移除/停用术语规范：{bad_t}")
+            return
+        if sub == "enable" and len(args) >= 1:
+            bad_t = " ".join(args).strip()
+            bl = bad_t.lower()
+            st["disabled_terms"] = [x for x in (st.get("disabled_terms") or []) if x.lower() != bl]
+            writing_state_save(st)
+            if writing_enabled(st):
+                writing_write_blocks(True)
+            print(f"已重新启用术语规范：{bad_t}")
+            return
+        print(usage)
+        sys.exit(1)
+    elif cmd == "rule" and rest:
+        sub = rest[0]
+        args = rest[1:]
+        cur = [str(r).strip() for r in (st.get("custom_rules") or []) if str(r).strip()]
+        if sub == "list":
+            for idx, r in enumerate(cur, 1):
+                print(f"  {idx}. {r}")
+            return
+        if sub == "add" and args:
+            txt = " ".join(args).strip()
+            if txt and txt not in cur:
+                cur.append(txt)
+            st["custom_rules"] = cur
+            writing_state_save(st)
+            if writing_enabled(st):
+                writing_write_blocks(True)
+            print(f"已追加自定义写作规则：{txt}")
+            return
+        if sub in ("rm", "remove") and len(args) == 1:
+            if args[0].isdigit():
+                idx = int(args[0]) - 1
+                if 0 <= idx < len(cur):
+                    removed = cur.pop(idx)
+                else:
+                    agy_die("Rule index out of range.", "规则序号超出范围")
+            else:
+                removed = args[0]
+                cur = [r for r in cur if r != removed]
+            st["custom_rules"] = cur
+            writing_state_save(st)
+            if writing_enabled(st):
+                writing_write_blocks(True)
+            print(f"已删除自定义写作规则：{removed}")
+            return
+        print(usage)
+        sys.exit(1)
+    elif cmd in ("sync-rb", "sync"):
+        src = _opt(rest, "--source") or (rest[0] if rest else None)
+        writing_sync_from_research_builder(src)
+    elif cmd in ("check", "scan"):
+        code = writing_check_files(rest)
+        if code != 0:
+            sys.exit(code)
+    elif cmd == "preview":
+        print(writing_render_block(st))
+    elif cmd == "reset":
+        keep_on = writing_enabled(st)
+        st = {"enabled": keep_on, "targets": list(WRITING_CLIENTS)}
+        writing_state_save(st)
+        writing_write_blocks(keep_on)
+        print("已恢复内置默认写作规则、禁用词与科研术语规范。")
+    else:
+        print(usage)
+        sys.exit(1)
 
 
 def system_https_proxy():
@@ -9783,6 +10825,7 @@ def gui_state():
                   "model_options": codex_all_models,
                   "router": codex_router_alive()},
         "collab": gui_collab(),
+        "writing": gui_writing(),
     }
 
 
@@ -9955,6 +10998,9 @@ def main():
         return
     if cmd == "collab":
         collab_main(rest)
+        return
+    if cmd in ("writing", "write-rules"):
+        writing_main(rest)
         return
     force = "--force" in rest or "-f" in rest
     rest = [a for a in rest if a not in ("--force", "-f")]

@@ -690,6 +690,88 @@ class ProbeTests(unittest.TestCase):
         logs = cli.unified_log_lines(n=10, source="collab")
         self.assertTrue(any("official" in (r.get("route") or "") and r.get("in_tokens") == 321 for r in logs))
 
+    def test_writing_rules_default_on_custom_terms_rb_sync_and_tex_check(self):
+        # 1. Default state is enabled=True and auto-injects into CLAUDE.md, GEMINI.md, AGENTS.md
+        w_ui = cli.gui_writing()
+        self.assertTrue(w_ui["enabled"])
+        self.assertTrue(w_ui["injected"])
+        self.assertEqual(w_ui["rb_url"], "https://github.com/qzkinhit/research-builder")
+
+        claude_md = self.home / ".claude" / "CLAUDE.md"
+        gem_md = self.home / ".gemini" / "config" / "GEMINI.md"
+        agents_md = self.home / ".codex" / "AGENTS.md"
+        for p in (claude_md, gem_md, agents_md):
+            self.assertTrue(p.exists())
+            txt = p.read_text(encoding="utf-8")
+            self.assertIn("Remove all mannered prose", txt)
+            self.assertIn("格赖斯合作原则", txt)
+            self.assertIn("大同行", txt)
+            self.assertIn("红线", txt)
+            self.assertIn("闭环", txt)
+            self.assertIn("否定约束（Denial Constraint, DC）", txt)
+            self.assertIn("数据错误 / 错误（data error）", txt)
+
+        # 2. Insert custom banned words & custom terminology normalizations via CLI
+        with contextlib.redirect_stdout(io.StringIO()):
+            cli.writing_main(["ban", "add", "黑科技,magic-sauce"])
+            cli.writing_main(["term", "add", "伪噪声", "标注错误 (label error)", "--note", "分类标签不一致统一称标注错误"])
+            cli.writing_main(["rule", "add", "摘要总词数不超过220词。"])
+
+        updated = claude_md.read_text(encoding="utf-8")
+        self.assertIn("黑科技", updated)
+        self.assertIn("magic-sauce", updated)
+        self.assertIn("标注错误 (label error)", updated)
+        self.assertIn("摘要总词数不超过220词", updated)
+
+        # 3. Auto-extract from a mock research-builder HTTP server (simulating raw.githubusercontent.com)
+        def rb_server(path, _body):
+            if path.endswith("tools/audit_tex.py"):
+                return 200, 'DEFAULT_BANNED = ["delve", "新潮黑话"]\n'.encode("utf-8")
+            if path.endswith("tools/polish_check.py"):
+                return 200, 'ZH_META = ["诚如所见"]\nWEIRD = {"神仙算法": "基准最优方法", "抓手": "写出具体机制"}\n'.encode("utf-8")
+            if path.endswith("tools/docx_deai.py"):
+                return 200, 'REPL = [("老口径", "统一评测协议"), ("废话铺垫，", "")]\n'.encode("utf-8")
+            return 404, b""
+
+        rb_root, _ = self.relay(rb_server)
+        with contextlib.redirect_stdout(io.StringIO()) as sync_out:
+            cli.writing_main(["sync-rb", "--source", rb_root])
+        self.assertIn("https://github.com/qzkinhit/research-builder", sync_out.getvalue())
+        synced_txt = claude_md.read_text(encoding="utf-8")
+        self.assertIn("新潮黑话", synced_txt)
+        self.assertIn("诚如所见", synced_txt)
+        self.assertIn("神仙算法", synced_txt)
+        self.assertIn("基准最优方法", synced_txt)
+
+        # 4. Scan a LaTeX manuscript: ignores math $a; b$ and % comments, catches em-dash, banned word, and bad term
+        bad_tex = self.home / "draft.tex"
+        bad_tex.write_text(
+            "\\documentclass{article}\n\\begin{document}\n"
+            "% 注释里的闭环和；不应报错\n"
+            "设集合 $S = \\{x; x > 0\\}$。\n"
+            "本文构建了数据污染治理闭环——基于拒绝约束过滤脏值。\n"
+            "\\end{document}\n",
+            encoding="utf-8",
+        )
+        with contextlib.redirect_stdout(io.StringIO()) as chk_out:
+            code = cli.writing_check_files([str(bad_tex)])
+        self.assertEqual(code, 1)
+        report = chk_out.getvalue()
+        self.assertIn("破折号", report)
+        self.assertNotIn("分号", report)  # semicolon inside $...$ math was properly masked!
+        self.assertIn("闭环", report)
+        self.assertIn("否定约束", report)
+        self.assertIn("数据错误", report)
+
+        # 5. Turning writing module off cleanly removes the block without touching user's other rules
+        claude_md.write_text("# My Personal Rule\n\n" + claude_md.read_text(encoding="utf-8"), encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()):
+            cli.writing_main(["off"])
+        self.assertFalse(cli.gui_writing()["enabled"])
+        after_off = claude_md.read_text(encoding="utf-8")
+        self.assertIn("# My Personal Rule", after_off)
+        self.assertNotIn("ccauth writing: begin", after_off)
+
 
 if __name__ == "__main__":
     unittest.main()

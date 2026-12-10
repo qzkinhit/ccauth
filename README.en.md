@@ -2,7 +2,7 @@
 
 [简体中文](README.md) | English
 
-A unified workbench for managing AI coding relay stations, testing live model availability, routing Codex & Antigravity across multi-tier failover relays, orchestrating 6-role multi-model collaboration, and monitoring call logs, alongside one-command official account switching for Claude Code, Antigravity, Codex, and Gemini CLI.
+A unified workbench for managing AI coding relay stations, testing live model availability, routing Codex & Antigravity across multi-tier failover relays, orchestrating 6-role multi-model collaboration, injecting scientific de-AI writing rules, and monitoring call logs, alongside one-command official account switching for Claude Code, Antigravity, Codex, and Gemini CLI.
 
 Ships with a native macOS app (Apple Silicon + Intel Universal), a Windows desktop GUI, and a zero-dependency single-file Python CLI.
 
@@ -17,11 +17,11 @@ Daily workflows across Claude Code, Antigravity, and Codex often combine officia
 3. **Single-upstream lock-in**: Codex sends the main agent and all spawned subagents to a single provider; the Antigravity desktop app has no built-in API-key mode or step-level model splitting.
 4. **Multi-model research & engineering orchestration**: frontier research and coding benefit from a lead decision model owning core code and manuscript prose while delegating writing review, idea brainstorming, batch experiments, adversarial proof checking, and editable academic figure generation to specialized models.
 
-`ccauth` consolidates all of this into `~/.ccauth` (`0700`/`0600` permissions) and a 6-tab desktop workbench where every UI action runs the `ccauth` CLI directly.
+`ccauth` consolidates all of this into `~/.ccauth` (`0700`/`0600` permissions) and a 7-tab desktop workbench where every UI action runs the `ccauth` CLI directly.
 
 ---
 
-## Six-Tab Workbench Overview
+## Seven-Tab Workbench Overview
 
 ### 1. Station Management & Check-in (Unified Account Pool & Live Model Probes)
 
@@ -53,14 +53,25 @@ All third-party relays live in Tab 5 (`1 account = 1 API key`):
 - **Choice of Lead Decision Model**: Claude (default), Antigravity (Gemini), or Codex owns architectural decisions, core algorithm code, and core manuscript prose.
 - **Direct Antigravity Official Google Account support**: Gemini collaboration roles (Writing Reviewer, Idea Agent, Figure Draft & Visual Refinement) can run directly through your signed-in or saved Antigravity Official Google Account (`official` or `official:<name>`) without spending third-party relay balance, even while Tab 1 is switched to a third-party relay.
 
-### 5. Unified Call Logs (Strictly Excludes Claude Official Traffic)
+### 5. Scientific Writing Rules (Default ON + Auto-Sync from research-builder)
+
+![Scientific Writing Rules & Terminology Normalizer](docs/screenshots/writing.png)
+
+- **Hardcoded academic prose pillars (enabled by default, toggleable anytime)**: injects an isolated `<!-- ccauth writing: begin -->` rule block into `~/.claude/CLAUDE.md`, `~/.gemini/config/GEMINI.md`, and `~/.codex/AGENTS.md`:
+  1. **Remove all mannered prose**: rigorous scientific tone; bans em-dashes and semicolons in prose, avoids explanatory-colon and parenthetical overuse, and forbids rhetorical fragments, forced triads, `"not X, but Y"` inflation, and anthropomorphic verbs (`the model believes / realizes / refuses`).
+  2. **Grice's Cooperative Principle & four maxims**: Quantity (complete without redundancy), Quality (backed by exact records, zero timid disclaimers), Relation (answer first), and Manner (clear SVO order, zero AI meta-filler or suspenseful riddle prose).
+  3. **Front-to-back linear readability for broad-area reviewers**: defines every symbol and acronym at first use and keeps figure/table captions self-contained so reviewers never have to hunt forward for definitions.
+- **Bilingual banned words & scientific terminology normalizer**: ships curated Chinese & English AI-cliché redlines (`闭环`, `红线`, `delve`, `tapestry`, `pivotal`, `silver bullet`, etc.) and domain terminology mappings (`污染 / data pollution` -> `数据错误 / data error`, `拒绝约束 / rejection constraint` -> `否定约束 / denial constraint (DC)`, etc.), supports custom additions via GUI or `ccauth writing ban/term add`, and scans `.tex` / `.md` / `.docx` / `.pptx` manuscripts via `ccauth writing check`.
+- **One-click auto-extraction from [research-builder](https://github.com/qzkinhit/research-builder)**: directly syncs the latest redlines and terminology tables from the author's open-source scientific research skill suite **[research-builder](https://github.com/qzkinhit/research-builder)** (covering the 5-stage empirical paper workflow, theorem falsification & grading, 32 academic de-AI patterns, and pre-submission LaTeX/Word/PPTX auditors, paired with the desktop bilingual LaTeX editor **[BiWrite](https://github.com/zzccppp/biwrite)**).
+
+### 6. Unified Call Logs (Strictly Excludes Claude Official Traffic)
 
 ![Unified Call Logs](docs/screenshots/calllog.png)
 
 - Aggregates live request logs across the Antigravity bridge, Codex router, and Collaboration agents with model mapping, failover hop traces, TTFB, total latency, token counts, and prompt/reply inspection.
 - **Zero interference with Claude official accounts**: `ccauth` never proxies, intercepts, or monitors official Claude Code requests.
 
-### 6. One-Click Config Export & Import
+### 7. One-Click Config Export & Import
 
 Share your configured relay stations, failover routes, and 6-role collaboration setup as a single JSON bundle from the toolbar or CLI (`--no-keys` exports a sanitized key-free template).
 
@@ -126,6 +137,14 @@ ccauth collab provider official
 ccauth collab review paper.tex -o review.md --venue ICML
 ccauth collab defend theorem.tex -o defense.md
 ccauth collab draw method.tex -d ./figures/arch --format pptx
+
+# Scientific writing rules, custom banned words, terminology normalizer & research-builder sync
+ccauth writing status
+ccauth writing on                                    # or 'ccauth writing off' to disable
+ccauth writing sync-rb                               # auto-extract from https://github.com/qzkinhit/research-builder
+ccauth writing ban add "silver bullet,黑科技"
+ccauth writing term add "拒绝约束" "否定约束 (Denial Constraint, DC)"
+ccauth writing check main.tex appendix.tex
 
 # Unified logs, config sharing & official multi-account switching
 ccauth log -n 50

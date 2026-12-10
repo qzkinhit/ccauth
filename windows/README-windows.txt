@@ -7,6 +7,7 @@ Features on Windows
   - Antigravity & Codex third-party relay management + one-click sync of verified usable stations
   - Codex priority failover routing (127.0.0.1:18766 background service + Task Scheduler startup)
   - 6-role Collaboration Mode (supports Claude / Antigravity Official Account / Codex lead + idea & 3-stage figure pipeline)
+  - Scientific Writing Rules (default ON; Grice's maxims, de-AI prose discipline, bilingual banned words & terminology normalizer, auto-sync from https://github.com/qzkinhit/research-builder)
   - Unified Call Logs (Antigravity, Codex & Collaboration calls; never monitors Claude official accounts)
   - Unified Relay Station Management, Daily Check-in, Balance Tracking & Multi-Select LeetCode Hot 100 Model Probe (1-2/day anti-ban protection)
   - One-click Configuration Export & Import (share stations and routes with friends)
@@ -29,6 +30,7 @@ Windows 版功能
   - 反重力与 Codex 中转管理 + 一键同步最新实测可用站点与模型（自动清理失效站点）
   - Codex 本地优先级分流路由（127.0.0.1:18766 无窗口后台服务 + 任务计划登录自启）
   - 六角色多模型协作模式（支持直接选择反重力官方 Google 账号或中转站，含 Idea 代理与三段式画图流水线）
+  - 科研与技术写作规则（默认开启自动提示词注入；内置去矫饰文风、格赖斯四项准则、大同行线性可读性、中英禁用词与术语规范，支持从 https://github.com/qzkinhit/research-builder 一键自动提取）
   - 统一调用日志（反重力、Codex 与协作代理调用，绝不监控 Claude 官方账号）
   - 中转站管理与签到（余额持久化、多选/排队式 LeetCode Hot 100 编程题测模型、每日 1-2 次防封号保护）
   - 一键导出与导入配置（方便分享给朋友或多机迁移）

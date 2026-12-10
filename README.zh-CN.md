@@ -2,7 +2,7 @@
 
 简体中文 | [English](README.en.md)
 
-面向 AI 编程与科研工作流的中转站账号统一管理、模型真实可用性检测、多站故障转移分流、六角色多模型协作与调用监控工作台，同时完整支持 Claude Code、Antigravity（反重力）、Codex 与 Gemini CLI 的官方多账号免重新登录切换。
+面向 AI 编程与科研工作流的中转站账号统一管理、模型真实可用性检测、多站故障转移分流、六角色多模型协作、科研去 AI 腔写作规则注入与调用监控工作台，同时完整支持 Claude Code、Antigravity（反重力）、Codex 与 Gemini CLI 的官方多账号免重新登录切换。
 
 提供原生 macOS 桌面应用（Apple Silicon 与 Intel 通用包）、Windows 桌面客户端以及零第三方依赖的单文件 Python 命令行工具。
 
@@ -17,11 +17,11 @@
 3. **单一客户端难以跨渠道分流与故障转移**：Codex 默认把主代理与全部子代理发往同一上游；反重力桌面版默认不支持直接填入第三方 API Key 或按“工具步骤 / 写作步骤”拆分模型省费。
 4. **多模型科研与工程协同缺少闭环调度**：需要主决策模型把控核心代码与论文正文，同时让擅长创意审读的 Gemini、擅长批量跑数执行的 Codex `sol`、擅长严苛挑刺审查数学证明的 `astra` 以及可编辑学术插图流水线各司其职。
 
-`ccauth` 将上述链路收拢进一套本地状态库（`~/.ccauth`，权限 `700`/`600`）与六个可视化工作栏，界面上的每一次点击均直接驱动底层 `ccauth` 命令，图形端与命令行状态完全同源。
+`ccauth` 将上述链路收拢进一套本地状态库（`~/.ccauth`，权限 `700`/`600`）与七个可视化工作栏，界面上的每一次点击均直接驱动底层 `ccauth` 命令，图形端与命令行状态完全同源。
 
 ---
 
-## 六栏工作台总览
+## 七栏工作台总览
 
 ### 1. 中转站管理与签到（统一账号池与真实模型检测）
 
@@ -55,14 +55,25 @@
 - **直接选用反重力官方 Google 账号**：Gemini 创意与审读侧不仅支持已配置的公益站，还可直接选择「反重力官方 Google 账号（当前登录或任意已保存官方账号）」。即使第一栏反重力当前切在第三方中转模式，协作代理也能独立走官方通道调用 `gemini-4-neon-high` / `gemini-4-neon-xhigh` / `gemini-4-carbon-high`，零第三方额度消耗。
 - **模型下拉框实时联动实测状态**：所有角色的候选模型列表均根据第一栏反重力与第二栏 Codex 的配置及实测可用性动态生成，并在下拉项旁直接标注可用站点。
 
-### 5. 统一调用日志监控（严格排除 Claude 官方账号）
+### 5. 科研与技术写作规则（默认开启提示词注入 + research-builder 开源词库自动提取）
+
+![科研与技术写作规则及术语规范](docs/screenshots/writing.png)
+
+- **内置三大核心写作总则（默认开启，可随时关闭）**：开启后以独立起止锚点（`<!-- ccauth writing: begin -->`）自动写入 Claude Code（`~/.claude/CLAUDE.md`）、反重力（`~/.gemini/config/GEMINI.md`）与 Codex（`~/.codex/AGENTS.md`），并在协作模式调用写作审读时同步生效：
+  1. **去矫饰文风与标点句式硬禁令（Remove all mannered prose）**：科学严谨，正文严禁破折号与分号句式，不滥用冒号解释与括号夹注，禁用修辞性短句、凑三项排比、「不是 A 而是 B」式膨胀对照与拟人化表达。
+  2. **格赖斯合作原则与四项会话准则**：确保信息充分不冗余、论述真实有依据、回应紧扣问题、表达清晰有序，彻底杜绝 AI 口吻、元话术铺垫与“谜语人”式悬念卖关子。
+  3. **面向大同行的自前向后线性可读性**：假定审稿人是大同行，首次出现即给清晰定义，图注与表注必须自足，最大限度减少读者不断往后翻找定义的情况。
+- **中英文科研禁用词红线与术语规范对照表**：内置“红线、闭环、抓手、赋能、值得注意的是、delve、tapestry、pivotal、silver bullet”等中英双语禁用词，以及“污染 / 噪声 → 数据错误（data error）”“拒绝约束 → 否定约束（Denial Constraint, DC）”“稳健 → 鲁棒”等科研术语规范，支持界面与命令行随时插入自定义违禁词和术语映射，并支持一键扫描 `.tex` / `.md` / `.docx` / `.pptx` 文稿。
+- **与开源科研体系 [research-builder](https://github.com/qzkinhit/research-builder) 一键联动**：本模块的核心去 AI 腔红线与用词规范源自作者开源的科研辅助技能库 **[research-builder](https://github.com/qzkinhit/research-builder)**（涵盖实证论文五阶段构建、方向选题证伪筛题与定理精修、改编自 humanizer 的 32 条学术去 AI 腔手册、双语排版审计工具集，配套桌面双语 LaTeX 编辑器 **[BiWrite](https://github.com/zzccppp/biwrite)**）。界面与命令行（`ccauth writing sync-rb`）支持直接从 `https://github.com/qzkinhit/research-builder` 自动提取并合并最新词库。
+
+### 6. 统一调用日志监控（严格排除 Claude 官方账号）
 
 ![统一调用日志监控](docs/screenshots/calllog.png)
 
 - **三路日志统一观测**：汇总反重力本地桥、Codex 本地分流器以及协作模式子代理的全部调用记录，直观展示请求模型到实际模型的映射、多站故障转移尝试链、首字耗时、总耗时、输入输出 Token、提问内容与回复摘要。
 - **严守安全红线**：`ccauth` 绝不代理、拦截或监控任何 Claude Code 官方账号流量，彻底规避官方账号风控隐患。
 
-### 6. 配置一键导出与导入
+### 7. 配置一键导出与导入
 
 窗口右上角工具栏与命令行均提供配置导入导出功能。导出时可勾选是否包含中转站 API Key（分享给朋友用同一批公益站时勾选，公开分享路由与协作模板时可取消勾选一键脱敏），默认不导出个人官方 OAuth 登录态与站点签到密码。
 
@@ -216,7 +227,31 @@ ccauth collab defend theorem.tex -o defense.md --note "核查定理 2 紧致性�
 ccauth collab draw method.tex -d ./figures/arch --format pptx --note "16:9 学术低饱和三栏架构图"
 ```
 
-### 5. 调用日志与配置导入导出
+### 5. 科研写作规则、违禁词与术语规范（联动 research-builder）
+
+```sh
+ccauth writing status                                # 查看写作规则启用状态与生效词库统计（默认启用）
+ccauth writing on                                    # 开启全局写作规则提示词注入
+ccauth writing off                                   # 关闭并从 CLAUDE.md / GEMINI.md / AGENTS.md 移除该节
+
+# 一键从开源仓库 https://github.com/qzkinhit/research-builder 自动提取最新禁用词与术语替换表
+ccauth writing sync-rb
+
+# 插入或移除自定义违禁词（中英文皆可，支持逗号分隔批量插入）
+ccauth writing ban add 黑科技,silver bullet,组合拳
+ccauth writing ban rm 黑科技
+ccauth writing ban list
+
+# 新增或覆盖科研术语规范（误用/不规范词 -> 标准严谨术语）
+ccauth writing term add "污染" "数据错误 (data error)" --note "泛指脏数据时统一称错误"
+ccauth writing term add "拒绝约束" "否定约束 (Denial Constraint, DC)"
+ccauth writing term list
+
+# 扫描本地 LaTeX / Markdown / Word / PPT 文稿中的破折号、分号、违禁词与不规范术语
+ccauth writing check main.tex appendix.tex
+```
+
+### 6. 调用日志与配置导入导出
 
 ```sh
 # 查看统一调用日志（--source 可选 all | agy | codex | collab，支持 -f 实时跟随与 --json）
@@ -231,7 +266,7 @@ ccauth export ~/Desktop/ccauth-template.json --no-keys
 ccauth import ~/Desktop/ccauth-config.json
 ```
 
-### 6. Claude Code 与 Gemini CLI 官方多账号切换
+### 7. Claude Code 与 Gemini CLI 官方多账号切换
 
 原有的单命令多账号免 `/login` 切换完整保留：
 
@@ -263,6 +298,7 @@ ccauth gemini list
 | `~/.ccauth/probe.json` | 模型可用性实测结果、接口类型、耗时与每日防封号检测计数缓存 |
 | `~/.ccauth/codex/` | Codex 官方账号备份、分流路由配置与 `requests.jsonl` 调用日志 |
 | `~/.ccauth/collab/` | 协作模式角色配置与 `calls.jsonl` 协作调用日志 |
+| `~/.ccauth/writing/` | 写作规则开关、自定义违禁词、科研术语规范与 `research-builder` 同步词库 |
 | `~/.ccauth/<名字>.json` | Claude Code 官方账号 profile（含写入前的 `claude.json.bak` 自动备份） |
 
 安全原则：

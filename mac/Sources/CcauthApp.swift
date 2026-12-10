@@ -17,6 +17,48 @@ struct AppState: Decodable {
     var probe: ProbeState?
     var codex: CodexState
     var collab: CollabState?
+    var writing: WritingState?
+}
+
+struct WritingPrinciple: Decodable, Identifiable {
+    var id: String
+    var title: String
+    var detail: String
+}
+
+struct BannedWordItem: Decodable, Identifiable {
+    var term: String
+    var lang: String
+    var cat: String
+    var source: String
+    var enabled: Bool
+    var id: String { term }
+}
+
+struct TermNormItem: Decodable, Identifiable {
+    var bad: String
+    var good: String
+    var note: String
+    var source: String
+    var enabled: Bool
+    var id: String { bad }
+}
+
+struct WritingState: Decodable {
+    var enabled: Bool
+    var injected: Bool?
+    var targets: [String]
+    var principles: [WritingPrinciple]
+    var custom_rules: [String]
+    var banned_items: [BannedWordItem]
+    var active_banned_count: Int
+    var term_items: [TermNormItem]
+    var active_term_count: Int
+    var rb_url: String
+    var biwrite_url: String?
+    var rb_synced_at: String?
+    var rb_source: String?
+    var preview: String?
 }
 
 struct BalanceInfo: Decodable {
@@ -268,7 +310,44 @@ final class Store: ObservableObject {
     @Published var showOutput = false
     @Published var loadError: String?
     @Published var showExportSheet = false
+    @Published var isWindowFullScreenOrWide = false
     private var queuedForceSites: Set<String> = []
+
+    static let defaultFontScale: Double = 1.08
+    @Published var fontScale: Double = {
+        let saved = UserDefaults.standard.double(forKey: "ccauth_font_scale")
+        return (saved >= 0.85 && saved <= 1.50) ? saved : 1.08
+    }() {
+        didSet {
+            let clamped = min(1.40, max(0.90, fontScale))
+            if abs(clamped - fontScale) > 0.0001 {
+                fontScale = clamped
+                return
+            }
+            UserDefaults.standard.set(clamped, forKey: "ccauth_font_scale")
+        }
+    }
+    @Published var fullScreenBoost: Bool = {
+        if UserDefaults.standard.object(forKey: "ccauth_fullscreen_boost") == nil { return true }
+        return UserDefaults.standard.bool(forKey: "ccauth_fullscreen_boost")
+    }() {
+        didSet {
+            UserDefaults.standard.set(fullScreenBoost, forKey: "ccauth_fullscreen_boost")
+        }
+    }
+
+    var effectiveUIScale: CGFloat {
+        let boosted = (fullScreenBoost && isWindowFullScreenOrWide) ? (fontScale * 1.14) : fontScale
+        return CGFloat(min(1.40, max(0.90, boosted)))
+    }
+
+    func adjustFontScale(by delta: Double) {
+        fontScale = ((fontScale + delta) * 100).rounded() / 100
+    }
+
+    func resetFontScale() {
+        fontScale = Self.defaultFontScale
+    }
 
     func refresh() async {
         let (code, text) = await Runner.exec(["state"])
@@ -479,14 +558,148 @@ func checkinModeLabel(_ mode: String) -> String {
     }
 }
 
+private struct UIScaleKey: EnvironmentKey {
+    static let defaultValue: CGFloat = 1.08
+}
+
+private struct WindowWideKey: EnvironmentKey {
+    static let defaultValue: Bool = false
+}
+
+extension EnvironmentValues {
+    var uiScale: CGFloat {
+        get { self[UIScaleKey.self] }
+        set { self[UIScaleKey.self] = newValue }
+    }
+    var isWindowWide: Bool {
+        get { self[WindowWideKey.self] }
+        set { self[WindowWideKey.self] = newValue }
+    }
+}
+
+enum AppTextRole {
+    case sheetTitle      // Modal sheet header
+    case sectionTitle    // Card section header (distinctly larger than row titles)
+    case itemTitle       // Station / account / row primary title
+    case subhead         // Sub-section header (never smaller than body text)
+    case body            // Primary form & control text
+    case callout         // Secondary descriptions, URLs, balances
+    case note            // Auxiliary hints, status summaries, footers (replaces tiny 10pt .caption)
+    case tag             // Pill tags & word chips
+    case monoBody        // Monospaced model IDs & inputs
+    case monoNote        // Monospaced command output & logs
+    case sidebar         // Left navigation sidebar items
+}
+
+private struct ScaledFontModifier: ViewModifier {
+    @Environment(\.uiScale) private var scale
+    let role: AppTextRole
+
+    var resolvedFont: Font {
+        switch role {
+        case .sheetTitle:   return .system(size: round(18.0 * scale), weight: .bold)
+        case .sectionTitle: return .system(size: round(15.8 * scale), weight: .semibold)
+        case .itemTitle:    return .system(size: round(15.0 * scale), weight: .semibold)
+        case .subhead:      return .system(size: round(14.2 * scale), weight: .semibold)
+        case .body:         return .system(size: round(13.8 * scale))
+        case .callout:      return .system(size: round(13.3 * scale))
+        case .note:         return .system(size: round(12.5 * scale))
+        case .tag:          return .system(size: round(12.2 * scale), weight: .medium)
+        case .monoBody:     return .system(size: round(13.2 * scale), design: .monospaced)
+        case .monoNote:     return .system(size: round(12.5 * scale), design: .monospaced)
+        case .sidebar:      return .system(size: round(14.0 * scale))
+        }
+    }
+
+    func body(content: Content) -> some View {
+        content.font(resolvedFont)
+    }
+}
+
+private struct ScaledMaxWidthModifier: ViewModifier {
+    @Environment(\.uiScale) private var scale
+    let base: CGFloat
+    func body(content: Content) -> some View {
+        content.frame(maxWidth: round(base * scale))
+    }
+}
+
+extension View {
+    func appFont(_ role: AppTextRole) -> some View {
+        modifier(ScaledFontModifier(role: role))
+    }
+    func scaledMaxWidth(_ base: CGFloat) -> some View {
+        modifier(ScaledMaxWidthModifier(base: base))
+    }
+}
+
+/// Observes native macOS full-screen or wide maximized window state so typography scales up automatically.
+struct WindowMetricsObserver: NSViewRepresentable {
+    @Binding var isFullScreenOrWide: Bool
+
+    func makeNSView(context: Context) -> ObserverNSView {
+        let v = ObserverNSView()
+        v.onUpdate = { wide in
+            if self.isFullScreenOrWide != wide {
+                DispatchQueue.main.async {
+                    self.isFullScreenOrWide = wide
+                }
+            }
+        }
+        return v
+    }
+
+    func updateNSView(_ nsView: ObserverNSView, context: Context) {
+        nsView.report()
+    }
+
+    final class ObserverNSView: NSView {
+        var onUpdate: ((Bool) -> Void)?
+        private var tokens: [NSObjectProtocol] = []
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            tokens.forEach { NotificationCenter.default.removeObserver($0) }
+            tokens.removeAll()
+            guard let win = window else { return }
+            let names: [Notification.Name] = [
+                NSWindow.didEnterFullScreenNotification,
+                NSWindow.didExitFullScreenNotification,
+                NSWindow.didResizeNotification
+            ]
+            for name in names {
+                let tok = NotificationCenter.default.addObserver(forName: name, object: win, queue: .main) { [weak self] _ in
+                    self?.report()
+                }
+                tokens.append(tok)
+            }
+            report()
+        }
+
+        func report() {
+            guard let win = window else { return }
+            let isFS = win.styleMask.contains(.fullScreen)
+            let isWide = win.frame.width >= 1500
+            onUpdate?(isFS || isWide)
+        }
+
+        deinit {
+            tokens.forEach { NotificationCenter.default.removeObserver($0) }
+        }
+    }
+}
+
 struct StatusDot: View {
+    @Environment(\.uiScale) private var uiScale
     var on: Bool
     var onText: String
     var offText: String
     var body: some View {
         HStack(spacing: 6) {
-            Circle().fill(on ? Color.green : Color.secondary.opacity(0.5)).frame(width: 8, height: 8)
+            let d = round(8.5 * uiScale)
+            Circle().fill(on ? Color.green : Color.secondary.opacity(0.5)).frame(width: d, height: d)
             Text(on ? onText : offText)
+                .appFont(.callout)
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
                 .foregroundStyle(on ? .primary : .secondary)
@@ -499,27 +712,30 @@ struct Tag: View {
     var color: Color = .accentColor
     var body: some View {
         Text(text)
-            .font(.caption)
+            .appFont(.tag)
             .lineLimit(1)
             .fixedSize(horizontal: true, vertical: false)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 2.5)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 3)
             .foregroundStyle(color == .accentColor ? Color.primary : color)
             .background(Capsule().fill(color.opacity(0.16)))
     }
 }
 
-/// Full-width scrollable page container (replaces macOS `FormStyle.grouped`'s cramped ~500pt column cap).
+/// Full-width responsive scrollable page container that expands cleanly in full-screen / wide monitors.
 struct PageScroll<Content: View>: View {
+    @Environment(\.uiScale) private var uiScale
+    @Environment(\.isWindowWide) private var isWindowWide
     @ViewBuilder var content: Content
     var body: some View {
+        let maxColWidth: CGFloat = isWindowWide ? max(1540, round(1360 * uiScale)) : max(1240, round(1160 * uiScale))
         ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
+            VStack(alignment: .leading, spacing: round(20 * min(uiScale, 1.25))) {
                 content
             }
-            .frame(maxWidth: 1020, alignment: .leading)
-            .padding(.horizontal, 24)
-            .padding(.vertical, 20)
+            .frame(maxWidth: maxColWidth, alignment: .leading)
+            .padding(.horizontal, isWindowWide ? 32 : 24)
+            .padding(.vertical, 22)
             .frame(maxWidth: .infinity, alignment: .top)
         }
     }
@@ -538,16 +754,16 @@ struct CardSection<Header: View, Content: View>: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 9) {
             HStack(alignment: .center, spacing: 10) {
                 header
             }
             .padding(.horizontal, 4)
 
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 13) {
                 content
             }
-            .padding(16)
+            .padding(18)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -560,7 +776,7 @@ struct CardSection<Header: View, Content: View>: View {
 
             if let footer = footer, !footer.isEmpty {
                 Text(footer)
-                    .font(.caption)
+                    .appFont(.note)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, 4)
@@ -573,7 +789,7 @@ extension CardSection where Header == AnyView {
     init(_ title: String, footer: String? = nil, @ViewBuilder content: () -> Content) {
         self.footer = footer
         self.content = content()
-        self.header = AnyView(Text(title).font(.headline))
+        self.header = AnyView(Text(title).appFont(.sectionTitle))
     }
 }
 
@@ -629,11 +845,11 @@ struct FieldRow<Control: View>: View {
 
     var body: some View {
         HStack(alignment: .center, spacing: 16) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.body)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title).appFont(.body)
                 if let subtitle = subtitle, !subtitle.isEmpty {
                     Text(subtitle)
-                        .font(.caption)
+                        .appFont(.note)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -648,6 +864,7 @@ struct FieldRow<Control: View>: View {
 
 struct ExportConfigSheet: View {
     @EnvironmentObject var store: Store
+    @Environment(\.uiScale) private var uiScale
     @Environment(\.dismiss) private var dismiss
     @State private var includeKeys = true
     @State private var includeCheckinSecrets = false
@@ -655,9 +872,9 @@ struct ExportConfigSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("导出 ccauth 配置").font(.title3).bold()
+            Text("导出 ccauth 配置").appFont(.sheetTitle)
             Text("可将当前的中转站地址、分流路由与六角色协作模式一键打包为 JSON 文件分享给朋友，或用于多台电脑迁移备份。")
-                .font(.callout).foregroundStyle(.secondary)
+                .appFont(.callout).foregroundStyle(.secondary)
 
             Toggle("包含中转站 API Key（朋友导入后可直接使用这些公益站与中转站）", isOn: $includeKeys)
             Toggle("包含签到账号密码与系统访问令牌（分享给他人建议不勾选）", isOn: $includeCheckinSecrets)
@@ -665,7 +882,7 @@ struct ExportConfigSheet: View {
 
             if !includeKeys {
                 Text("当前为脱敏模板导出：仅导出站点地址、Codex 路由结构与协作模式分工，朋友导入后在「中转站管理与签到」填入自己的 Key 即可。")
-                    .font(.caption).foregroundStyle(.orange)
+                    .appFont(.note).foregroundStyle(.orange)
             }
 
             HStack(spacing: 10) {
@@ -691,8 +908,8 @@ struct ExportConfigSheet: View {
             }
             .padding(.top, 6)
         }
-        .padding(20)
-        .frame(width: 560)
+        .padding(22)
+        .frame(width: round(580 * min(uiScale, 1.25)))
     }
 }
 
@@ -728,7 +945,7 @@ struct AgyView: View {
                     HStack(spacing: 12) {
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 8) {
-                                Text(a.name).font(.headline).lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                                Text(a.name).appFont(.itemTitle).lineLimit(1).fixedSize(horizontal: true, vertical: false)
                                 if a.current && s.agy.active == "official" {
                                     Tag(text: "使用中", color: .green)
                                 } else if a.current {
@@ -736,7 +953,7 @@ struct AgyView: View {
                                 }
                             }
                             Text("\(a.email ?? "?")  ·  保存于 \(shortTime(a.savedAt))")
-                                .font(.caption).foregroundStyle(.secondary)
+                                .appFont(.note).foregroundStyle(.secondary)
                         }
                         Spacer(minLength: 12)
                         HStack(spacing: 8) {
@@ -757,7 +974,7 @@ struct AgyView: View {
                     Text("保存当前登录账号为").fixedSize(horizontal: true, vertical: false)
                     TextField("名字，如 work", text: $accountName)
                         .textFieldStyle(.roundedBorder)
-                        .frame(maxWidth: 260)
+                        .scaledMaxWidth(260)
                     Button("保存账号") {
                         store.run(["agy", "save", accountName])
                         accountName = ""
@@ -794,12 +1011,11 @@ struct AgyView: View {
             CardSection {
                 HStack(alignment: .center, spacing: 12) {
                     Text("提示：先在「中转站管理与签到」测一次模型，再点右侧「一键同步可用站点与模型」，即可自动同步所有实测能用 Gemini（如 neon / neon1 / carbon）的 Key，并将失效站点从本页清理移除（原 Key 仍保留在签到栏）。")
-                        .font(.caption)
+                        .appFont(.note)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 8)
                     Button("去签到栏测模型") { store.page = .stations }
-                        .controlSize(.small)
                         .fixedSize(horizontal: true, vertical: false)
                 }
                 Divider()
@@ -812,7 +1028,7 @@ struct AgyView: View {
                     ProviderRow(p: p, s: s)
                 }
             } header: {
-                Text("已加入反重力的第三方中转站").font(.headline)
+                Text("已加入反重力的第三方中转站").appFont(.sectionTitle)
                 Spacer()
                 HStack(spacing: 8) {
                     Button("一键同步可用站点与模型") { store.run(["agy", "sync-available"]) }
@@ -820,14 +1036,13 @@ struct AgyView: View {
                     Button(store.quotaLoading ? "查询中…" : "全部刷新余额") { store.refreshBalances() }
                         .disabled(store.quotaLoading)
                 }
-                .controlSize(.small)
                 .fixedSize(horizontal: true, vertical: false)
             }
 
             CardSection("从「中转站管理与签到」添加已有公益站") {
                 if candidateStations.isEmpty {
-                    Text("「中转站管理与签到」中所有带 API Key 的站点均已加入反重力，可前往第五栏新增更多公益站。")
-                        .font(.callout).foregroundStyle(.secondary)
+                    Text("「中转站管理与签到」中所有带 API Key 的站点均已加入反重力，可前往「中转站管理与签到」新增更多公益站。")
+                        .appFont(.callout).foregroundStyle(.secondary)
                 } else {
                     FieldRow(title: "选择已配置的公益站") {
                         Picker("", selection: Binding(
@@ -841,20 +1056,20 @@ struct AgyView: View {
                             }
                         }
                         .labelsHidden()
-                        .frame(maxWidth: 520)
+                        .scaledMaxWidth(520)
                     }
                     if let cand = selectedCandidate {
                         HStack(alignment: .center, spacing: 12) {
                             let gem = cand.available_gemini ?? []
                             if !gem.isEmpty {
                                 Text("✓ 该站实测可用 Gemini 模型：\(gem.joined(separator: "、"))")
-                                    .font(.caption).foregroundStyle(.green)
+                                    .appFont(.note).foregroundStyle(.green)
                             } else if cand.probed_at != nil {
                                 Text("⚠️ 该站最近一次实测无可用的 Gemini 模型（可能仅支持 Codex/GPT，或当前渠道限流）")
-                                    .font(.caption).foregroundStyle(.orange)
+                                    .appFont(.note).foregroundStyle(.orange)
                             } else {
                                 Text("该站尚未实测模型可用性，添加后建议点击「实测模型」验证真实可用情况。")
-                                    .font(.caption).foregroundStyle(.secondary)
+                                    .appFont(.note).foregroundStyle(.secondary)
                             }
                             Spacer(minLength: 12)
                             Button("一键添加到反重力") {
@@ -871,17 +1086,17 @@ struct AgyView: View {
                 FieldRow(title: "站点名字") {
                     TextField("如 relay2", text: $newName)
                         .textFieldStyle(.roundedBorder)
-                        .frame(maxWidth: 420)
+                        .scaledMaxWidth(440)
                 }
                 FieldRow(title: "站点地址") {
                     TextField("https://example.com", text: $newURL)
                         .textFieldStyle(.roundedBorder)
-                        .frame(maxWidth: 420)
+                        .scaledMaxWidth(440)
                 }
                 FieldRow(title: "API Key") {
                     SecureField("sk-...", text: $newKey)
                         .textFieldStyle(.roundedBorder)
-                        .frame(maxWidth: 420)
+                        .scaledMaxWidth(440)
                 }
                 HStack {
                     Spacer()
@@ -927,7 +1142,7 @@ struct ProviderRow: View {
         VStack(alignment: .leading, spacing: 10) {
             // Line 1: Station Name + Primary Status Tags + Action Buttons (never truncated)
             HStack(spacing: 8) {
-                Text(p.name).font(.headline).lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                Text(p.name).appFont(.itemTitle).lineLimit(1).fixedSize(horizontal: true, vertical: false)
                 if !p.key_tail.isEmpty { Tag(text: "key …\(p.key_tail)") }
                 if s.agy.active == p.name { Tag(text: "使用中", color: .green) }
                 if p.exhausted { Tag(text: "今日额度用尽", color: .orange) }
@@ -950,10 +1165,10 @@ struct ProviderRow: View {
 
             // Line 2: URL + Persisted Balance
             HStack(spacing: 12) {
-                Text(p.url ?? "").font(.callout).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                Text(p.url ?? "").appFont(.callout).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                 Spacer(minLength: 12)
                 Text(formatBalance(p.balance))
-                    .font(.callout).bold()
+                    .appFont(.callout).bold()
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
                     .foregroundStyle(p.balance?.left != nil || p.balance?.used != nil ? .primary : .secondary)
@@ -968,21 +1183,21 @@ struct ProviderRow: View {
                     Text("✓ 实测真实可用 Gemini：" + avail.map { m in
                         nativeGem.contains(m) ? m : "\(m)（Chat接口）"
                     }.joined(separator: "、"))
-                    .font(.caption).bold().foregroundStyle(.green)
+                    .appFont(.note).bold().foregroundStyle(.green)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
                 } else if p.probed_at != nil {
                     Text("⚠️ 最近一次实测（\(shortTime(p.probed_at))）该站没有真实可用的 Gemini 模型，请勿盲目切换！")
-                        .font(.caption).foregroundStyle(.orange)
+                        .appFont(.note).foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
                     Text("尚未进行真实请求实测（列表模型仅供参考：\(p.models.isEmpty ? "无" : p.models.joined(separator: "、"))），请点击「实测模型」。")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .appFont(.note).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 if !unavail.isEmpty {
                     Text("✗ 实测不可用：" + unavail.map { "\($0.model)（\($0.reason)）" }.joined(separator: "、"))
-                        .font(.caption).foregroundStyle(.red.opacity(0.85))
+                        .appFont(.note).foregroundStyle(.red.opacity(0.85))
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
                 }
@@ -991,7 +1206,7 @@ struct ProviderRow: View {
             // Line 4: Step model routing & fallback settings in clean 2x2 grid
             HStack(spacing: 20) {
                 HStack(spacing: 8) {
-                    Text("工具步骤").font(.callout).foregroundStyle(.secondary).fixedSize()
+                    Text("工具步骤").appFont(.callout).foregroundStyle(.secondary).fixedSize()
                     Picker("", selection: Binding(get: { p.cheap ?? "off" },
                                                   set: { store.run(["agy", "cheap", p.name, $0]) })) {
                         ForEach(pickerOptions(allCandidateModels, current: p.cheap, off: "关闭（全程主模型）", hints: modelHints), id: \.0) {
@@ -1002,7 +1217,7 @@ struct ProviderRow: View {
                     .frame(maxWidth: .infinity)
                 }
                 HStack(spacing: 8) {
-                    Text("写作步骤").font(.callout).foregroundStyle(.secondary).fixedSize()
+                    Text("写作步骤").appFont(.callout).foregroundStyle(.secondary).fixedSize()
                     Picker("", selection: Binding(get: { p.writer ?? "off" },
                                                   set: { store.run(["agy", "writer", p.name, $0]) })) {
                         ForEach(pickerOptions(allCandidateModels, current: p.writer, off: "关闭", hints: modelHints), id: \.0) {
@@ -1016,14 +1231,14 @@ struct ProviderRow: View {
 
             HStack(spacing: 20) {
                 HStack(spacing: 8) {
-                    Text("备用 Key").font(.callout).foregroundStyle(.secondary).fixedSize()
+                    Text("备用 Key").appFont(.callout).foregroundStyle(.secondary).fixedSize()
                     Picker("", selection: Binding(get: { p.fallback ?? "off" },
                                                   set: { store.run(["agy", "fallback", p.name, $0]) })) {
                         ForEach(pickerOptions(s.agy.providers.map(\.name).filter { $0 != p.name },
                                               current: p.fallback, off: "无"), id: \.0) { Text($0.1).tag($0.0) }
                     }
                     .labelsHidden()
-                    .frame(maxWidth: 260)
+                    .scaledMaxWidth(280)
                 }
                 Toggle("附加省调用提示词", isOn: Binding(get: { p.hint },
                                                       set: { store.run(["agy", "hint", p.name, $0 ? "on" : "off"]) }))
@@ -1103,7 +1318,7 @@ struct CodexView: View {
                     HStack(spacing: 12) {
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 8) {
-                                Text(a.name).font(.headline).lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                                Text(a.name).appFont(.itemTitle).lineLimit(1).fixedSize(horizontal: true, vertical: false)
                                 if a.current && !s.codex.enabled {
                                     Tag(text: "官方直连中", color: .green)
                                 } else if a.current {
@@ -1111,7 +1326,7 @@ struct CodexView: View {
                                 }
                             }
                             Text("\(a.email ?? "?")  ·  保存于 \(shortTime(a.savedAt))")
-                                .font(.caption).foregroundStyle(.secondary)
+                                .appFont(.note).foregroundStyle(.secondary)
                         }
                         Spacer(minLength: 12)
                         HStack(spacing: 8) {
@@ -1132,7 +1347,7 @@ struct CodexView: View {
                     Text("保存当前登录官方账号为").fixedSize(horizontal: true, vertical: false)
                     TextField("名字，如 personal", text: $officialName)
                         .textFieldStyle(.roundedBorder)
-                        .frame(maxWidth: 220)
+                        .scaledMaxWidth(240)
                     Button("保存官方账号") {
                         store.run(["codex", "save", officialName, "--force"])
                         officialName = ""
@@ -1174,7 +1389,7 @@ struct CodexView: View {
                         }
                     }
                     .labelsHidden()
-                    .frame(maxWidth: 440)
+                    .scaledMaxWidth(460)
                 }
                 Divider()
 
@@ -1190,7 +1405,7 @@ struct CodexView: View {
                         }
                     }
                     .labelsHidden()
-                    .frame(maxWidth: 440)
+                    .scaledMaxWidth(460)
                 }
                 Divider()
 
@@ -1206,7 +1421,7 @@ struct CodexView: View {
                         ForEach(subOpts, id: \.0) { Text($0.1).tag($0.0) }
                     }
                     .labelsHidden()
-                    .frame(maxWidth: 440)
+                    .scaledMaxWidth(460)
                 }
                 Divider()
 
@@ -1221,7 +1436,7 @@ struct CodexView: View {
                         }
                     }
                     .labelsHidden()
-                    .frame(maxWidth: 240)
+                    .scaledMaxWidth(260)
                 }
             }
 
@@ -1229,41 +1444,39 @@ struct CodexView: View {
             CardSection {
                 HStack(alignment: .center, spacing: 12) {
                     Text("提示：先在「中转站管理与签到」测一次模型，再点右侧「一键同步可用站点与模型」，即可自动同步所有实测能用 GPT / Codex（如 6.1/6.2 sol、astra）的 Key 并生成优先级故障转移路由，同时将失效站点从此处清理移除（原 Key 仍保留在签到栏）。")
-                        .font(.caption)
+                        .appFont(.note)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 8)
                     Button("去签到栏测模型") { store.page = .stations }
-                        .controlSize(.small)
                         .fixedSize(horizontal: true, vertical: false)
                 }
                 Divider()
                 let tiers = s.codex.routes_ui ?? []
                 if tiers.isEmpty {
                     Text("当前未配置多站分流路由（非 Gemini 请求将回退至 CC Switch 上游 \(s.codex.upstream ?? "未记录")）。建议在下方添加公益站路由。")
-                        .font(.callout).foregroundStyle(.secondary)
+                        .appFont(.callout).foregroundStyle(.secondary)
                 } else {
                     ForEach(Array(tiers.enumerated()), id: \.element.id) { idx, tier in
                         if idx > 0 { Divider() }
                         VStack(alignment: .leading, spacing: 6) {
                             HStack(spacing: 10) {
                                 Tag(text: "第 \(tier.index + 1) 级")
-                                Text(tier.model).font(.system(.body, design: .monospaced)).bold()
+                                Text(tier.model).appFont(.monoBody).bold()
                                 Spacer()
                                 HStack(spacing: 6) {
                                     Button("上移") { store.run(["codex", "route-move", "\(tier.index)", "up"]) }
-                                        .controlSize(.small).disabled(tier.index == 0)
+                                        .disabled(tier.index == 0)
                                     Button("下移") { store.run(["codex", "route-move", "\(tier.index)", "down"]) }
-                                        .controlSize(.small).disabled(tier.index + 1 >= tiers.count)
+                                        .disabled(tier.index + 1 >= tiers.count)
                                     Button("删除", role: .destructive) {
                                         store.run(["codex", "route-rm", "\(tier.index)"])
                                     }
-                                    .controlSize(.small)
                                 }
                                 .fixedSize(horizontal: true, vertical: false)
                             }
                             FlowRow(hSpacing: 8, vSpacing: 6) {
-                                Text("候选站点：").font(.caption).foregroundStyle(.secondary)
+                                Text("候选站点：").appFont(.note).foregroundStyle(.secondary)
                                 ForEach(tier.hops, id: \.self) { hop in
                                     switch hop.status {
                                     case "available":
@@ -1283,14 +1496,14 @@ struct CodexView: View {
                 let cStations = s.codex.stations ?? []
                 if !cStations.isEmpty {
                     Divider().padding(.vertical, 4)
-                    Text("已加入 Codex 的第三方中转站状态").font(.subheadline).bold().foregroundStyle(.secondary)
+                    Text("已加入 Codex 的第三方中转站状态").appFont(.subhead).foregroundStyle(.secondary)
                     ForEach(Array(cStations.enumerated()), id: \.element) { idx, sn in
                         if idx > 0 { Divider() }
                         let info = stationMap[sn]
                         VStack(alignment: .leading, spacing: 5) {
                             HStack(spacing: 10) {
-                                Text(sn).font(.headline).lineLimit(1).fixedSize(horizontal: true, vertical: false)
-                                Text(formatBalance(info?.balance)).font(.callout).foregroundStyle(.secondary).lineLimit(1)
+                                Text(sn).appFont(.itemTitle).lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                                Text(formatBalance(info?.balance)).appFont(.callout).foregroundStyle(.secondary).lineLimit(1)
                                 Spacer(minLength: 12)
                                 HStack(spacing: 8) {
                                     Button("首选切到此站") { store.run(["codex", "use", sn]) }
@@ -1304,19 +1517,19 @@ struct CodexView: View {
                             }
                             let okCdx = info?.available_codex ?? []
                             if !okCdx.isEmpty {
-                                Text("✓ 实测可用 Codex 模型：\(okCdx.joined(separator: "、"))").font(.caption).foregroundStyle(.green)
+                                Text("✓ 实测可用 Codex 模型：\(okCdx.joined(separator: "、"))").appFont(.note).foregroundStyle(.green)
                             } else if info?.probed_at != nil {
-                                Text("⚠️ 最近实测无可用 Codex 模型").font(.caption).foregroundStyle(.orange)
+                                Text("⚠️ 最近实测无可用 Codex 模型").appFont(.note).foregroundStyle(.orange)
                             } else {
-                                Text("尚未实测常用模型").font(.caption).foregroundStyle(.secondary)
+                                Text("尚未实测常用模型").appFont(.note).foregroundStyle(.secondary)
                             }
                         }
                         .padding(.vertical, 2)
                     }
                 }
             } header: {
-                Text("第三方中转站与优先级分流路由（按顺序自动故障转移）").font(.headline)
-                Spacer()
+                Text("第三方中转站与优先级分流路由（按顺序自动故障转移）").appFont(.sectionTitle)
+                Spacer(minLength: 12)
                 HStack(spacing: 8) {
                     Button("一键同步可用站点与模型") { store.run(["codex", "sync-available"]) }
                         .buttonStyle(.borderedProminent)
@@ -1326,7 +1539,6 @@ struct CodexView: View {
                         }
                     }
                 }
-                .controlSize(.small)
                 .fixedSize(horizontal: true, vertical: false)
             }
 
@@ -1353,7 +1565,7 @@ struct CodexView: View {
                             }
                         }
                         .labelsHidden()
-                        .frame(maxWidth: 500)
+                        .scaledMaxWidth(520)
                     }
                     Divider()
 
@@ -1365,7 +1577,7 @@ struct CodexView: View {
                             }
                         }
                         .labelsHidden()
-                        .frame(maxWidth: 360)
+                        .scaledMaxWidth(380)
                     }
                     Divider()
 
@@ -1380,7 +1592,7 @@ struct CodexView: View {
                             }
                         }
                         .labelsHidden()
-                        .frame(maxWidth: 420)
+                        .scaledMaxWidth(440)
                     }
 
                     if let st = selectedStation {
@@ -1389,17 +1601,17 @@ struct CodexView: View {
                         VStack(alignment: .leading, spacing: 4) {
                             if !okCdx.isEmpty {
                                 Text("✓ \(st.name) 实测真实可用 Codex 模型：\(okCdx.joined(separator: "、"))")
-                                    .font(.caption).foregroundStyle(.green)
+                                    .appFont(.note).foregroundStyle(.green)
                             } else if st.probed_at != nil {
                                 Text("⚠️ \(st.name) 最近实测没有可用的 Codex/GPT 模型，添加前请留意或重新检测。")
-                                    .font(.caption).foregroundStyle(.orange)
+                                    .appFont(.note).foregroundStyle(.orange)
                             } else {
                                 Text("提示：\(st.name) 尚未实测常用模型，可先点「实测该站模型」。")
-                                    .font(.caption).foregroundStyle(.secondary)
+                                    .appFont(.note).foregroundStyle(.secondary)
                             }
                             if !bad.isEmpty {
                                 Text("✗ 该站不可用记录：" + bad.map { "\($0.model)(\($0.reason))" }.joined(separator: "、"))
-                                    .font(.caption).foregroundStyle(.secondary)
+                                    .appFont(.note).foregroundStyle(.secondary)
                             }
                         }
                         HStack(spacing: 10) {
@@ -1469,20 +1681,19 @@ struct CollabView: View {
                             Text("Codex 主代理（写入 ~/.codex/AGENTS.md）").tag("codex")
                         }
                         .labelsHidden()
-                        .frame(maxWidth: 460)
+                        .scaledMaxWidth(480)
                     }
                     if c.lead == "gemini" {
                         HStack(spacing: 10) {
                             Text(s.agy.active == "official"
                                  ? "✓ 当前第一栏反重力正在使用 Google 官方账号，新开 Antigravity 会话即以官方账号担任主决策模型。"
                                  : "当前第一栏反重力处于第三方中转（\(s.agy.active)），如需用官方账号担任主决策模型可点右侧切回。")
-                                .font(.caption)
+                                .appFont(.note)
                                 .foregroundStyle(s.agy.active == "official" ? .green : .secondary)
                                 .fixedSize(horizontal: false, vertical: true)
                             Spacer()
                             if s.agy.active != "official" {
                                 Button("切第一栏回官方 Google 账号") { store.run(["agy", "use", "official"]) }
-                                    .controlSize(.small)
                                     .fixedSize(horizontal: true, vertical: false)
                             }
                         }
@@ -1509,11 +1720,11 @@ struct CollabView: View {
                             }
                         }
                         .labelsHidden()
-                        .frame(maxWidth: 460)
+                        .scaledMaxWidth(480)
                     }
                     if isOfficialActive {
                         Text("✓ 当前由反重力官方 Google 账号（\(c.provider_label ?? "official")）直接承担写作审读、Idea 构思与画图构图/微调，不消耗第三方中转站余额；即使第一栏切在第三方中转也能独立走官方通道。")
-                            .font(.caption).foregroundStyle(.green)
+                            .appFont(.note).foregroundStyle(.green)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     Divider()
@@ -1531,12 +1742,12 @@ struct CollabView: View {
                             }
                         }
                         .labelsHidden()
-                        .frame(maxWidth: 440)
+                        .scaledMaxWidth(460)
                     }
                     FieldRow(title: "写作备用回退链") {
                         Text((c.writers ?? []).dropFirst().joined(separator: " → ").isEmpty ? "自动回退同站其他可用 Gemini" :
                              (c.writers ?? []).dropFirst().joined(separator: " → "))
-                            .font(.callout).foregroundStyle(.secondary)
+                            .appFont(.callout).foregroundStyle(.secondary)
                     }
                     Divider()
 
@@ -1550,14 +1761,14 @@ struct CollabView: View {
                             }
                         }
                         .labelsHidden()
-                        .frame(maxWidth: 440)
+                        .scaledMaxWidth(460)
                     }
                     Divider()
 
                     HStack {
-                        Text("今日协作调用：\(c.calls_today ?? 0) 次").font(.callout).foregroundStyle(.secondary)
+                        Text("今日协作调用：\(c.calls_today ?? 0) 次").appFont(.callout).foregroundStyle(.secondary)
                         Spacer()
-                        Text("余额安全保留线：至少一个 Key 保留 $\(Int(c.reserve_usd ?? 30))").font(.callout).foregroundStyle(.secondary)
+                        Text("余额安全保留线：至少一个 Key 保留 $\(Int(c.reserve_usd ?? 30))").appFont(.callout).foregroundStyle(.secondary)
                     }
                 }
 
@@ -1575,7 +1786,7 @@ struct CollabView: View {
                             }
                         }
                         .labelsHidden()
-                        .frame(maxWidth: 440)
+                        .scaledMaxWidth(460)
                     }
                     Divider()
 
@@ -1592,11 +1803,11 @@ struct CollabView: View {
                             }
                         }
                         .labelsHidden()
-                        .frame(maxWidth: 440)
+                        .scaledMaxWidth(460)
                     }
                     FieldRow(title: "执行代理备选") {
                         Text((c.executor_alt ?? []).isEmpty ? "自动匹配同系可用版本" : (c.executor_alt ?? []).joined(separator: "、"))
-                            .font(.callout).foregroundStyle(.secondary)
+                            .appFont(.callout).foregroundStyle(.secondary)
                     }
                     Divider()
 
@@ -1610,7 +1821,7 @@ struct CollabView: View {
                             }
                         }
                         .labelsHidden()
-                        .frame(maxWidth: 440)
+                        .scaledMaxWidth(460)
                     }
                 }
 
@@ -1626,7 +1837,7 @@ struct CollabView: View {
                             }
                         }
                         .labelsHidden()
-                        .frame(maxWidth: 440)
+                        .scaledMaxWidth(460)
                     }
                     Divider()
                     FieldRow(title: "第 2 步：原生可编辑临摹实现", subtitle: "Codex 生成 python-pptx / SVG 可编辑脚本并渲染预览（默认 sol）") {
@@ -1639,7 +1850,7 @@ struct CollabView: View {
                             }
                         }
                         .labelsHidden()
-                        .frame(maxWidth: 440)
+                        .scaledMaxWidth(460)
                     }
                     Divider()
                     FieldRow(title: "第 3 步：双图对比与视觉微调", subtitle: "Gemini 多模态审视渲染预览图并修正排版坐标（默认 neon）") {
@@ -1652,7 +1863,7 @@ struct CollabView: View {
                             }
                         }
                         .labelsHidden()
-                        .frame(maxWidth: 440)
+                        .scaledMaxWidth(460)
                     }
                 }
             } else {
@@ -1662,7 +1873,412 @@ struct CollabView: View {
     }
 }
 
-// MARK: - Tab 4: Unified Call Logs (调用日志：反重力 + Codex + 协作代理，绝不监控 Claude 官方)
+// MARK: - Tab 4: Scientific Writing Rules (写作规则：内置总则 + 禁用词红线 + 科研术语规范 + research-builder 提取)
+
+struct WritingPreviewSheet: View {
+    @Environment(\.uiScale) private var uiScale
+    @Environment(\.dismiss) private var dismiss
+    let previewText: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("当前注入全局规则文件的完整提示词预览").appFont(.sheetTitle)
+                Spacer()
+                Button("复制全文") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(previewText, forType: .string)
+                }
+                .fixedSize()
+                Button("关闭") { dismiss() }
+                    .buttonStyle(.borderedProminent)
+                    .fixedSize()
+            }
+            Text("该段落使用 <!-- ccauth writing: begin --> 独立包裹写入对应客户端的全局指令文件，关闭写作规则模块时自动剥离，绝不影响其他个人配置。")
+                .appFont(.note).foregroundStyle(.secondary)
+            ScrollView {
+                Text(previewText)
+                    .appFont(.monoBody)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(14)
+            }
+            .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .controlBackgroundColor)))
+        }
+        .padding(22)
+        .frame(width: round(780 * min(uiScale, 1.25)), height: round(560 * min(uiScale, 1.25)))
+    }
+}
+
+struct WritingView: View {
+    @EnvironmentObject var store: Store
+    @Environment(\.uiScale) private var uiScale
+    let s: AppState
+
+    @State private var newBannedInput = ""
+    @State private var bannedFilter = "all"
+    @State private var bannedSearch = ""
+
+    @State private var newBadTerm = ""
+    @State private var newGoodTerm = ""
+    @State private var newTermNote = ""
+
+    @State private var newCustomRule = ""
+    @State private var showPreview = false
+
+    func checkManuscriptDialog() {
+        let panel = NSOpenPanel()
+        panel.title = "选择待检文稿（支持 .tex / .md / .txt / .docx / .pptx）"
+        panel.allowsMultipleSelection = true
+        if panel.runModal() == .OK, !panel.urls.isEmpty {
+            store.run(["writing", "check"] + panel.urls.map(\.path))
+        }
+    }
+
+    func toggleTarget(_ client: String, current: [String], on: Bool) {
+        var next = current.filter { $0 != client }
+        if on { next.append(client) }
+        let arg = next.isEmpty ? "none" : next.joined(separator: ",")
+        store.run(["writing", "targets", arg])
+    }
+
+    var body: some View {
+        PageScroll {
+            if let w = s.writing {
+                // 1. Module Switch, Target Clients & research-builder Open-Source Sync
+                CardSection("写作规则总控与 research-builder 开源联动",
+                            footer: "开启后（默认开启），写作规则与词库将以独立锚点注入所选客户端的全局规则文件，并在协作模式调用写作审读时同步生效；关闭开关立即移除注入段落。") {
+                    FieldRow(title: "启用写作规则与提示词自动注入（默认开启）",
+                             subtitle: w.enabled ? "已生效：新开会话写论文、回复、技术文档与报告时自动执行下列硬纪律" : "已关闭：当前不向客户端注入写作约束") {
+                        Toggle("", isOn: Binding(
+                            get: { w.enabled },
+                            set: { store.run(["writing", $0 ? "on" : "off"]) }
+                        ))
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                    }
+                    Divider()
+
+                    FieldRow(title: "提示词注入目标客户端") {
+                        HStack(spacing: 16) {
+                            Toggle("Claude (~/.claude/CLAUDE.md)", isOn: Binding(
+                                get: { w.targets.contains("claude") },
+                                set: { toggleTarget("claude", current: w.targets, on: $0) }
+                            ))
+                            .toggleStyle(.checkbox).fixedSize()
+
+                            Toggle("反重力 (~/.gemini/config/GEMINI.md)", isOn: Binding(
+                                get: { w.targets.contains("gemini") },
+                                set: { toggleTarget("gemini", current: w.targets, on: $0) }
+                            ))
+                            .toggleStyle(.checkbox).fixedSize()
+
+                            Toggle("Codex (~/.codex/AGENTS.md)", isOn: Binding(
+                                get: { w.targets.contains("codex") },
+                                set: { toggleTarget("codex", current: w.targets, on: $0) }
+                            ))
+                            .toggleStyle(.checkbox).fixedSize()
+                        }
+                    }
+                    Divider()
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(alignment: .center, spacing: 10) {
+                            Image(systemName: "sparkles.rectangle.stack")
+                                .foregroundStyle(Color.accentColor)
+                            Text("开源科研写作体系 research-builder 联动")
+                                .appFont(.subhead)
+                            Tag(text: "推荐开源项目", color: .purple)
+                            if let sat = w.rb_synced_at {
+                                Tag(text: "上次提取 \(shortTime(sat))", color: .green)
+                            }
+                            Spacer()
+                        }
+                        Text("本模块的核心去 AI 腔红线与学术用词体系提炼自开源科研技能库 research-builder（涵盖数据质量与实证论文五阶段构建、32 条学术去 AI 腔模式、中英双语 LaTeX/Word/PPT 审计脚本，配套双语编辑器 BiWrite）。支持随时从 GitHub 仓库一键拉取最新词库：")
+                            .appFont(.note)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        FlowRow(hSpacing: 10, vSpacing: 8) {
+                            Button("从 research-builder 自动提取最新词库") {
+                                store.run(["writing", "sync-rb"])
+                            }
+                            .buttonStyle(.borderedProminent)
+
+                            Button("开源主页 github.com/qzkinhit/research-builder") {
+                                if let u = URL(string: w.rb_url) { NSWorkspace.shared.open(u) }
+                            }
+
+                            if let bw = w.biwrite_url, let bu = URL(string: bw) {
+                                Button("双语论文编辑器 BiWrite") {
+                                    NSWorkspace.shared.open(bu)
+                                }
+                            }
+
+                            Button("扫描文稿违禁词…") { checkManuscriptDialog() }
+                            Button("预览注入提示词") { showPreview = true }
+                        }
+                    }
+                }
+
+                // 2. Hardcoded Core Writing Principles + Custom Prose Rules
+                CardSection("核心写作总则（软件内置锁定底座）") {
+                    ForEach(Array(w.principles.enumerated()), id: \.element.id) { idx, p in
+                        if idx > 0 { Divider() }
+                        VStack(alignment: .leading, spacing: 5) {
+                            HStack(spacing: 8) {
+                                Tag(text: "总则 \(idx + 1)", color: .blue)
+                                Text(p.title).appFont(.subhead)
+                                Tag(text: "内置写死", color: .secondary)
+                            }
+                            Text(p.detail)
+                                .appFont(.callout)
+                                .foregroundStyle(.primary.opacity(0.92))
+                                .fixedSize(horizontal: false, vertical: true)
+                                .textSelection(.enabled)
+                        }
+                    }
+
+                    Divider()
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("自定义补充写作规则（可选，与上方三大内置总则一并注入）")
+                            .appFont(.subhead)
+                        ForEach(Array(w.custom_rules.enumerated()), id: \.offset) { rIdx, ruleTxt in
+                            HStack(spacing: 10) {
+                                Tag(text: "补充 \(rIdx + 1)", color: .orange)
+                                Text(ruleTxt)
+                                    .appFont(.callout)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Spacer()
+                                Button("删除", role: .destructive) {
+                                    store.run(["writing", "rule", "rm", "\(rIdx + 1)"])
+                                }
+                                .fixedSize()
+                            }
+                        }
+                        HStack(spacing: 8) {
+                            TextField("输入自定义句子或章节规则，如：摘要控制在 200 词内，禁止战报式表述…", text: $newCustomRule)
+                                .textFieldStyle(.roundedBorder)
+                            Button("追加规则") {
+                                let t = newCustomRule.trimmingCharacters(in: .whitespacesAndNewlines)
+                                guard !t.isEmpty else { return }
+                                store.run(["writing", "rule", "add", t])
+                                newCustomRule = ""
+                            }
+                            .disabled(newCustomRule.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            .fixedSize()
+                        }
+                    }
+                }
+
+                // 3. Scientific Banned Terms Library (Bilingual + Custom + CLI insertion)
+                CardSection {
+                    HStack(spacing: 8) {
+                        TextField("添加自定义违禁词（支持中英文，多个词用逗号分隔，如：黑科技, silver bullet）", text: $newBannedInput)
+                            .textFieldStyle(.roundedBorder)
+                        Button("添加违禁词") {
+                            let v = newBannedInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !v.isEmpty else { return }
+                            store.run(["writing", "ban", "add", v])
+                            newBannedInput = ""
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(newBannedInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .fixedSize()
+                    }
+                    Text("命令行亦可随时插入违禁词：ccauth writing ban add <违禁词1,违禁词2>")
+                        .appFont(.note).foregroundStyle(.secondary)
+
+                    FlowRow(hSpacing: 16, vSpacing: 6) {
+                        HStack(spacing: 5) {
+                            Circle().fill(Color.red).frame(width: 8, height: 8)
+                            Text("红色：软件内置禁用词")
+                        }
+                        HStack(spacing: 5) {
+                            Circle().fill(Color.blue).frame(width: 8, height: 8)
+                            Text("蓝色：从 research-builder 提取的禁用词")
+                        }
+                        HStack(spacing: 5) {
+                            Circle().fill(Color.purple).frame(width: 8, height: 8)
+                            Text("紫色（×）：用户自定义禁用词")
+                        }
+                        Text("（点击任意词条可临时停用/重新启用，自定义词条点击即删除）")
+                    }
+                    .appFont(.note)
+                    .foregroundStyle(.secondary)
+
+                    Divider()
+
+                    let filteredBanned = w.banned_items.filter { item in
+                        let passTab: Bool = {
+                            switch bannedFilter {
+                            case "zh": return item.lang == "zh"
+                            case "en": return item.lang == "en"
+                            case "custom": return item.source != "builtin"
+                            default: return true
+                            }
+                        }()
+                        let q = bannedSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                        let passSearch = q.isEmpty || item.term.lowercased().contains(q) || item.cat.lowercased().contains(q)
+                        return passTab && passSearch
+                    }
+
+                    FlowRow(hSpacing: 8, vSpacing: 8) {
+                        ForEach(filteredBanned) { item in
+                            let chipColor: Color = {
+                                switch item.source {
+                                case "custom": return .purple
+                                case "rb": return .blue
+                                default: return .red
+                                }
+                            }()
+                            Button {
+                                if item.enabled {
+                                    store.run(["writing", "ban", "rm", item.term])
+                                } else {
+                                    store.run(["writing", "ban", "enable", item.term])
+                                }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Text(item.term)
+                                        .strikethrough(!item.enabled)
+                                    if item.source == "custom" {
+                                        Text("×").bold()
+                                    }
+                                }
+                                .appFont(.tag)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4.5)
+                                .foregroundStyle(item.enabled ? chipColor : Color.secondary)
+                                .background(
+                                    Capsule().fill(
+                                        item.enabled ? chipColor.opacity(0.14) : Color.secondary.opacity(0.10)
+                                    )
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .help(item.source == "custom"
+                                  ? "来源：用户自定义 · 点击删除违禁词「\(item.term)」"
+                                  : (item.source == "rb"
+                                     ? (item.enabled ? "来源：research-builder 开源技能库 · 点击临时停用" : "来源：research-builder（已停用，点击重新启用）")
+                                     : (item.enabled ? "来源：软件内置（\(item.cat)）· 点击临时停用" : "来源：软件内置（已停用，点击重新启用）")))
+                        }
+                    }
+                } header: {
+                    Text("科研写作禁用词红线（生效 \(w.active_banned_count) 个）").appFont(.sectionTitle)
+                    Spacer(minLength: 12)
+                    HStack(spacing: 8) {
+                        Picker("", selection: $bannedFilter) {
+                            Text("全部").tag("all")
+                            Text("中文").tag("zh")
+                            Text("英文").tag("en")
+                            Text("提取/自定义").tag("custom")
+                        }
+                        .pickerStyle(.segmented)
+                        .fixedSize(horizontal: true, vertical: false)
+                        TextField("搜索词条…", text: $bannedSearch)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: round(160 * uiScale))
+                    }
+                }
+
+                // 4. Scientific Terminology Normalization Table
+                CardSection {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 8) {
+                            TextField("误用/不规范词（如：污染 / 拒绝约束）", text: $newBadTerm)
+                                .textFieldStyle(.roundedBorder)
+                            Text("→").bold().foregroundStyle(.secondary)
+                            TextField("标准严谨术语（如：数据错误 / 否定约束 DC）", text: $newGoodTerm)
+                                .textFieldStyle(.roundedBorder)
+                        }
+                        HStack(spacing: 8) {
+                            TextField("适用语境说明（可空，如：泛指脏数据时统一称错误，仅对抗投毒称 data poisoning）", text: $newTermNote)
+                                .textFieldStyle(.roundedBorder)
+                            Button("保存术语规范") {
+                                let b = newBadTerm.trimmingCharacters(in: .whitespacesAndNewlines)
+                                let g = newGoodTerm.trimmingCharacters(in: .whitespacesAndNewlines)
+                                guard !b.isEmpty, !g.isEmpty else { return }
+                                var args = ["writing", "term", "add", b, g]
+                                let n = newTermNote.trimmingCharacters(in: .whitespacesAndNewlines)
+                                if !n.isEmpty { args += ["--note", n] }
+                                store.run(args)
+                                newBadTerm = ""; newGoodTerm = ""; newTermNote = ""
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(newBadTerm.trimmingCharacters(in: .whitespaces).isEmpty ||
+                                      newGoodTerm.trimmingCharacters(in: .whitespaces).isEmpty)
+                            .fixedSize()
+                        }
+                        Text("命令行亦可随时插入术语规范：ccauth writing term add \"拒绝约束\" \"否定约束 (Denial Constraint, DC)\"")
+                            .appFont(.note).foregroundStyle(.secondary)
+                    }
+
+                    Divider()
+
+                    ForEach(Array(w.term_items.enumerated()), id: \.element.id) { idx, item in
+                        if idx > 0 { Divider() }
+                        HStack(alignment: .top, spacing: 12) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 8) {
+                                    Text("✗ " + item.bad)
+                                        .appFont(.callout).bold()
+                                        .foregroundStyle(item.enabled ? .red : .secondary)
+                                        .strikethrough(!item.enabled)
+                                    Text("→")
+                                        .foregroundStyle(.secondary)
+                                    Text("✓ " + item.good)
+                                        .appFont(.callout).bold()
+                                        .foregroundStyle(item.enabled ? .green : .secondary)
+                                    if item.source == "custom" {
+                                        Tag(text: "自定义", color: .purple)
+                                    } else if item.source == "rb" {
+                                        Tag(text: "research-builder", color: .blue)
+                                    }
+                                }
+                                if !item.note.isEmpty {
+                                    Text(item.note)
+                                        .appFont(.note)
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            Spacer(minLength: 8)
+                            if item.source == "custom" {
+                                Button("删除", role: .destructive) {
+                                    store.run(["writing", "term", "rm", item.bad])
+                                }
+                                .fixedSize()
+                            } else {
+                                Button(item.enabled ? "停用" : "启用") {
+                                    store.run(["writing", "term", item.enabled ? "rm" : "enable", item.bad])
+                                }
+                                .fixedSize()
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                } header: {
+                    Text("科研术语规范对照表（生效 \(w.active_term_count) 条）").appFont(.sectionTitle)
+                    Spacer()
+                    Button("恢复默认词库") {
+                        store.run(["writing", "reset"], confirm: "确定清空自定义增删并恢复默认写作词库与术语规范？")
+                    }
+                    .fixedSize()
+                }
+            } else {
+                Text("正在加载写作规则模块…").foregroundStyle(.secondary)
+            }
+        }
+        .sheet(isPresented: $showPreview) {
+            WritingPreviewSheet(previewText: s.writing?.preview ?? "")
+                .environment(\.uiScale, store.effectiveUIScale)
+                .environment(\.font, .system(size: round(13.8 * store.effectiveUIScale)))
+        }
+    }
+}
+
+// MARK: - Tab 5: Unified Call Logs (调用日志：反重力 + Codex + 协作代理，绝不监控 Claude 官方)
 
 struct Attempt: Decodable {
     var model: String
@@ -1712,6 +2328,7 @@ struct LogRec: Decodable, Identifiable {
 }
 
 struct CallLogView: View {
+    @Environment(\.uiScale) private var uiScale
     @State private var rows: [LogRec] = []
     @State private var sourceFilter = "all"
     @State private var live = true
@@ -1741,7 +2358,6 @@ struct CallLogView: View {
                     Text("协作代理").tag("collab")
                 }
                 .pickerStyle(.segmented)
-                .frame(width: 280)
                 .fixedSize(horizontal: true, vertical: false)
                 .onChange(of: sourceFilter) { _, _ in Task { await load() } }
 
@@ -1750,7 +2366,7 @@ struct CallLogView: View {
                     .fixedSize(horizontal: true, vertical: false)
 
                 Text("汇总反重力、Codex 与协作代理调用（严格排除 Claude 官方账号以防风控）")
-                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    .appFont(.note).foregroundStyle(.secondary).lineLimit(1)
 
                 Spacer(minLength: 8)
                 Text("\(rows.count) 条")
@@ -1759,22 +2375,27 @@ struct CallLogView: View {
                 Button("立即刷新") { Task { await load() } }
                     .fixedSize(horizontal: true, vertical: false)
             }
-            .padding(10)
+            .padding(12)
 
             VSplitView {
                 Table(rows, selection: $selection) {
-                    TableColumn("时间") { Text($0.time).monospacedDigit() }.width(68)
+                    TableColumn("时间") { Text($0.time).monospacedDigit() }
+                        .width(min: round(72 * uiScale), ideal: round(82 * uiScale))
                     TableColumn("来源") { r in
                         Tag(text: r.sourceLabel,
                             color: r.source == "agy" ? .purple : (r.source == "codex" ? .blue : .orange))
-                    }.width(76)
+                    }.width(min: round(82 * uiScale), ideal: round(96 * uiScale))
                     TableColumn("结果") { r in
                         Text(r.ok == true ? "成功" : "失败 \(r.status ?? 0)").foregroundStyle(r.ok == true ? .green : .red)
-                    }.width(68)
-                    TableColumn("去向") { Text($0.route ?? "-") }.width(min: 120, ideal: 165)
-                    TableColumn("模型（请求 → 实际）") { Text($0.modelText) }.width(min: 180, ideal: 250)
-                    TableColumn("耗时") { Text($0.seconds).monospacedDigit() }.width(60)
-                    TableColumn("Token 入/出") { Text($0.tokens).monospacedDigit() }.width(100)
+                    }.width(min: round(72 * uiScale), ideal: round(86 * uiScale))
+                    TableColumn("去向") { Text($0.route ?? "-") }
+                        .width(min: round(125 * uiScale), ideal: round(175 * uiScale))
+                    TableColumn("模型（请求 → 实际）") { Text($0.modelText) }
+                        .width(min: round(185 * uiScale), ideal: round(265 * uiScale))
+                    TableColumn("耗时") { Text($0.seconds).monospacedDigit() }
+                        .width(min: round(62 * uiScale), ideal: round(72 * uiScale))
+                    TableColumn("Token 入/出") { Text($0.tokens).monospacedDigit() }
+                        .width(min: round(105 * uiScale), ideal: round(122 * uiScale))
                     TableColumn("提问 / 任务") { Text(($0.user ?? "").replacingOccurrences(of: "\n", with: " ")).lineLimit(1) }
                 }
                 .frame(minHeight: 220)
@@ -1783,7 +2404,7 @@ struct CallLogView: View {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 8) {
                             Text("来源：\(r.sourceLabel)  ｜  去向：\(r.route ?? "-")  ｜  时间：\(r.ts ?? "")  ｜  模型：\(r.modelText)")
-                                .font(.caption).bold().foregroundStyle(.secondary)
+                                .appFont(.note).bold().foregroundStyle(.secondary)
                             if let tries = r.tries, !tries.isEmpty {
                                 Text("尝试过程：" + tries.map { "\($0.model)（\($0.code)）" }.joined(separator: " → "))
                                     .fixedSize(horizontal: false, vertical: true)
@@ -1793,12 +2414,12 @@ struct CallLogView: View {
                             }
                             if let u = r.user, !u.isEmpty {
                                 Divider()
-                                Text("提问 / 输入：").font(.caption).bold().foregroundStyle(.secondary)
+                                Text("提问 / 输入：").appFont(.note).bold().foregroundStyle(.secondary)
                                 Text(u).fixedSize(horizontal: false, vertical: true)
                             }
                             if let p = r.reply, !p.isEmpty {
                                 Divider()
-                                Text("回复摘要：").font(.caption).bold().foregroundStyle(.secondary)
+                                Text("回复摘要：").appFont(.note).bold().foregroundStyle(.secondary)
                                 Text(p).fixedSize(horizontal: false, vertical: true)
                             }
                             if let e = r.error, !e.isEmpty, r.ok != true {
@@ -1808,7 +2429,7 @@ struct CallLogView: View {
                                     .fixedSize(horizontal: false, vertical: true)
                             }
                         }
-                        .font(.system(.callout))
+                        .appFont(.callout)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(14)
@@ -1817,7 +2438,7 @@ struct CallLogView: View {
                     .background(.bar)
                 }
             }
-            if !note.isEmpty { Text(note).font(.caption).foregroundStyle(.secondary).padding(6) }
+            if !note.isEmpty { Text(note).appFont(.note).foregroundStyle(.secondary).padding(6) }
         }
         .task {
             await load()
@@ -1833,6 +2454,7 @@ struct CallLogView: View {
 
 struct StationEditSheet: View {
     @EnvironmentObject var store: Store
+    @Environment(\.uiScale) private var uiScale
     @Environment(\.dismiss) private var dismiss
     let station: StationInfo
 
@@ -1869,7 +2491,7 @@ struct StationEditSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text("查看与修改站点：\(station.name)").font(.title3).bold()
+                Text("查看与修改站点：\(station.name)").appFont(.sheetTitle)
                 Spacer()
                 if station.has_key { Tag(text: "当前 key …\(station.key_tail)", color: .green) }
                 else { Tag(text: "未配置 Key", color: .orange) }
@@ -1880,7 +2502,7 @@ struct StationEditSheet: View {
                     FieldRow(title: "中转站地址") {
                         TextField("https://example.com", text: $url)
                             .textFieldStyle(.roundedBorder)
-                            .frame(maxWidth: 400)
+                            .scaledMaxWidth(400)
                     }
 
                     Divider()
@@ -1891,7 +2513,7 @@ struct StationEditSheet: View {
                                 TextField(station.has_key ? "留空保持原 Key 不变，或点右侧读取" : "sk-...", text: $apiKey, axis: .vertical)
                                     .lineLimit(1...3)
                                     .textFieldStyle(.roundedBorder)
-                                    .font(.system(.body, design: .monospaced))
+                                    .appFont(.monoBody)
                             } else {
                                 SecureField(station.has_key ? "留空保持原 Key 不变，或点右侧读取" : "sk-...", text: $apiKey)
                                     .textFieldStyle(.roundedBorder)
@@ -1913,7 +2535,7 @@ struct StationEditSheet: View {
                             }
                         }
                         if station.has_key {
-                            Toggle("清空已保存的 API Key", isOn: $clearKey).font(.caption)
+                            Toggle("清空已保存的 API Key", isOn: $clearKey).appFont(.note)
                         }
                     }
 
@@ -1927,7 +2549,7 @@ struct StationEditSheet: View {
                             Text("Sub2API 邮箱密码签到").tag("sub2api")
                         }
                         .labelsHidden()
-                        .frame(maxWidth: 400)
+                        .scaledMaxWidth(400)
                     }
 
                     if checkinMode != "none" {
@@ -1935,31 +2557,31 @@ struct StationEditSheet: View {
                         FieldRow(title: "用户名 / 邮箱") {
                             TextField("", text: $username)
                                 .textFieldStyle(.roundedBorder)
-                                .frame(maxWidth: 360)
+                                .scaledMaxWidth(360)
                         }
                         if checkinMode == "login" || checkinMode == "browser" || checkinMode == "newapi" {
                             FieldRow(title: "用户 ID（可空）") {
                                 TextField("自动获取", text: $userId)
                                     .textFieldStyle(.roundedBorder)
-                                    .frame(maxWidth: 360)
+                                    .scaledMaxWidth(360)
                             }
                         }
                         if checkinMode == "login" || checkinMode == "browser" {
                             FieldRow(title: "系统访问令牌（可空）") {
                                 TextField("留空保持已保存令牌", text: $accessToken)
                                     .textFieldStyle(.roundedBorder)
-                                    .frame(maxWidth: 360)
+                                    .scaledMaxWidth(360)
                             }
                         }
                         FieldRow(title: "签到登录密码") {
                             SecureField("留空保持已保存密码不变", text: $password)
                                 .textFieldStyle(.roundedBorder)
-                                .frame(maxWidth: 360)
+                                .scaledMaxWidth(360)
                         }
                         if checkinMode == "browser" {
                             HStack(spacing: 12) {
                                 Text("若是 LinuxDO 第三方授权登录，可点击右侧弹出独立 Chrome 登录一次自动保存会话：")
-                                    .font(.caption).foregroundStyle(.secondary)
+                                    .appFont(.note).foregroundStyle(.secondary)
                                 Spacer()
                                 Button("弹窗登录 Chrome") {
                                     dismiss()
@@ -2001,12 +2623,13 @@ struct StationEditSheet: View {
                 .fixedSize(horizontal: true, vertical: false)
             }
         }
-        .padding(20)
-        .frame(width: 620, height: checkinMode == "none" ? 310 : 510)
+        .padding(22)
+        .frame(width: round(650 * min(uiScale, 1.25)), height: round((checkinMode == "none" ? 330 : 540) * min(uiScale, 1.25)))
     }
 }
 
 struct ProbeResults: View {
+    @Environment(\.uiScale) private var uiScale
     let probe: ProbeState?
     let filterSite: String
     let onlyAvailable: Bool
@@ -2020,30 +2643,36 @@ struct ProbeResults: View {
 
     var body: some View {
         let rows = filteredRows
+        let wSite = round(145 * uiScale)
+        let wModel = round(195 * uiScale)
+        let wOk = round(84 * uiScale)
+        let wEp = round(92 * uiScale)
+        let wMs = round(78 * uiScale)
+        let wAt = round(136 * uiScale)
         if !rows.isEmpty {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 10) {
-                    Text("站点").frame(width: 145, alignment: .leading)
-                    Text("实测模型").frame(width: 190, alignment: .leading)
-                    Text("真实可用").frame(width: 78, alignment: .leading)
-                    Text("接口").frame(width: 86, alignment: .leading)
-                    Text("耗时").frame(width: 74, alignment: .trailing)
+                    Text("站点").frame(width: wSite, alignment: .leading)
+                    Text("实测模型").frame(width: wModel, alignment: .leading)
+                    Text("真实可用").frame(width: wOk, alignment: .leading)
+                    Text("接口").frame(width: wEp, alignment: .leading)
+                    Text("耗时").frame(width: wMs, alignment: .trailing)
                     Text("原因 / 详情").frame(maxWidth: .infinity, alignment: .leading)
-                    Text("检测时间").frame(width: 128, alignment: .trailing)
+                    Text("检测时间").frame(width: wAt, alignment: .trailing)
                 }
-                .font(.caption).bold().foregroundStyle(.secondary)
+                .appFont(.note).bold().foregroundStyle(.secondary)
                 .padding(.bottom, 8)
 
                 ForEach(Array(rows.enumerated()), id: \.element.id) { idx, r in
                     Divider()
                     HStack(alignment: .top, spacing: 10) {
                         Text(r.site)
-                            .font(.callout).bold()
-                            .frame(width: 145, alignment: .leading)
+                            .appFont(.callout).bold()
+                            .frame(width: wSite, alignment: .leading)
                             .fixedSize(horizontal: false, vertical: true)
                         Text(r.model ?? "（模型列表）")
-                            .font(.system(.callout, design: .monospaced))
-                            .frame(width: 190, alignment: .leading)
+                            .appFont(.monoBody)
+                            .frame(width: wModel, alignment: .leading)
                             .fixedSize(horizontal: false, vertical: true)
                             .textSelection(.enabled)
                         Group {
@@ -2053,30 +2682,30 @@ struct ProbeResults: View {
                             default: Text("未检测").foregroundStyle(.secondary)
                             }
                         }
-                        .font(.callout)
-                        .frame(width: 78, alignment: .leading)
+                        .appFont(.callout)
+                        .frame(width: wOk, alignment: .leading)
 
                         let ep = r.endpoint ?? "-"
                         Text(ep.hasPrefix("/v1beta/") ? "Gemini原生" : (ep == "/v1/responses" ? "Responses" : (ep == "/v1/chat/completions" ? "Chat" : ep)))
-                            .font(.caption).foregroundStyle(.secondary)
-                            .frame(width: 86, alignment: .leading)
+                            .appFont(.note).foregroundStyle(.secondary)
+                            .frame(width: wEp, alignment: .leading)
 
                         Text(r.elapsed_ms.map { "\($0) ms" } ?? "—")
-                            .font(.callout).monospacedDigit()
-                            .frame(width: 74, alignment: .trailing)
+                            .appFont(.callout).monospacedDigit()
+                            .frame(width: wMs, alignment: .trailing)
 
                         Text(r.reason.isEmpty ? "—" : r.reason)
-                            .font(.callout)
+                            .appFont(.callout)
                             .foregroundStyle(r.reason.isEmpty ? .secondary : .primary)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .fixedSize(horizontal: false, vertical: true)
                             .textSelection(.enabled)
 
                         Text(shortTime(r.checked_at))
-                            .font(.caption).foregroundStyle(.secondary).monospacedDigit()
-                            .frame(width: 128, alignment: .trailing)
+                            .appFont(.note).foregroundStyle(.secondary).monospacedDigit()
+                            .frame(width: wAt, alignment: .trailing)
                     }
-                    .padding(.vertical, 6)
+                    .padding(.vertical, 7)
                     .background(idx.isMultiple(of: 2) ? Color.clear : Color.primary.opacity(0.025))
                 }
             }
@@ -2089,6 +2718,7 @@ struct ProbeResults: View {
 
 struct StationsView: View {
     @EnvironmentObject var store: Store
+    @Environment(\.uiScale) private var uiScale
     let s: AppState
 
     @State private var editingStation: StationInfo?
@@ -2132,11 +2762,11 @@ struct StationsView: View {
 
                 Divider()
                 HStack(spacing: 10) {
-                    VStack(alignment: .leading, spacing: 3) {
+                    VStack(alignment: .leading, spacing: 4) {
                         Text("采用 LeetCode Hot 100 真实编程题测试模型代码生成能力（防封号建议每天测 1～2 次）")
-                            .font(.callout)
+                            .appFont(.callout)
                         Text("支持下方多选批量实测；单点「测模型」时其余站点绝不置灰，可随时继续点击加入检测队列。")
-                            .font(.caption).foregroundStyle(.secondary)
+                            .appFont(.note).foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 12)
                     if store.probing { ProgressView().controlSize(.small) }
@@ -2153,14 +2783,14 @@ struct StationsView: View {
                 Divider()
                 VStack(alignment: .leading, spacing: 6) {
                     Text("常用模型匹配族（先查各站 /v1/models 可用列表，再对匹配到的模型如 neon/neon1/carbon/sol/astra 发真实请求验证）")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .appFont(.note).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                     HStack(alignment: .top, spacing: 8) {
                         TextField("gpt-6.1-sol, gpt-6.2-sol, gpt-6-astra, gpt-6.2-astra, gemini-4-neon, gemini-4-carbon",
                                   text: $targetModelsInput, axis: .vertical)
                             .lineLimit(2...5)
                             .textFieldStyle(.roundedBorder)
-                            .font(.system(.callout, design: .monospaced))
+                            .appFont(.monoBody)
                         Button("保存检测列表") {
                             store.run(["probe", "--set-models", targetModelsInput])
                         }
@@ -2177,7 +2807,7 @@ struct StationsView: View {
 
             // 2. Unified Station Accounts List (1 Account <-> 1 Key, Balance, Checkin, Probed Models, Multi-Select Probe)
             CardSection {
-                HStack(spacing: 8) {
+                FlowRow(hSpacing: 8, vSpacing: 8) {
                     Button("全选有Key站点") {
                         selectedStations = Set(stations.filter(\.has_key).map(\.name))
                     }
@@ -2188,22 +2818,20 @@ struct StationsView: View {
                         selectedStations.removeAll()
                     }
                     .disabled(selectedStations.isEmpty)
-                    if !store.activeProbeSites.isEmpty {
-                        Tag(text: "正在实测：\(store.activeProbeSites.sorted().joined(separator: "、"))", color: .green)
-                    }
-                    if !store.queuedProbeSites.isEmpty {
-                        Tag(text: "排队中(\(store.queuedProbeSites.count))：\(store.queuedProbeSites.joined(separator: "、"))", color: .blue)
-                    }
-                    Spacer()
                     Button("实测已选站点 (\(selectedStations.count))") {
                         let ordered = stations.map(\.name).filter { selectedStations.contains($0) }
                         store.toggleOrEnqueueProbe(ordered)
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(selectedStations.isEmpty)
+
+                    if !store.activeProbeSites.isEmpty {
+                        Tag(text: "正在实测：\(store.activeProbeSites.sorted().joined(separator: "、"))", color: .green)
+                    }
+                    if !store.queuedProbeSites.isEmpty {
+                        Tag(text: "排队中(\(store.queuedProbeSites.count))：\(store.queuedProbeSites.joined(separator: "、"))", color: .blue)
+                    }
                 }
-                .controlSize(.small)
-                .fixedSize(horizontal: false, vertical: true)
                 Divider()
 
                 if stations.isEmpty {
@@ -2214,7 +2842,7 @@ struct StationsView: View {
                     if idx > 0 { Divider() }
                     let r = s.checkin.records[st.name]
                     let todayCnt = st.today_probes ?? 0
-                    VStack(alignment: .leading, spacing: 7) {
+                    VStack(alignment: .leading, spacing: 8) {
                         // Line 1: Multi-select Checkbox + Station Name + Key & Daily Count Badges + Non-blocking Action Buttons
                         HStack(spacing: 10) {
                             Toggle("", isOn: Binding(
@@ -2229,7 +2857,7 @@ struct StationsView: View {
                             .disabled(!st.has_key)
 
                             Text(st.name)
-                                .font(.headline)
+                                .appFont(.itemTitle)
                                 .lineLimit(1)
                                 .fixedSize(horizontal: true, vertical: false)
                             if st.has_key {
@@ -2259,14 +2887,14 @@ struct StationsView: View {
                         // Line 2: URL + Check-in Mode + Username + Membership Badges
                         HStack(spacing: 8) {
                             Text(st.url ?? "")
-                                .font(.callout)
+                                .appFont(.callout)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                             Tag(text: checkinModeLabel(st.checkin_mode), color: .secondary)
                             if let u = st.username, !u.isEmpty {
                                 Text("账号：\(u)")
-                                    .font(.caption)
+                                    .appFont(.note)
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
                             }
@@ -2278,28 +2906,28 @@ struct StationsView: View {
                         // Line 3: Balance + Check-in Status + Probe Timestamp
                         HStack(spacing: 16) {
                             Text(formatBalance(st.balance))
-                                .font(.callout).bold()
+                                .appFont(.callout).bold()
                                 .foregroundStyle(st.balance?.left != nil || st.balance?.used != nil ? .primary : .secondary)
 
                             if st.checkin_mode != "none" {
                                 HStack(spacing: 4) {
-                                    Text("签到：").font(.caption).foregroundStyle(.secondary)
+                                    Text("签到：").appFont(.note).foregroundStyle(.secondary)
                                     if r?.status == "error" {
-                                        Text("失败（\((r?.error ?? "").prefix(42))）").font(.caption).foregroundStyle(.red)
+                                        Text("失败（\((r?.error ?? "").prefix(42))）").appFont(.note).foregroundStyle(.red)
                                     } else if r?.status == "wait" {
-                                        Text("暂无可领").font(.caption).foregroundStyle(.orange)
+                                        Text("暂无可领").appFont(.note).foregroundStyle(.orange)
                                     } else if r?.date == today {
                                         let gain = r?.awarded.map { String(format: " +$%.2f", $0) } ?? ""
-                                        Text("今日已签\(gain)").font(.caption).foregroundStyle(.green)
+                                        Text("今日已签\(gain)").appFont(.note).foregroundStyle(.green)
                                     } else {
-                                        Text("今日未签（上次 \(shortTime(r?.at))）").font(.caption).foregroundStyle(.secondary)
+                                        Text("今日未签（上次 \(shortTime(r?.at))）").appFont(.note).foregroundStyle(.secondary)
                                     }
                                 }
                             }
                             Spacer()
                             if let pat = st.probed_at {
                                 Text("实测于 \(shortTime(pat))")
-                                    .font(.caption).foregroundStyle(.secondary)
+                                    .appFont(.note).foregroundStyle(.secondary)
                                     .fixedSize(horizontal: true, vertical: false)
                             }
                         }
@@ -2308,33 +2936,33 @@ struct StationsView: View {
                         let avail = st.available_models ?? []
                         let unavail = st.unavailable_models ?? []
                         if !avail.isEmpty || !unavail.isEmpty {
-                            VStack(alignment: .leading, spacing: 3) {
+                            VStack(alignment: .leading, spacing: 4) {
                                 if !avail.isEmpty {
                                     Text("✓ 实测可用：" + avail.joined(separator: "、"))
-                                        .font(.caption).bold().foregroundStyle(.green)
+                                        .appFont(.note).bold().foregroundStyle(.green)
                                         .fixedSize(horizontal: false, vertical: true)
                                         .textSelection(.enabled)
                                 } else {
                                     Text("✗ 本次实测无可用常用模型")
-                                        .font(.caption).foregroundStyle(.orange)
+                                        .appFont(.note).foregroundStyle(.orange)
                                 }
                                 if !unavail.isEmpty {
                                     Text("不可用：" + unavail.map { "\($0.model)（\($0.reason)）" }.joined(separator: "，"))
-                                        .font(.caption).foregroundStyle(.secondary)
+                                        .appFont(.note).foregroundStyle(.secondary)
                                         .fixedSize(horizontal: false, vertical: true)
                                         .textSelection(.enabled)
                                 }
                             }
                         } else if !st.has_key {
                             Text("提示：该签到账号尚未关联 API Key，点击「查看/改Key」补充后即可实测常用模型并在反重力/Codex 中使用。")
-                                .font(.caption).foregroundStyle(.orange)
+                                .appFont(.note).foregroundStyle(.orange)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                     }
                     .padding(.vertical, 4)
                 }
             } header: {
-                Text("中转站与账号列表（一账号对应一 Key，支持勾选多站批量测模型或排队单测）").font(.headline)
+                Text("中转站与账号列表（一账号对应一 Key，支持勾选多站批量测模型或排队单测）").appFont(.sectionTitle)
                 Spacer()
             }
 
@@ -2342,20 +2970,20 @@ struct StationsView: View {
             CardSection {
                 ProbeResults(probe: s.probe, filterSite: probeSiteFilter, onlyAvailable: probeOnlyAvailable)
             } header: {
-                Text("常用模型真实请求检测明细").font(.headline)
+                Text("常用模型真实请求检测明细").appFont(.sectionTitle)
                 Spacer()
                 HStack(spacing: 10) {
                     Toggle("仅看可用", isOn: $probeOnlyAvailable)
                         .toggleStyle(.checkbox)
-                        .font(.callout)
+                        .appFont(.callout)
                         .fixedSize()
-                    Text("筛选站点").font(.callout).foregroundStyle(.secondary).fixedSize()
+                    Text("筛选站点").appFont(.callout).foregroundStyle(.secondary).fixedSize()
                     Picker("", selection: $probeSiteFilter) {
                         Text("全部站点").tag("all")
                         ForEach(stations) { st in Text(st.name).tag(st.name) }
                     }
                     .labelsHidden()
-                    .frame(width: 190)
+                    .frame(width: round(200 * uiScale))
                 }
             }
 
@@ -2364,19 +2992,19 @@ struct StationsView: View {
                 FieldRow(title: "站点名字") {
                     TextField("如 anyrouter-main 或 xingchi", text: $newName)
                         .textFieldStyle(.roundedBorder)
-                        .frame(maxWidth: 440)
+                        .scaledMaxWidth(440)
                 }
                 FieldRow(title: "站点地址") {
                     TextField("https://example.com", text: $newURL)
                         .textFieldStyle(.roundedBorder)
-                        .frame(maxWidth: 440)
+                        .scaledMaxWidth(440)
                 }
                 FieldRow(title: "API Key（可随时修改）") {
                     HStack(spacing: 8) {
                         if showNewKey {
                             TextField("sk-...", text: $newKey)
                                 .textFieldStyle(.roundedBorder)
-                                .font(.system(.body, design: .monospaced))
+                                .appFont(.monoBody)
                         } else {
                             SecureField("sk-...", text: $newKey)
                                 .textFieldStyle(.roundedBorder)
@@ -2384,7 +3012,7 @@ struct StationsView: View {
                         Button(showNewKey ? "隐藏" : "显示") { showNewKey.toggle() }
                             .fixedSize(horizontal: true, vertical: false)
                     }
-                    .frame(maxWidth: 440)
+                    .scaledMaxWidth(440)
                 }
                 FieldRow(title: "每日签到类型") {
                     Picker("", selection: $newMode) {
@@ -2395,33 +3023,33 @@ struct StationsView: View {
                         Text("Sub2API 邮箱密码签到").tag("sub2api")
                     }
                     .labelsHidden()
-                    .frame(maxWidth: 440)
+                    .scaledMaxWidth(440)
                 }
                 if newMode != "none" {
                     Divider()
                     FieldRow(title: "用户名或邮箱") {
                         TextField("", text: $newUser)
                             .textFieldStyle(.roundedBorder)
-                            .frame(maxWidth: 440)
+                            .scaledMaxWidth(440)
                     }
                     if newMode == "login" || newMode == "browser" || newMode == "newapi" {
                         FieldRow(title: "用户 ID（可空）") {
                             TextField("", text: $newUID)
                                 .textFieldStyle(.roundedBorder)
-                                .frame(maxWidth: 440)
+                                .scaledMaxWidth(440)
                         }
                     }
                     if newMode == "login" || newMode == "browser" {
                         FieldRow(title: "系统访问令牌（可空）") {
                             TextField("", text: $newToken)
                                 .textFieldStyle(.roundedBorder)
-                                .frame(maxWidth: 440)
+                                .scaledMaxWidth(440)
                         }
                     }
                     FieldRow(title: "签到登录密码") {
                         SecureField("浏览器弹窗登录模式可留空", text: $newPassword)
                             .textFieldStyle(.roundedBorder)
-                            .frame(maxWidth: 440)
+                            .scaledMaxWidth(440)
                     }
                 }
                 HStack(spacing: 10) {
@@ -2455,7 +3083,10 @@ struct StationsView: View {
             }
         }
         .sheet(item: $editingStation) { st in
-            StationEditSheet(station: st).environmentObject(store)
+            StationEditSheet(station: st)
+                .environmentObject(store)
+                .environment(\.uiScale, store.effectiveUIScale)
+                .environment(\.font, .system(size: round(13.8 * store.effectiveUIScale)))
         }
         .onAppear {
             if targetModelsInput.isEmpty {
@@ -2492,11 +3123,11 @@ struct AccountsView: View {
                     HStack(spacing: 12) {
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 8) {
-                                Text(p.name).font(.headline).lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                                Text(p.name).appFont(.itemTitle).lineLimit(1).fixedSize(horizontal: true, vertical: false)
                                 if p.current { Tag(text: "当前使用", color: .green) }
                             }
                             Text("\(p.email ?? "")  ·  保存于 \(shortTime(p.savedAt))")
-                                .font(.caption).foregroundStyle(.secondary)
+                                .appFont(.note).foregroundStyle(.secondary)
                         }
                         Spacer(minLength: 12)
                         HStack(spacing: 8) {
@@ -2523,7 +3154,7 @@ struct AccountsView: View {
                     Text("账号档案名").fixedSize()
                     TextField("如 work", text: $newName)
                         .textFieldStyle(.roundedBorder)
-                        .frame(maxWidth: 280)
+                        .scaledMaxWidth(280)
                     Button("保存") {
                         store.run(prefix + ["save", newName])
                         newName = ""
@@ -2541,13 +3172,14 @@ struct AccountsView: View {
 // MARK: - Main Window (Six Tabs, Gemini CLI Tab Removed)
 
 enum Page: String, CaseIterable, Identifiable {
-    case agy, codex, collab, calllog, stations, claude
+    case agy, codex, collab, writing, calllog, stations, claude
     var id: String { rawValue }
     var title: String {
         switch self {
         case .agy: return "反重力"
         case .codex: return "Codex 管理"
         case .collab: return "协作模式"
+        case .writing: return "写作规则"
         case .calllog: return "调用日志"
         case .stations: return "中转站管理与签到"
         case .claude: return "Claude 账号"
@@ -2558,6 +3190,7 @@ enum Page: String, CaseIterable, Identifiable {
         case .agy: return "arrow.triangle.branch"
         case .codex: return "point.3.connected.trianglepath.dotted"
         case .collab: return "person.3"
+        case .writing: return "text.book.closed"
         case .calllog: return "list.bullet.rectangle"
         case .stations: return "server.rack"
         case .claude: return "person.crop.circle"
@@ -2570,11 +3203,16 @@ struct ContentView: View {
     @State private var outputExpanded = false
 
     var body: some View {
+        let scale = store.effectiveUIScale
         NavigationSplitView {
             List(Page.allCases, selection: $store.page) { p in
-                Label(p.title, systemImage: p.icon).tag(p)
+                Label(p.title, systemImage: p.icon)
+                    .appFont(.sidebar)
+                    .padding(.vertical, scale >= 1.15 ? 4 : 2)
+                    .tag(p)
             }
-            .navigationSplitViewColumnWidth(min: 185, ideal: 205)
+            .navigationSplitViewColumnWidth(min: round(195 * min(scale, 1.28)),
+                                            ideal: round(220 * min(scale, 1.28)))
         } detail: {
             Group {
                 if let s = store.state {
@@ -2582,6 +3220,7 @@ struct ContentView: View {
                     case .agy: AgyView(s: s)
                     case .codex: CodexView(s: s)
                     case .collab: CollabView(s: s)
+                    case .writing: WritingView(s: s)
                     case .calllog: CallLogView()
                     case .stations: StationsView(s: s)
                     case .claude:
@@ -2607,6 +3246,30 @@ struct ContentView: View {
                     }
                 }
                 ToolbarItem {
+                    Menu {
+                        Button("放大字号 (⌘+)") { store.adjustFontScale(by: 0.08) }
+                        Button("缩小字号 (⌘-)") { store.adjustFontScale(by: -0.08) }
+                        Button("恢复默认舒适字号 (⌘0)") { store.resetFontScale() }
+                        Divider()
+                        ForEach([
+                            (0.95, "紧凑 (95%)"),
+                            (1.00, "标准 (100%)"),
+                            (1.08, "舒适 (108%，默认)"),
+                            (1.20, "大号 (120%)"),
+                            (1.35, "特大 (135%)"),
+                        ], id: \.0) { val, title in
+                            Button(abs(store.fontScale - val) < 0.02 ? "✓ \(title)" : title) {
+                                store.fontScale = val
+                            }
+                        }
+                        Divider()
+                        Toggle("全屏 / 宽屏自动放大字号", isOn: $store.fullScreenBoost)
+                    } label: {
+                        Label("字号 \(Int(round(scale * 100)))%", systemImage: "textformat.size")
+                    }
+                    .help("调节界面全局字号（支持 ⌘+ / ⌘- / ⌘0，全屏状态默认自动放大）")
+                }
+                ToolbarItem {
                     Button { store.importConfigDialog() } label: {
                         Label("导入配置", systemImage: "square.and.arrow.down")
                     }
@@ -2625,7 +3288,10 @@ struct ContentView: View {
                 }
             }
             .sheet(isPresented: $store.showExportSheet) {
-                ExportConfigSheet().environmentObject(store)
+                ExportConfigSheet()
+                    .environmentObject(store)
+                    .environment(\.uiScale, scale)
+                    .environment(\.font, .system(size: round(13.8 * scale)))
             }
             .safeAreaInset(edge: .bottom) {
                 if store.showOutput {
@@ -2652,19 +3318,24 @@ struct ContentView: View {
                         }
                         ScrollView([.horizontal, .vertical]) {
                             Text(store.output.isEmpty ? "（没有输出）" : store.output)
-                                .font(.system(.caption, design: .monospaced))
+                                .appFont(.monoNote)
                                 .textSelection(.enabled)
                                 .fixedSize(horizontal: true, vertical: true)
                                 .padding(.trailing, 12)
                                 .padding(.bottom, 6)
                         }
-                        .frame(maxWidth: .infinity, maxHeight: outputExpanded ? 420 : 195, alignment: .topLeading)
+                        .frame(maxWidth: .infinity, maxHeight: outputExpanded ? 440 : 205, alignment: .topLeading)
                     }
                     .padding(12)
                     .background(.bar)
                 }
             }
         }
+        .background(WindowMetricsObserver(isFullScreenOrWide: $store.isWindowFullScreenOrWide))
+        .environment(\.uiScale, scale)
+        .environment(\.isWindowWide, store.isWindowFullScreenOrWide)
+        .environment(\.font, .system(size: round(13.8 * scale)))
+        .controlSize(scale >= 1.15 ? .large : .regular)
         .task {
             await store.refresh()
             while !Task.isCancelled {
@@ -2683,15 +3354,25 @@ struct CcauthApp: App {
         WindowGroup("ccauth") {
             ContentView()
                 .environmentObject(store)
-                .frame(minWidth: 960, minHeight: 640)
+                .frame(minWidth: 1000, minHeight: 660)
         }
-        .defaultSize(width: 1180, height: 820)
+        .defaultSize(width: 1260, height: 860)
         .commands {
             CommandGroup(after: .appInfo) {
                 Button("导入配置…") { store.importConfigDialog() }.keyboardShortcut("i", modifiers: [.command, .shift])
                 Button("导出配置…") { store.showExportSheet = true }.keyboardShortcut("e", modifiers: [.command, .shift])
                 Divider()
                 Button("刷新") { Task { await store.refresh() } }.keyboardShortcut("r")
+            }
+            CommandMenu("字号与显示") {
+                Button("放大字号") { store.adjustFontScale(by: 0.08) }
+                    .keyboardShortcut("=", modifiers: .command)
+                Button("缩小字号") { store.adjustFontScale(by: -0.08) }
+                    .keyboardShortcut("-", modifiers: .command)
+                Button("恢复默认字号") { store.resetFontScale() }
+                    .keyboardShortcut("0", modifiers: .command)
+                Divider()
+                Toggle("全屏 / 宽屏自动放大字号", isOn: $store.fullScreenBoost)
             }
         }
     }
