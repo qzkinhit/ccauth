@@ -839,6 +839,96 @@ class ProbeTests(unittest.TestCase):
         self.assertNotIn('model_provider = "custom"', cfg_off)
         self.assertEqual(cli.gui_state()["codex"]["active_mode"], "official")
 
+    def test_agy_neon1_mapping_and_model_picker_injection(self):
+        """Antigravity bridge injects relay-only models like gemini-4-neon1 into fetchAvailableModels,
+        labels them with [provider], routes gemini-4-neon-* to native gemini-4-neon1, and supports pinning."""
+        models = ["gemini-4-carbon", "gemini-4-neon", "gemini-4-neon1"]
+        # 1. Mapping prefers native numbered variant gemini-4-neon1 over bare gemini-4-neon
+        self.assertEqual(cli.agy_map_model("gemini-4-neon1", models, "gemini-4-carbon"), "gemini-4-neon1")
+        self.assertEqual(cli.agy_map_model("gemini-4-neon-xhigh", models, "gemini-4-neon"), "gemini-4-neon1")
+        self.assertEqual(cli.agy_map_model("gemini-4-neon-high", models, "gemini-4-carbon"), "gemini-4-neon1")
+        self.assertEqual(cli.agy_map_model("gemini-4-neon", models, "gemini-4-carbon"), "gemini-4-neon")
+        self.assertEqual(cli.agy_map_model("gemini-4-carbon-high", models, "gemini-4-neon1"), "gemini-4-carbon")
+        self.assertEqual(cli.agy_best_model(["gemini-4-neon", "gemini-4-neon1"]), "gemini-4-neon1")
+
+        # 2. agy_rewrite_models injects gemini-4-neon1 at the top, tags relay models, leaves Claude untouched
+        raw = {
+            "models": {
+                "gemini-4-neon-xhigh": {
+                    "displayName": "Gemini 4 Neon (XHigh)",
+                    "modelProvider": "MODEL_PROVIDER_GOOGLE",
+                    "model": "gemini-4-neon-xhigh",
+                    "modelOrAlias": {"model": "MODEL_PLACEHOLDER_NEON"},
+                    "thinkingLevel": 100,
+                    "supportsImages": True,
+                    "quotaInfo": {"remainingFraction": 0.3},
+                },
+                "gemini-4-carbon-disabled": {
+                    "displayName": "Gemini 4 Carbon (Paid Pro)",
+                    "modelProvider": "MODEL_PROVIDER_GOOGLE",
+                    "disabled": True,
+                    "tagTitle": "Paid Pro",
+                    "quotaInfo": {"remainingFraction": 0},
+                },
+                "claude-sonnet-4-5": {
+                    "displayName": "Claude Sonnet 4.5",
+                    "modelProvider": "MODEL_PROVIDER_ANTHROPIC",
+                    "quotaInfo": {"remainingFraction": 0.9},
+                },
+            },
+            "defaultAgentModelId": "gemini-4-neon-xhigh",
+            "agentModelSorts": [
+                {"displayName": "Default", "groups": [
+                    {"modelIds": ["gemini-4-neon-xhigh", "gemini-4-carbon-disabled", "claude-sonnet-4-5"]}
+                ]}
+            ],
+        }
+        out = cli.agy_rewrite_models(json.loads(json.dumps(raw)), models,
+                                     prov_name="agentrouter", default_model="gemini-4-neon1")
+        self.assertIn("gemini-4-neon1", out["models"])
+        self.assertIn("gemini-4-carbon-high", out["models"])
+        self.assertEqual(out["models"]["gemini-4-neon1"]["displayName"], "Gemini 4 Neon1 [agentrouter]")
+        self.assertEqual(out["models"]["gemini-4-neon1"]["model"], "gemini-4-neon1")
+        # Enum inside modelOrAlias must NOT be clobbered
+        self.assertEqual(out["models"]["gemini-4-neon1"]["modelOrAlias"]["model"], "MODEL_PLACEHOLDER_NEON")
+        self.assertEqual(out["models"]["gemini-4-neon-xhigh"]["displayName"],
+                         "Gemini 4 Neon (XHigh) [agentrouter → gemini-4-neon1]")
+        self.assertEqual(out["models"]["gemini-4-carbon-high"]["displayName"],
+                         "Gemini 4 Carbon (High) [agentrouter]")
+        self.assertEqual(out["models"]["claude-sonnet-4-5"]["displayName"], "Claude Sonnet 4.5")
+        group_ids = out["agentModelSorts"][0]["groups"][0]["modelIds"]
+        self.assertEqual(group_ids[0], "gemini-4-neon1")
+        self.assertEqual(out["defaultAgentModelId"], "gemini-4-neon1")
+
+        # 3. Pinning overrides even carbon display tag & defaultAgentModelId
+        out_pin = cli.agy_rewrite_models(json.loads(json.dumps(raw)), models,
+                                         prov_name="agentrouter", default_model="gemini-4-neon1",
+                                         pin_model="gemini-4-neon1")
+        self.assertEqual(out_pin["models"]["gemini-4-carbon-high"]["displayName"],
+                         "Gemini 4 Carbon (High) [agentrouter → gemini-4-neon1]")
+        self.assertEqual(out_pin["defaultAgentModelId"], "gemini-4-neon1")
+
+        # 4. Empty relay models clearly tag warning in picker
+        out_empty = cli.agy_rewrite_models(json.loads(json.dumps(raw)), [], prov_name="agentrouter2")
+        self.assertIn("无可用Gemini", out_empty["models"]["gemini-4-neon-xhigh"]["displayName"])
+
+    def test_agy_model_pin_cli_and_gui_state(self):
+        """ccauth agy model <prov> <model|auto> updates provider pin_model and gui_state."""
+        with contextlib.redirect_stdout(io.StringIO()):
+            cli.acmd_add("relay-neon", "https://relay.example.com", "sk-test-neon-9999",
+                         models=["gemini-4-carbon", "gemini-4-neon", "gemini-4-neon1"], force=True)
+            cli.agy_main(["model", "relay-neon", "gemini-4-neon1"])
+        st = cli.gui_state()
+        p = next(x for x in st["agy"]["providers"] if x["name"] == "relay-neon")
+        self.assertEqual(p["pin_model"], "gemini-4-neon1")
+        self.assertEqual(p["default_model"], "gemini-4-neon1")
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            cli.agy_main(["model", "relay-neon", "auto"])
+        st2 = cli.gui_state()
+        p2 = next(x for x in st2["agy"]["providers"] if x["name"] == "relay-neon")
+        self.assertIsNone(p2["pin_model"])
+
 
 if __name__ == "__main__":
     unittest.main()

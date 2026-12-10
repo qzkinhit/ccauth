@@ -188,11 +188,12 @@ ccauth probe --reset-models
 ccauth agy sync-available
 ccauth codex sync-available
 
-# 反重力：官方 Google 账号与第三方中转切换
+# 反重力：官方 Google 账号与第三方中转切换（中转模型自动注入下拉列表并带 [站点名] 标记）
 ccauth agy save work                                 # 保存当前官方 Google 登录态为 work
 ccauth agy use official work                         # 切回指定官方 Google 账号
-ccauth agy use agentrouter-main                      # 切到第三方中转站
-ccauth agy cheap agentrouter-main gemini-4-neon      # 工具返回步骤改用指定模型省费
+ccauth agy use agentrouter-main                      # 切到第三方中转站（自动注入 neon1 并优先原生变体）
+ccauth agy model agentrouter-main gemini-4-neon1     # 锁定该中转站的反重力主模型（传 auto 恢复自动映射）
+ccauth agy cheap agentrouter-main gemini-4-neon1     # 工具返回步骤改用指定模型省费
 ccauth agy writer agentrouter-main gemini-4-neon1    # 标记【写作】的步骤改用写作模型
 ccauth agy hint agentrouter-main on                  # 附加合并工具调用的省费系统提示
 

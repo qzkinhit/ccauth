@@ -13,6 +13,7 @@ License: MIT
 
 import ast
 import base64
+import copy
 import hashlib
 import html
 import io
@@ -39,7 +40,7 @@ if os.name == "nt":
 else:
     import fcntl
 
-VERSION = "1.8.2"
+VERSION = "1.8.3"
 NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
 RESERVED = {"save", "use", "list", "ls", "status", "current", "rm", "remove",
             "help", "version", "path", "gemini", "agy", "official", "codex", "state", "collab",
@@ -1437,39 +1438,82 @@ def agy_fetch_models(url, key, timeout=30):
 
 
 def _level(name):
-    tail = name.rsplit("-", 1)[-1]
+    tail = (name or "").rsplit("-", 1)[-1].lower()
     return tail if tail in AGY_LEVELS else ""
 
 
+def _base_name(name):
+    n = (name or "").split("/")[-1].lower()
+    lv = _level(n)
+    return n[:-len(lv) - 1] if lv else n
+
+
 def _family(name):
-    n = name.lower()
+    n = (name or "").lower()
     for fam in ("argon", "carbon", "neon", "hydrogen", "flash-lite", "flash", "pro"):
         if fam in n:
             return fam
     return ""
 
 
+def _agy_variant_rank(name):
+    """Prefer native numbered variants (e.g. gemini-4-neon1) over bare web-wrapped names when both exist,
+    then higher thinking level."""
+    order = {lv: i for i, lv in enumerate(AGY_LEVELS)}
+    low = (name or "").lower()
+    base = _base_name(low)
+    num_pref = 0 if re.search(r"[a-z]\d+$", base) else 1
+    return (num_pref, order.get(_level(low), len(AGY_LEVELS)), low)
+
+
+def _agy_pretty_model_name(mid):
+    """Turn a relay model id like 'gemini-4-neon1' into 'Gemini 4 Neon1'."""
+    raw = (mid or "").split("/")[-1]
+    lv = _level(raw)
+    base = raw[:-len(lv) - 1] if lv else raw
+    level_names = {"minimal": "Minimal", "low": "Low", "medium": "Medium", "high": "High", "xhigh": "XHigh"}
+    parts = []
+    for tok in base.split("-"):
+        if not tok:
+            continue
+        if tok.lower() in ("pro", "flash", "lite", "ultra", "gemini", "neon", "carbon", "argon", "hydrogen"):
+            parts.append(tok.capitalize())
+        elif tok[0].isalpha():
+            parts.append(tok[0].upper() + tok[1:])
+        else:
+            parts.append(tok)
+    pretty = " ".join(parts) if parts else raw
+    if lv:
+        pretty += f" ({level_names.get(lv, lv)})"
+    return pretty
+
+
 def agy_map_model(asked, models, default):
     """Pick the relay model for a model id the app asked for."""
     m = (asked or "").split("/")[-1].lower()
-    if m in models:
-        return m
-    base = m[:-len(_level(m)) - 1] if _level(m) else m
-    same = [x for x in models if x.lower() == base or x.lower().startswith(base + "-")]
+    mlist = list(models or [])
+    model_map = {x.lower(): x for x in mlist}
+    if m in model_map:
+        return model_map[m]
+    base = _base_name(m)
+    same = [x for x in mlist
+            if x.lower() == base or x.lower().startswith(base + "-")
+            or re.match(r"^" + re.escape(base) + r"\d+(?:-|$)", x.lower())]
     if not same:
         fam = _family(m)
         if fam == "flash-lite":
-            same = [x for x in models if "flash" in x.lower()]
+            same = [x for x in mlist if "flash" in x.lower()]
         elif fam:
-            same = [x for x in models if fam in x.lower()]
+            same = [x for x in mlist if fam in x.lower()]
     if not same:
         return default
     want = _level(m)
-    for x in same:
-        if want and _level(x) == want:
-            return x
-    order = {lv: i for i, lv in enumerate(AGY_LEVELS)}
-    same.sort(key=lambda x: order.get(_level(x), len(AGY_LEVELS)))
+    if want:
+        exact_lvl = [x for x in same if _level(x) == want]
+        if exact_lvl:
+            exact_lvl.sort(key=_agy_variant_rank)
+            return exact_lvl[0]
+    same.sort(key=_agy_variant_rank)
     return same[0]
 
 
@@ -1478,12 +1522,11 @@ AGY_MODELS_TTL = 900
 
 
 def agy_best_model(models):
-    """The strongest model the relay still lists, by family then thinking level."""
-    order = {lv: i for i, lv in enumerate(AGY_LEVELS)}
+    """The strongest model the relay still lists, by family then native numbered variant and thinking level."""
     for fam in AGY_MODEL_PREFERENCE:
-        cands = [m for m in models if fam in m.lower() and "lite" not in m.lower()]
+        cands = [m for m in (models or []) if fam in m.lower() and "lite" not in m.lower()]
         if cands:
-            cands.sort(key=lambda x: order.get(_level(x), len(AGY_LEVELS)))
+            cands.sort(key=_agy_variant_rank)
             return cands[0]
     return models[0] if models else None
 
@@ -1691,9 +1734,10 @@ def agy_refresh_models(prov, force=False, timeout=30):
     disk = _read_json(path, {}) or {}
     disk["models_checked_at"] = now
     if ok:
-        # Preserve probed-available Gemini models even if /v1/models omits them, while dropping withdrawn ones.
+        # Preserve probed-available Gemini models and any user-pinned model even if /v1/models omits them.
         probed_gem = [m for m in station_probed_models(prov["name"], available=True) if "gemini" in m.lower()]
-        merged = sorted(set(models) | set(probed_gem))
+        pinned = [disk["pin_model"]] if disk.get("pin_model") else []
+        merged = sorted(set(models) | set(probed_gem) | set(pinned))
         disk["models"] = merged
         prov["models"] = merged
     prov["models_checked_at"] = now
@@ -1702,19 +1746,44 @@ def agy_refresh_models(prov, force=False, timeout=30):
 
 
 def agy_available(model, prov):
-    """model if the relay lists it, else the closest listed model, else the strongest listed."""
+    """model if the relay lists it (or user explicitly pinned it), else the closest listed model, else the strongest listed."""
     models = prov.get("models") or []
+    pin = prov.get("pin_model")
+    if pin and model == pin:
+        return model
     if not models or model in models:
         return model
     return agy_map_model(model, models, agy_best_model(models))
 
 
-def agy_rewrite_models(data, models):
-    """Unlock what the relay serves in the app's model picker."""
+def _pick_google_template(ms, google, target_model):
+    """Pick the closest MODEL_PROVIDER_GOOGLE template entry in fetchAvailableModels to clone for a relay model."""
+    cands = [k for k in google if k in ms and isinstance(ms[k], dict)]
+    if not cands:
+        return None
+    fam = _family(target_model)
+    order = {lv: i for i, lv in enumerate(AGY_LEVELS)}
+
+    def _tpl_score(k):
+        same_fam = 0 if (fam and _family(k) == fam) else 1
+        dis = 1 if (ms[k].get("disabled") or k.endswith("-disabled")) else 0
+        lvl = order.get(_level(k), len(AGY_LEVELS))
+        return (same_fam, dis, lvl, k)
+
+    cands.sort(key=_tpl_score)
+    return cands[0]
+
+
+def agy_rewrite_models(data, models, prov_name=None, default_model=None, pin_model=None):
+    """Unlock what the relay serves in the app's model picker, inject relay-specific models
+    (such as gemini-4-neon1), and visibly tag relay-routed Gemini entries with [prov_name]."""
     ms = data.get("models")
     if not isinstance(ms, dict):
         return data
-    relay_fams = {_family(x) for x in models}
+    models = list(models or [])
+    if pin_model and pin_model not in models:
+        models.append(pin_model)
+    relay_fams = {_family(x) for x in models if _family(x)}
     hide = []
     google = set()
     for key, v in ms.items():
@@ -1737,8 +1806,11 @@ def agy_rewrite_models(data, models):
         lvl = _level(agy_map_model(base + "-high", models, "") or "") or "high"
         new_key = f"{base}-{lvl}"
         old = ms.pop(key)
+        google.discard(key)
         renamed[key] = new_key
         if new_key in ms or not isinstance(old, dict):
+            if new_key in ms:
+                google.add(new_key)
             continue
         for k in ("disabled", "tagTitle", "tagDescription"):
             old.pop(k, None)
@@ -1748,19 +1820,110 @@ def agy_rewrite_models(data, models):
         old["thinkingLevel"] = {"minimal": 0, "low": 1, "medium": 2, "high": 3, "xhigh": 100}.get(lvl, 3)
         old["quotaInfo"] = {"remainingFraction": 1}
         ms[new_key] = old
+        google.add(new_key)
+
+    orig_default = renamed.get(data.get("defaultAgentModelId"), data.get("defaultAgentModelId"))
     if data.get("defaultAgentModelId") in renamed:
         data["defaultAgentModelId"] = renamed[data["defaultAgentModelId"]]
+
+    # Inject relay-specific Gemini models that do not match any Google entry base (e.g. gemini-4-neon1),
+    # plus an explicitly pinned model if absent from ms.
+    existing_google_bases = {_base_name(k) for k in google if k in ms}
+    injected = []
+
+    def _inject_order(rm):
+        p0 = 0 if (pin_model and rm == pin_model) else 1
+        p1 = 0 if (default_model and rm == default_model) else 1
+        return (p0, p1) + _agy_variant_rank(rm)
+
+    for rm in sorted(models, key=_inject_order):
+        if rm in ms:
+            continue
+        if _base_name(rm) in existing_google_bases and rm != pin_model:
+            continue
+        tpl_key = _pick_google_template(ms, google, rm)
+        if not tpl_key:
+            continue
+        cloned = copy.deepcopy(ms[tpl_key])
+        for k in ("disabled", "tagTitle", "tagDescription"):
+            cloned.pop(k, None)
+        for mk in ("model", "modelId", "id"):
+            if isinstance(cloned.get(mk), str) and cloned[mk] == tpl_key:
+                cloned[mk] = rm
+        moa = cloned.get("modelOrAlias")
+        if isinstance(moa, dict):
+            for mk in ("model", "alias"):
+                if isinstance(moa.get(mk), str) and moa[mk] == tpl_key:
+                    moa[mk] = rm
+        cloned["displayName"] = _agy_pretty_model_name(rm)
+        cloned["quotaInfo"] = {"remainingFraction": 1}
+        cloned["modelProvider"] = "MODEL_PROVIDER_GOOGLE"
+        ms[rm] = cloned
+        google.add(rm)
+        existing_google_bases.add(_base_name(rm))
+        injected.append(rm)
+
+    # Tag every relay-served Google model's displayName with [prov_name] (and actual target if redirected)
+    # so the user can visually verify in Antigravity's model picker that the relay is active.
+    fallback_def = default_model if (default_model and default_model in models) else agy_best_model(models)
+    if prov_name:
+        for key in list(google):
+            v = ms.get(key)
+            if not isinstance(v, dict):
+                continue
+            disp = str(v.get("displayName") or _agy_pretty_model_name(key))
+            disp = re.sub(r"\s*\[[^\]]+\]\s*$", "", disp).strip()
+            if not models:
+                v["displayName"] = f"{disp} [{prov_name} · 无可用Gemini]"
+                continue
+            if pin_model and _family(key) not in ("flash", "flash-lite"):
+                mapped = pin_model
+            else:
+                mapped = agy_map_model(key, models, fallback_def or key)
+            if mapped and _base_name(mapped) != _base_name(key):
+                v["displayName"] = f"{disp} [{prov_name} → {mapped}]"
+            else:
+                v["displayName"] = f"{disp} [{prov_name}]"
+
     for sort in data.get("agentModelSorts") or []:
-        for g in sort.get("groups") or []:
+        groups = sort.get("groups") or []
+        placed = False
+        for g in groups:
             ids = [renamed.get(i, i) for i in g.get("modelIds") or []]
-            # The picker lists only the families the relay serves right now.
-            g["modelIds"] = [i for i in ids if i not in hide and i in ms
-                             and (not relay_fams or i not in google or _family(i) in relay_fams)]
-    # The app opens on its default model; point it at one the relay serves.
+            # The picker lists only the families the relay serves right now (plus non-Google models).
+            filtered = [i for i in ids if i not in hide and i in ms
+                        and (not relay_fams or i not in google or i in injected or _family(i) in relay_fams)]
+            if injected and not placed and any(i in google for i in filtered):
+                for rm in reversed(injected):
+                    if rm not in filtered:
+                        filtered.insert(0, rm)
+                placed = True
+            g["modelIds"] = filtered
+        if injected and not placed and groups:
+            g0 = groups[0]
+            cur = list(g0.get("modelIds") or [])
+            for rm in reversed(injected):
+                if rm not in cur:
+                    cur.insert(0, rm)
+            g0["modelIds"] = cur
+
+    # Point the app's default model at the pinned or best injected relay model (e.g. gemini-4-neon1).
     shown = [i for sort in data.get("agentModelSorts") or [] for g in sort.get("groups") or []
              for i in g.get("modelIds") or []]
-    if shown and data.get("defaultAgentModelId") not in shown:
-        data["defaultAgentModelId"] = next((i for i in shown if i in google), shown[0])
+    if shown:
+        if pin_model and pin_model in shown:
+            data["defaultAgentModelId"] = pin_model
+        elif orig_default and models:
+            mapped_def = agy_map_model(orig_default, models, fallback_def or orig_default)
+            if mapped_def in injected and mapped_def in shown:
+                data["defaultAgentModelId"] = mapped_def
+            elif default_model and default_model in injected and default_model in shown:
+                data["defaultAgentModelId"] = default_model
+        elif default_model and default_model in injected and default_model in shown:
+            data["defaultAgentModelId"] = default_model
+        if data.get("defaultAgentModelId") not in shown:
+            pref = next((i for i in injected if i in shown), None)
+            data["defaultAgentModelId"] = pref or next((i for i in shown if i in google), shown[0])
     return data
 
 
@@ -2184,7 +2347,12 @@ def agy_bridge():
                         # The app asks for its model list when it opens: read the relay's list fresh.
                         fresh = time.time() - (prov.get("models_checked_at") or 0) > 60
                         prov = agy_refresh_models(prov, force=fresh, timeout=8)
-                        obj = agy_rewrite_models(obj, prov.get("models") or [])
+                        obj = agy_rewrite_models(
+                            obj, prov.get("models") or [],
+                            prov_name=prov.get("name"),
+                            default_model=prov.get("default"),
+                            pin_model=prov.get("pin_model"),
+                        )
                     elif op == "retrieveUserQuotaSummary":
                         obj = agy_rewrite_quota(obj)
                     raw = json.dumps(obj).encode()
@@ -2196,7 +2364,8 @@ def agy_bridge():
             url = (prov["url"].rstrip("/") + f"/v1beta/models/{model}:{op}"
                    + ("?alt=sse" if stream else ""))
             body_bytes = json.dumps(payload).encode()
-            for attempt in range(2):
+            delays = (2.2, 3.5, 5.0)
+            for attempt in range(len(delays) + 1):
                 req = urllib.request.Request(url, data=body_bytes, method="POST",
                                              headers={"Content-Type": "application/json",
                                                       "x-goog-api-key": prov["key"],
@@ -2204,10 +2373,11 @@ def agy_bridge():
                 try:
                     return direct.open(req, timeout=1800)
                 except urllib.error.HTTPError as e:
-                    if e.code == 429 and attempt == 0:
+                    if e.code == 429 and attempt < len(delays):
                         raw_429 = e.read()
-                        if b"rps limit" in raw_429.lower():
-                            time.sleep(2.1)
+                        low_429 = raw_429.lower()
+                        if (b"rps limit" in low_429 or b"rate limit" in low_429 or b"too many requests" in low_429) and not agy_key_exhausted(429, raw_429):
+                            time.sleep(delays[attempt])
                             continue
                         return _Raw(429, raw_429, e.headers)
                     return e
@@ -2276,6 +2446,8 @@ def agy_bridge():
             held, finish, delivered = [], "", False
             counts = {"content": 0, "final": 0, "thought": 0, "tail": 0}
             for obj in sse:
+                if isinstance(obj, dict) and not obj:
+                    continue   # Ignore trailing empty {} SSE chunks emitted by some relays (e.g. agentrouter gemini-4-neon1)
                 kind, fin = agy_reply_scan(obj)
                 finish = fin or finish
                 counts[kind] += 1
@@ -2343,17 +2515,23 @@ def agy_bridge():
         def pick(self, prov, asked, payload):
             """Main model for a fresh user turn, the cheap model for tool-result steps."""
             models = prov.get("models") or []
-            default = prov.get("default") if prov.get("default") in models else agy_best_model(models)
-            model = agy_map_model(asked, models, default or asked)
+            pin = prov.get("pin_model")
+            default = pin or (prov.get("default") if prov.get("default") in models else agy_best_model(models))
+            if pin and _family(asked) not in ("flash", "flash-lite"):
+                model = pin
+            else:
+                model = agy_map_model(asked, models, default or asked)
             cheap = prov.get("cheap")
             contents = payload.get("contents")
             step = agy_is_tool_step(contents)
             kind = "tool-step" if step else "user-turn"
+            if pin and model == pin and _base_name(asked) != _base_name(pin):
+                kind += " pinned"
             if cheap and _family(model) not in ("flash", "flash-lite"):
-                pin, why = agy_route_reason(prov, contents)
-                if pin == "cheap":
+                pin_dir, why = agy_route_reason(prov, contents)
+                if pin_dir == "cheap":
                     return cheap, kind + " " + why
-                if pin == "main":
+                if pin_dir == "main":
                     return model, kind + " " + why
                 writer = prov.get("writer")
                 if step and writer and agy_write_marked(contents):
@@ -3922,8 +4100,7 @@ def acmd_add(name, url, key, models=None, default=None, force=False, sync_statio
         except Exception:
             fetched = []
         models = sorted(set(fetched) | set(probed_gem))
-    default = default or (next((m for m in models if "carbon" in m or "argon" in m or "neon" in m), models[0])
-                          if models else "gemini-4-neon")
+    default = default or (agy_best_model(models) if models else "gemini-4-neon1")
     old = _read_json(path, {}) or {}
     rec = dict(old)
     rec.update({"name": name, "url": url, "key": key.strip(),
@@ -3992,6 +4169,8 @@ def acmd_sync_available():
         p["models"] = gems
         if p.get("default") not in gems:
             p["default"] = agy_best_model(gems) or gems[0]
+        if p.get("pin_model") and p["pin_model"] not in gems:
+            p.pop("pin_model", None)
         if p.get("cheap") and p["cheap"] not in gems:
             p.pop("cheap", None)
         if p.get("writer") and p["writer"] not in gems:
@@ -4116,7 +4295,15 @@ def acmd_use(name, account=None):
         time.sleep(0.25)
     print(tt(f"Switched Antigravity to {name} ({prov['url']})",
              f"Antigravity 已切到第三方 {name}（{prov['url']}）"))
-    print(tt("  Models now on the relay: ", "  中转站当前模型 ") + (", ".join(prov.get("models") or []) or "?"))
+    print(tt("  Models now on the relay: ", "  中转站当前模型 ") + (", ".join(prov.get("models") or []) or "无"))
+    if prov.get("pin_model"):
+        print(tt(f"  Pinned main model: {prov['pin_model']}",
+                 f"  已锁定主模型：{prov['pin_model']}"))
+    elif not (prov.get("models") or []):
+        print(tt(f"  Warning: {name} lists no Gemini models (it may only serve Codex/GPT). Gemini requests will likely return 503.",
+                 f"  警告：{name} 当前没有可用的 Gemini 模型（该 Key 可能仅支持 GPT/Codex），反重力 Gemini 对话会报错，建议改切到有实测可用 Gemini 的中转站"))
+    print(tt(f"  Tip: Antigravity's avatar keeps your Google sign-in; check models tagged [{name}] in the model picker to confirm relay routing.",
+             f"  提示：Antigravity 右上角头像仍显示原 Google 账号（属正常）；重启后在模型下拉菜单里看到带 [{name}] 标记的模型即表示已切到该中转站。"))
     if not agy_bridge_alive():
         print(tt(f"  Warning: the local bridge is not answering, see {agy_store()}/bridge.log",
                  f"  警告，本地桥没有响应，查看 {agy_store()}/bridge.log"))
@@ -4161,6 +4348,26 @@ def agy_restart_note(hooked):
     else:
         print(tt("  The Antigravity app picks this up the next time it starts.",
                  "  Antigravity 桌面版下次启动时生效"))
+
+
+def acmd_model(name, model):
+    path = agy_provider_path(name)
+    p = agy_provider(name)
+    if model in ("auto", "off", "none", ""):
+        p.pop("pin_model", None)
+        msg = tt(f"{name}: main model routing set to automatic (prefers native variants such as neon1).",
+                 f"{name} 已恢复自动模型映射（自动优先选择 neon1 等原生变体）")
+    else:
+        models = list(p.get("models") or [])
+        if model not in models:
+            models.append(model)
+            p["models"] = sorted(models)
+        p["pin_model"] = model
+        p["default"] = model
+        msg = tt(f"{name}: pinned main Gemini model to {model} (restart Antigravity or reload to see it at top of the model picker).",
+                 f"{name} 已锁定反重力主模型为 {model}（重启 Antigravity 后会在模型列表中置顶显示 [{name}]）")
+    _write_private(path, json.dumps(p, indent=2, ensure_ascii=False))
+    print(msg)
 
 
 def acmd_cheap(name, model):
@@ -4526,6 +4733,8 @@ Usage:
   ccauth agy use official [account] switch back to the Google sign-in, optionally to a saved account
   ccauth agy accounts               list saved Google accounts, * marks the signed-in one
   ccauth agy forget <account>       delete a saved Google account
+  ccauth agy model <name> <model|auto>
+                                    lock this relay to one Gemini model (e.g. gemini-4-neon1), or auto-map
   ccauth agy cheap <name> <model|off>
                                     send tool-result steps to a cheaper model (first call keeps yours);
                                     a question that starts with @h uses the cheaper model throughout,
@@ -4567,6 +4776,8 @@ Restart agy and the desktop app after switching.""",
   ccauth agy use official [账号]    切回官方 Google 登录，可指定已保存的账号
   ccauth agy accounts               列出已保存的 Google 官方账号，* 标记当前登录的
   ccauth agy forget <账号>          删除一个已保存的官方账号
+  ccauth agy model <名字> <模型|auto>
+                                    锁定该中转站的反重力主模型（如 gemini-4-neon1），或恢复自动映射
   ccauth agy cheap <名字> <模型|off>
                                     带工具结果的步骤改用便宜模型，每个问题的第一次调用仍用所选模型
                                     以 @h 开头的问题从头到尾都用便宜模型
@@ -4653,6 +4864,10 @@ def agy_main(argv):
         if len(rest) != 1:
             die("needs_arg", cmd="agy rm")
         acmd_rm(rest[0])
+    elif cmd in ("model", "default", "pin"):
+        if len(rest) != 2:
+            die("needs_arg", cmd="agy model <name> <model|auto>")
+        acmd_model(rest[0], rest[1])
     elif cmd == "cheap":
         if len(rest) != 2:
             die("needs_arg", cmd="agy cheap <name> <model|off>")
@@ -11000,6 +11215,9 @@ def gui_state():
             "url": p.get("url") or s_ui.get("url"),
             "key_tail": key[-4:] if len(key) > 8 else "",
             "models": p.get("models") or [],
+            "default": p.get("default"),
+            "default_model": p.get("default"),
+            "pin_model": p.get("pin_model"),
             "cheap": p.get("cheap"),
             "writer": p.get("writer"),
             "hint": bool(p.get("hint")),

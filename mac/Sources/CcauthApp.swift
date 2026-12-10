@@ -163,6 +163,8 @@ struct Provider: Decodable, Identifiable {
     var url: String?
     var key_tail: String
     var models: [String]
+    var default_model: String?
+    var pin_model: String?
     var cheap: String?
     var writer: String?
     var hint: Bool
@@ -1327,7 +1329,7 @@ struct AgyView: View {
                 }
             }
 
-            CardSection("Antigravity 运行模式", footer: "切换官方账号或第三方中转后，需完全退出 Antigravity 桌面版再重新打开。") {
+            CardSection("Antigravity 运行模式", footer: "切换官方账号或第三方中转后，需 ⌘Q 完全退出 Antigravity 桌面版再重新打开。切到中转后，Antigravity 右上角头像仍显示原 Google 账号（用于维持桌面端登录态，属正常现象）；请在模型下拉菜单中确认带 [站点名] 标记的模型（如 Gemini 4 Neon1 [agentrouter]），或在「调用日志」页核实请求已走中转。") {
                 FieldRow(title: "当前模式") {
                     Tag(text: s.agy.active == "official" ? "官方 Google 登录" : "第三方中转：\(s.agy.active)",
                         color: s.agy.active == "official" ? .blue : .green)
@@ -1487,12 +1489,19 @@ struct ProviderRow: View {
                 Text(p.name).appFont(.itemTitle).lineLimit(1).fixedSize(horizontal: true, vertical: false)
                 if !p.key_tail.isEmpty { Tag(text: "key …\(p.key_tail)", color: .secondary) }
                 if s.agy.active == p.name { Tag(text: "使用中", color: .green) }
+                if let pin = p.pin_model, !pin.isEmpty { Tag(text: "锁定 \(pin)", color: .purple) }
                 if p.exhausted { Tag(text: "今日额度用尽", color: .orange) }
                 Spacer(minLength: 12)
                 HStack(spacing: 8) {
                     if s.agy.active == p.name {
                         Button("当前使用中") {}
                             .disabled(true)
+                    } else if p.models.isEmpty && (p.available_gemini ?? []).isEmpty {
+                        Button("切换到这里") {
+                            store.run(["agy", "use", p.name],
+                                      confirm: "\(p.name) 当前未检测到任何可用的 Gemini 模型（该 Key 可能仅支持 Codex/GPT），切换后反重力 Gemini 对话会报错 503。确认仍要切换到这里吗？")
+                        }
+                        .buttonStyle(.bordered)
                     } else {
                         Button("切换到这里") { store.run(["agy", "use", p.name]) }
                             .buttonStyle(.borderedProminent)
@@ -1548,7 +1557,19 @@ struct ProviderRow: View {
                 }
             }
 
-            // Line 4: Step model routing & fallback settings in clean 2x2 grid
+            // Line 4: Main model pinning + step routing settings
+            HStack(spacing: 8) {
+                Text("主模型映射").appFont(.callout).foregroundStyle(.secondary).fixedSize()
+                Picker("", selection: Binding(get: { p.pin_model ?? "auto" },
+                                              set: { store.run(["agy", "model", p.name, $0]) })) {
+                    ForEach(pickerOptions(allCandidateModels, current: p.pin_model, off: "自动映射（优先 neon1 等原生变体）", hints: modelHints), id: \.0) {
+                        Text($0.1).tag($0.0 == "off" ? "auto" : $0.0)
+                    }
+                }
+                .labelsHidden()
+                .frame(maxWidth: .infinity)
+            }
+
             HStack(spacing: 20) {
                 HStack(spacing: 8) {
                     Text("工具步骤").appFont(.callout).foregroundStyle(.secondary).fixedSize()

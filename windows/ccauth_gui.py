@@ -340,9 +340,9 @@ class App:
         ttk.Label(self.tab_agy, foreground="#555",
                   text="点击「一键同步可用站点与模型」可自动导入实测能用 Gemini 的 Key，并将失效站点从此处移除（原 Key 仍保留在签到栏）。").pack(anchor="w", pady=(0, 6))
 
-        cols = ("名字", "地址", "Key", "余额", "实测可用 Gemini 模型")
+        cols = ("名字", "地址", "Key", "主模型", "余额", "实测可用 Gemini 模型")
         self.agy_tree = ttk.Treeview(self.tab_agy, columns=cols, show="headings", height=9)
-        for c, w in zip(cols, (130, 230, 80, 120, 460)):
+        for c, w in zip(cols, (120, 210, 75, 145, 110, 380)):
             self.agy_tree.heading(c, text=c)
             self.agy_tree.column(c, width=w, anchor="w")
         self.agy_tree.pack(fill="both", expand=True)
@@ -351,6 +351,12 @@ class App:
         b.pack(fill="x", pady=8)
         ttk.Button(b, text="刷新余额", command=lambda: self.run(["station", "balance"])).pack(side="left")
         ttk.Button(b, text="实测所选站点模型", command=lambda: self.selected(self.agy_tree) and self.enqueue_probe([self.selected(self.agy_tree)])).pack(side="left", padx=6)
+        ttk.Label(b, text="锁定主模型").pack(side="left", padx=(10, 4))
+        self.agy_pin_mdl = ttk.Combobox(b, width=18, values=["auto", "gemini-4-neon1", "gemini-4-carbon", "gemini-4-neon"])
+        self.agy_pin_mdl.set("auto")
+        self.agy_pin_mdl.pack(side="left", padx=(0, 4))
+        ttk.Button(b, text="应用主模型", command=lambda: self.selected(self.agy_tree) and self.run(
+            ["agy", "model", self.selected(self.agy_tree), self.agy_pin_mdl.get() or "auto"])).pack(side="left", padx=(0, 6))
         ttk.Button(b, text="从此栏移除所选", command=lambda: self.selected(self.agy_tree) and self.run(
             ["agy", "rm", self.selected(self.agy_tree)],
             confirm=f"从反重力列表移除 {self.selected(self.agy_tree)}？（原 Key 仍保留在中转站管理中）")).pack(side="left", padx=6)
@@ -371,8 +377,9 @@ class App:
         for p in agy.get("providers") or []:
             avail = p.get("available_gemini") or []
             m_txt = ("✓ " + "、".join(avail)) if avail else ("列表: " + "、".join(p.get("models") or []) if p.get("models") else "无可用 Gemini")
+            pin_txt = f"锁定 {p['pin_model']}" if p.get("pin_model") else "自动（优先 neon1）"
             t.insert("", "end", values=(p["name"], p.get("url") or "", "…" + p.get("key_tail", ""),
-                                        fmt_balance(p.get("balance")), m_txt))
+                                        pin_txt, fmt_balance(p.get("balance")), m_txt))
         cands = [f"{s['name']} ({fmt_balance(s.get('balance'))})" for s in (self.state.get("stations") or [])
                  if s.get("has_key") and not s.get("in_agy")]
         self.agy_pick.configure(values=cands)

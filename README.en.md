@@ -127,6 +127,8 @@ ccauth probe agentrouter-main,sub2api-plus
 
 # One-click sync of verified stations & models (prunes dead relays from Tab 1 / Tab 2)
 ccauth agy sync-available
+ccauth agy use agentrouter-main                      # injects relay models (e.g. gemini-4-neon1) tagged [station]
+ccauth agy model agentrouter-main gemini-4-neon1     # lock main model (pass 'auto' to auto-map preferring native variants)
 ccauth codex sync-available
 
 # Codex routing & Collaboration mode (including Antigravity Official Google Account)
