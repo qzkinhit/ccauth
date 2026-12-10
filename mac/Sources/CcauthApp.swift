@@ -228,6 +228,9 @@ struct RouteTierUI: Decodable, Identifiable {
 struct CodexState: Decodable {
     var enabled: Bool
     var active_mode: String?
+    var direct_station: String?
+    var direct_model: String?
+    var direct_url: String?
     var officials: [OfficialAccount]?
     var stations: [String]?
     var main: String?
@@ -1288,7 +1291,7 @@ struct AgyView: View {
                                 if a.current && s.agy.active == "official" {
                                     Tag(text: "使用中", color: .green)
                                 } else if a.current {
-                                    Tag(text: "已登录")
+                                    Tag(text: "已登录（未启用）", color: .secondary)
                                 }
                             }
                             Text("\(a.email ?? "?")  ·  保存于 \(shortTime(a.savedAt))")
@@ -1482,12 +1485,15 @@ struct ProviderRow: View {
             // Line 1: Station Name + Primary Status Tags + Action Buttons (never truncated)
             HStack(spacing: 8) {
                 Text(p.name).appFont(.itemTitle).lineLimit(1).fixedSize(horizontal: true, vertical: false)
-                if !p.key_tail.isEmpty { Tag(text: "key …\(p.key_tail)") }
+                if !p.key_tail.isEmpty { Tag(text: "key …\(p.key_tail)", color: .secondary) }
                 if s.agy.active == p.name { Tag(text: "使用中", color: .green) }
                 if p.exhausted { Tag(text: "今日额度用尽", color: .orange) }
                 Spacer(minLength: 12)
                 HStack(spacing: 8) {
-                    if s.agy.active != p.name {
+                    if s.agy.active == p.name {
+                        Button("当前使用中") {}
+                            .disabled(true)
+                    } else {
                         Button("切换到这里") { store.run(["agy", "use", p.name]) }
                             .buttonStyle(.borderedProminent)
                     }
@@ -1644,8 +1650,72 @@ struct CodexView: View {
     }
 
     var body: some View {
+        let mode = s.codex.enabled ? "routing" : (s.codex.active_mode ?? "official")
+        let isOfficialActive = (mode == "official")
+        let isDirectActive = (mode == "direct")
+
         PageScroll {
-            // 1. Official OpenAI / Codex OAuth Accounts
+            // 1. Codex Runtime Mode Overview (mirrors Tab 1 Antigravity: Official / Pure Third-Party Direct / Split Routing)
+            CardSection("Codex 运行模式（官方 / 纯第三方中转直连 / 多站分流）",
+                        footer: "切换官方账号、纯第三方中转直连或开启多站分流后，新开 Codex 会话（或重启 Codex 应用）生效。纯第三方中转直连不启动本地代理，直接按 CC Switch 格式写入 ~/.codex/config.toml 与 auth.json。") {
+                FieldRow(title: "当前运行模式") {
+                    if mode == "routing" {
+                        Tag(text: "多站分流与故障转移 (127.0.0.1:18766)", color: .purple)
+                    } else if isDirectActive {
+                        Tag(text: "纯第三方中转直连（不开分流）：\(s.codex.direct_station ?? "custom")", color: .green)
+                    } else {
+                        Tag(text: "官方 OpenAI 登录直连", color: .blue)
+                    }
+                }
+                if isDirectActive {
+                    Divider()
+                    let directSt = s.codex.direct_station.flatMap { stationMap[$0] }
+                    let directModelPool: [String] = {
+                        var out: [String] = []
+                        for m in (directSt?.available_codex ?? []) + (s.codex.model_options ?? []) + ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6-astra"] {
+                            if !out.contains(m) { out.append(m) }
+                        }
+                        return out
+                    }()
+                    let directHints: [String: String] = {
+                        var h: [String: String] = [:]
+                        for m in (directSt?.available_models ?? []) { h[m] = "✓ 该站实测可用" }
+                        for u in (directSt?.unavailable_models ?? []) { h[u.model] = "✗ \(u.reason)" }
+                        return h
+                    }()
+                    if let durl = s.codex.direct_url, !durl.isEmpty {
+                        FieldRow(title: "当前直连地址") {
+                            Text(durl).appFont(.monoBody).foregroundStyle(.secondary).textSelection(.enabled)
+                        }
+                        Divider()
+                    }
+                    FieldRow(title: "纯中转直连模型", subtitle: "直接写入 ~/.codex/config.toml，无需经过本地分流") {
+                        Picker("", selection: Binding(
+                            get: { s.codex.direct_model ?? "gpt-6.1-sol" },
+                            set: { store.run(["codex", "direct-model", $0]) }
+                        )) {
+                            ForEach(pickerOptions(directModelPool, current: s.codex.direct_model, off: nil, hints: directHints), id: \.0) {
+                                Text($0.1).tag($0.0)
+                            }
+                        }
+                        .labelsHidden()
+                        .scaledMaxWidth(460)
+                    }
+                }
+                Divider()
+                HStack(spacing: 10) {
+                    Button("切回官方直连模式") { store.run(["codex", "use", "official"]) }
+                        .disabled(isOfficialActive)
+                    if s.codex.enabled {
+                        Button("关闭分流并恢复直连") { store.run(["codex", "off"]) }
+                    }
+                    Spacer()
+                    StatusDot(on: s.codex.router, onText: "分流服务运行中 (:18766)", offText: "分流未开启（纯直连）")
+                }
+                .fixedSize(horizontal: true, vertical: false)
+            }
+
+            // 2. Official OpenAI / Codex OAuth Accounts
             CardSection("Codex 官方账号（OpenAI OAuth）") {
                 let offs = s.codex.officials ?? []
                 if offs.isEmpty {
@@ -1658,10 +1728,10 @@ struct CodexView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 8) {
                                 Text(a.name).appFont(.itemTitle).lineLimit(1).fixedSize(horizontal: true, vertical: false)
-                                if a.current && !s.codex.enabled {
+                                if a.current && isOfficialActive {
                                     Tag(text: "官方直连中", color: .green)
                                 } else if a.current {
-                                    Tag(text: "已登录凭据")
+                                    Tag(text: "已登录凭据（未启用）", color: .secondary)
                                 }
                             }
                             Text("\(a.email ?? "?")  ·  保存于 \(shortTime(a.savedAt))")
@@ -1669,11 +1739,11 @@ struct CodexView: View {
                         }
                         Spacer(minLength: 12)
                         HStack(spacing: 8) {
-                            Button(a.current && !s.codex.enabled ? "当前使用" : "切到此官方账号") {
+                            Button(a.current && isOfficialActive ? "当前使用" : "切到此官方账号") {
                                 store.run(["codex", "use", "official", a.name],
-                                          confirm: "切换 Codex 到官方账号 \(a.name)（\(a.email ?? "")）并关闭第三方分流？新开会话生效。")
+                                          confirm: "切换 Codex 到官方账号 \(a.name)（\(a.email ?? "")）？新开会话生效。")
                             }
-                            .disabled(a.current && !s.codex.enabled)
+                            .disabled(a.current && isOfficialActive)
                             Button("删除", role: .destructive) {
                                 store.run(["codex", "forget", a.name], confirm: "删除已保存的 Codex 官方账号 \(a.name)？")
                             }
@@ -1694,16 +1764,204 @@ struct CodexView: View {
                     .disabled(officialName.trimmingCharacters(in: .whitespaces).isEmpty)
                     .fixedSize(horizontal: true, vertical: false)
                     Spacer()
-                    Button("切回官方直连模式") { store.run(["codex", "use", "official"]) }
-                        .disabled(!s.codex.enabled && s.codex.active_mode == "official")
-                        .fixedSize(horizontal: true, vertical: false)
                 }
             }
 
-            // 2. Split Routing & Main / Subagent Configuration
-            CardSection("分流总控与主/子代理配置",
-                        footer: "主代理选 Gemini 模型时发往上方选定的 Gemini 中转站；选 GPT/Codex 模型及派出的子代理按下方「第三方中转优先级路由」自动故障转移与分担负载。") {
-                FieldRow(title: "开启 ccauth 分流与第三方中转接管") {
+            // 3. Direct Third-Party Relay Stations (CC Switch style — NO split routing required!)
+            CardSection {
+                HStack(alignment: .center, spacing: 12) {
+                    Text("类似 CC Switch 与第一栏反重力：点击任意站点的「直连切到此站」即可关闭分流、直接将中转站地址与 API Key 写入 Codex 配置；也可点右上角「一键同步可用站点与模型」自动拉取实测可用的 Codex 中转站。")
+                        .appFont(.note)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 8)
+                    Button("去签到栏测模型") { store.page = .stations }
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                Divider()
+                let cStations = s.codex.stations ?? []
+                if cStations.isEmpty {
+                    Text("暂未加入第三方中转站，可点击右上角「一键同步可用站点与模型」自动同步，或在下方「从签到栏一键直连或添加」中任选站点直接切换。")
+                        .appFont(.callout).foregroundStyle(.secondary)
+                } else {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        ForEach(Array(cStations.enumerated()), id: \.element) { idx, sn in
+                            if idx > 0 { Divider() }
+                            let info = stationMap[sn]
+                            let isThisDirect = isDirectActive && s.codex.direct_station == sn
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(spacing: 10) {
+                                    Text(sn).appFont(.itemTitle).lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                                    if let kt = info?.key_tail, !kt.isEmpty {
+                                        Tag(text: "key …\(kt)", color: .secondary)
+                                    }
+                                    if isThisDirect {
+                                        Tag(text: "当前纯中转直连中", color: .green)
+                                    }
+                                    Spacer(minLength: 12)
+                                    HStack(spacing: 8) {
+                                        if isThisDirect {
+                                            Button("当前直连中") {}
+                                                .disabled(true)
+                                        } else {
+                                            Button("直连切到此站") { store.run(["codex", "use", sn]) }
+                                                .buttonStyle(.borderedProminent)
+                                        }
+                                        Button("查余额") { store.refreshBalances(station: sn) }
+                                            .disabled(store.quotaLoading)
+                                        Button(store.probeButtonLabel(for: sn, normal: "实测模型")) { store.toggleOrEnqueueProbe([sn]) }
+                                            .disabled(store.activeProbeSites.contains(sn))
+                                        Button("移除", role: .destructive) {
+                                            store.run(["codex", "rm-station", sn], confirm: "从 Codex 路由与列表中移除 \(sn)？（仍保留在中转站管理中）")
+                                        }
+                                    }
+                                    .fixedSize(horizontal: true, vertical: false)
+                                }
+
+                                HStack(spacing: 12) {
+                                    Text(info?.url ?? "").appFont(.callout).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                                    Spacer(minLength: 12)
+                                    Text(formatBalance(info?.balance))
+                                        .appFont(.callout).bold()
+                                        .lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                                        .foregroundStyle(info?.balance?.left != nil || info?.balance?.used != nil ? .primary : .secondary)
+                                }
+
+                                let okCdx = info?.available_codex ?? []
+                                let bad = info?.unavailable_models ?? []
+                                if !okCdx.isEmpty {
+                                    Text("✓ 实测可用 Codex 模型：\(okCdx.joined(separator: "、"))").appFont(.note).bold().foregroundStyle(.green)
+                                } else if info?.probed_at != nil {
+                                    Text("⚠️ 最近实测无可用 Codex 模型").appFont(.note).foregroundStyle(.orange)
+                                } else {
+                                    Text("尚未实测常用模型，点击「实测模型」验证真实可用情况").appFont(.note).foregroundStyle(.secondary)
+                                }
+                                if !bad.isEmpty {
+                                    Text("✗ 实测不可用：" + bad.map { "\($0.model)（\($0.reason)）" }.joined(separator: "、"))
+                                        .appFont(.note).foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            .padding(.vertical, 3)
+                        }
+                    }
+                }
+            } header: {
+                Text("已加入 Codex 的第三方中转站（支持纯直连切换，不开分流）").appFont(.sectionTitle)
+                Spacer(minLength: 12)
+                HStack(spacing: 8) {
+                    Button("一键同步可用站点与模型") { store.run(["codex", "sync-available"]) }
+                        .buttonStyle(.borderedProminent)
+                    Button(store.quotaLoading ? "查询中…" : "全部刷新余额") { store.refreshBalances() }
+                        .disabled(store.quotaLoading)
+                }
+                .fixedSize(horizontal: true, vertical: false)
+            }
+
+            // 4. Pick any station from 中转站管理与签到 to Direct-Switch or Add to Codex
+            CardSection("从「中转站管理与签到」一键直连切换或添加到 Codex") {
+                if stationsWithKey.isEmpty {
+                    Text("请先前往「中转站管理与签到」添加至少一个带 API Key 的公益站或中转站。")
+                        .foregroundStyle(.secondary)
+                } else {
+                    FieldRow(title: "选择已配置的公益站") {
+                        Picker("", selection: Binding(
+                            get: { selectedStation?.name ?? "" },
+                            set: { newVal in
+                                pickStation = newVal
+                                if let st = stationsWithKey.first(where: { $0.name == newVal }) {
+                                    pickModel = (st.available_codex?.first) ?? "gpt-6.1-sol"
+                                }
+                            }
+                        )) {
+                            ForEach(stationsWithKey) { st in
+                                let cdx = st.available_codex ?? []
+                                let hint = cdx.isEmpty ? "实测无可用 GPT" : "实测可用: \(cdx.joined(separator: ", "))"
+                                Text("\(st.name)（\(formatBalance(st.balance))｜\(hint)）").tag(st.name)
+                            }
+                        }
+                        .labelsHidden()
+                        .scaledMaxWidth(520)
+                    }
+                    Divider()
+
+                    FieldRow(title: "目标模型（直连或分流使用）") {
+                        Picker("", selection: Binding(
+                            get: { pickModel.isEmpty ? (selectedStationModels.first ?? "gpt-6.1-sol") : pickModel },
+                            set: { pickModel = $0 }
+                        )) {
+                            ForEach(pickerOptions(selectedStationModels, current: pickModel.isEmpty ? nil : pickModel,
+                                                  off: nil, hints: selectedStationHints), id: \.0) {
+                                Text($0.1).tag($0.0)
+                            }
+                        }
+                        .labelsHidden()
+                        .scaledMaxWidth(440)
+                    }
+                    Divider()
+
+                    FieldRow(title: "分流同级负载均衡站点（仅追加分流路由时可选）") {
+                        Picker("", selection: $shareStation) {
+                            Text("无（单站一级）").tag("off")
+                            ForEach(stationsWithKey.filter { $0.name != (selectedStation?.name ?? "") }) { st in
+                                Text("与 \(st.name) 按会话共同分担").tag(st.name)
+                            }
+                        }
+                        .labelsHidden()
+                        .scaledMaxWidth(380)
+                    }
+
+                    if let st = selectedStation {
+                        let okCdx = st.available_codex ?? []
+                        let bad = st.unavailable_models ?? []
+                        VStack(alignment: .leading, spacing: 4) {
+                            if !okCdx.isEmpty {
+                                Text("✓ \(st.name) 实测真实可用 Codex 模型：\(okCdx.joined(separator: "、"))")
+                                    .appFont(.note).foregroundStyle(.green)
+                            } else if st.probed_at != nil {
+                                Text("⚠️ \(st.name) 最近实测没有可用的 Codex/GPT 模型，切换前请留意或重新检测。")
+                                    .appFont(.note).foregroundStyle(.orange)
+                            } else {
+                                Text("提示：\(st.name) 尚未实测常用模型，可先点「实测该站模型」。")
+                                    .appFont(.note).foregroundStyle(.secondary)
+                            }
+                            if !bad.isEmpty {
+                                Text("✗ 该站不可用记录：" + bad.map { "\($0.model)(\($0.reason))" }.joined(separator: "、"))
+                                    .appFont(.note).foregroundStyle(.secondary)
+                            }
+                        }
+                        let chosenM = pickModel.isEmpty ? (selectedStationModels.first ?? "gpt-6.1-sol") : pickModel
+                        let alreadyDirectHere = isDirectActive && s.codex.direct_station == st.name && s.codex.direct_model == chosenM
+                        HStack(spacing: 10) {
+                            Button(store.probeButtonLabel(for: st.name, normal: "实测该站模型")) { store.toggleOrEnqueueProbe([st.name]) }
+                                .disabled(store.activeProbeSites.contains(st.name))
+                            Spacer()
+                            Button("仅加入列表") {
+                                store.run(["codex", "add-station", st.name])
+                            }
+                            Button("追加到分流路由表") {
+                                let names = (shareStation != "off" && shareStation != st.name) ? "\(st.name)+\(shareStation)" : st.name
+                                store.run(["codex", "route-add", names, chosenM])
+                            }
+                            if alreadyDirectHere {
+                                Button("当前已直连此站") {}
+                                    .disabled(true)
+                            } else {
+                                Button("纯中转直连到此站（不开分流）") {
+                                    store.run(["codex", "use", st.name, "--model", chosenM])
+                                }
+                                .buttonStyle(.borderedProminent)
+                            }
+                        }
+                        .fixedSize(horizontal: true, vertical: false)
+                    }
+                }
+            }
+
+            // 5. Optional Advanced Split Routing & Multi-Station Priority Failover
+            CardSection {
+                FieldRow(title: "开启 ccauth 多站分流与自动故障转移",
+                         subtitle: "关闭时走上方「官方直连」或「纯第三方中转直连」；开启后由本地路由 (127.0.0.1:18766) 拆分主/子代理模型并按优先级自动切换候选站") {
                     Toggle("", isOn: Binding(
                         get: { s.codex.enabled },
                         set: { store.run(["codex", $0 ? "on" : "off"]) }
@@ -1712,13 +1970,9 @@ struct CodexView: View {
                     .toggleStyle(.switch)
                 }
                 Divider()
-                FieldRow(title: "本地分流服务") {
-                    StatusDot(on: s.codex.router, onText: "运行中 (127.0.0.1:18766)", offText: "未运行")
-                }
-                Divider()
 
                 let mOpts = s.codex.model_options ?? ["gpt-6.1-sol", "gpt-6-astra", "gemini-4-neon"]
-                FieldRow(title: "主代理模型") {
+                FieldRow(title: "分流主代理模型") {
                     Picker("", selection: Binding(
                         get: { s.codex.main ?? "gpt-6.1-sol" },
                         set: { store.run(["codex", "main", $0]) }
@@ -1777,23 +2031,21 @@ struct CodexView: View {
                     .labelsHidden()
                     .scaledMaxWidth(260)
                 }
-            }
 
-            // 3. Enabled Codex Third-Party Stations & Priority Routes
-            CardSection {
-                HStack(alignment: .center, spacing: 12) {
-                    Text("提示：先在「中转站管理与签到」测一次模型，再点右侧「一键同步可用站点与模型」，即可自动同步所有实测能用 GPT / Codex（如 6.1/6.2 sol、astra）的 Key 并生成优先级故障转移路由，同时将失效站点从此处清理移除（原 Key 仍保留在签到栏）。")
-                        .appFont(.note)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 8)
-                    Button("去签到栏测模型") { store.page = .stations }
-                        .fixedSize(horizontal: true, vertical: false)
-                }
                 Divider()
+                HStack {
+                    Text("分流优先级故障转移路由表").appFont(.subhead)
+                    Spacer()
+                    if !(s.codex.routes_ui ?? []).isEmpty {
+                        Button("清空全部路由") {
+                            store.run(["codex", "routes", "off"], confirm: "清空全部 Codex 自定义分流路由？")
+                        }
+                        .fixedSize()
+                    }
+                }
                 let tiers = s.codex.routes_ui ?? []
                 if tiers.isEmpty {
-                    Text("当前未配置多站分流路由（非 Gemini 请求将回退至 CC Switch 上游 \(s.codex.upstream ?? "未记录")）。建议在下方添加公益站路由。")
+                    Text("当前未配置多站分流路由（开启分流时非 Gemini 请求将回退至上游 \(s.codex.upstream ?? "未记录")）。")
                         .appFont(.callout).foregroundStyle(.secondary)
                 } else {
                     ForEach(Array(tiers.enumerated()), id: \.element.id) { idx, tier in
@@ -1831,146 +2083,9 @@ struct CodexView: View {
                         .padding(.vertical, 2)
                     }
                 }
-
-                let cStations = s.codex.stations ?? []
-                if !cStations.isEmpty {
-                    Divider().padding(.vertical, 4)
-                    Text("已加入 Codex 的第三方中转站状态").appFont(.subhead).foregroundStyle(.secondary)
-                    ForEach(Array(cStations.enumerated()), id: \.element) { idx, sn in
-                        if idx > 0 { Divider() }
-                        let info = stationMap[sn]
-                        VStack(alignment: .leading, spacing: 5) {
-                            HStack(spacing: 10) {
-                                Text(sn).appFont(.itemTitle).lineLimit(1).fixedSize(horizontal: true, vertical: false)
-                                Text(formatBalance(info?.balance)).appFont(.callout).foregroundStyle(.secondary).lineLimit(1)
-                                Spacer(minLength: 12)
-                                HStack(spacing: 8) {
-                                    Button("首选切到此站") { store.run(["codex", "use", sn]) }
-                                    Button(store.probeButtonLabel(for: sn, normal: "实测模型")) { store.toggleOrEnqueueProbe([sn]) }
-                                        .disabled(store.activeProbeSites.contains(sn))
-                                    Button("移除", role: .destructive) {
-                                        store.run(["codex", "rm-station", sn], confirm: "从 Codex 路由与列表中移除 \(sn)？（仍保留在中转站管理中）")
-                                    }
-                                }
-                                .fixedSize(horizontal: true, vertical: false)
-                            }
-                            let okCdx = info?.available_codex ?? []
-                            if !okCdx.isEmpty {
-                                Text("✓ 实测可用 Codex 模型：\(okCdx.joined(separator: "、"))").appFont(.note).foregroundStyle(.green)
-                            } else if info?.probed_at != nil {
-                                Text("⚠️ 最近实测无可用 Codex 模型").appFont(.note).foregroundStyle(.orange)
-                            } else {
-                                Text("尚未实测常用模型").appFont(.note).foregroundStyle(.secondary)
-                            }
-                        }
-                        .padding(.vertical, 2)
-                    }
-                }
             } header: {
-                Text("第三方中转站与优先级分流路由（按顺序自动故障转移）").appFont(.sectionTitle)
-                Spacer(minLength: 12)
-                HStack(spacing: 8) {
-                    Button("一键同步可用站点与模型") { store.run(["codex", "sync-available"]) }
-                        .buttonStyle(.borderedProminent)
-                    if !(s.codex.routes_ui ?? []).isEmpty {
-                        Button("清空全部路由") {
-                            store.run(["codex", "routes", "off"], confirm: "清空全部 Codex 自定义分流路由？")
-                        }
-                    }
-                }
-                .fixedSize(horizontal: true, vertical: false)
-            }
-
-            // 4. Add Station from 中转站管理与签到 into Codex
-            CardSection("从「中转站管理与签到」添加公益站到 Codex") {
-                if stationsWithKey.isEmpty {
-                    Text("请先前往「中转站管理与签到」添加至少一个带 API Key 的公益站或中转站。")
-                        .foregroundStyle(.secondary)
-                } else {
-                    FieldRow(title: "选择已配置的公益站") {
-                        Picker("", selection: Binding(
-                            get: { selectedStation?.name ?? "" },
-                            set: { newVal in
-                                pickStation = newVal
-                                if let st = stationsWithKey.first(where: { $0.name == newVal }) {
-                                    pickModel = (st.available_codex?.first) ?? "gpt-6.1-sol"
-                                }
-                            }
-                        )) {
-                            ForEach(stationsWithKey) { st in
-                                let cdx = st.available_codex ?? []
-                                let hint = cdx.isEmpty ? "实测无可用 GPT" : "实测可用: \(cdx.joined(separator: ", "))"
-                                Text("\(st.name)（\(formatBalance(st.balance))｜\(hint)）").tag(st.name)
-                            }
-                        }
-                        .labelsHidden()
-                        .scaledMaxWidth(520)
-                    }
-                    Divider()
-
-                    FieldRow(title: "同级负载均衡站点（可选）") {
-                        Picker("", selection: $shareStation) {
-                            Text("无（单站一级）").tag("off")
-                            ForEach(stationsWithKey.filter { $0.name != (selectedStation?.name ?? "") }) { st in
-                                Text("与 \(st.name) 按会话共同分担").tag(st.name)
-                            }
-                        }
-                        .labelsHidden()
-                        .scaledMaxWidth(380)
-                    }
-                    Divider()
-
-                    FieldRow(title: "路由目标模型") {
-                        Picker("", selection: Binding(
-                            get: { pickModel.isEmpty ? (selectedStationModels.first ?? "gpt-6.1-sol") : pickModel },
-                            set: { pickModel = $0 }
-                        )) {
-                            ForEach(pickerOptions(selectedStationModels, current: pickModel.isEmpty ? nil : pickModel,
-                                                  off: nil, hints: selectedStationHints), id: \.0) {
-                                Text($0.1).tag($0.0)
-                            }
-                        }
-                        .labelsHidden()
-                        .scaledMaxWidth(440)
-                    }
-
-                    if let st = selectedStation {
-                        let okCdx = st.available_codex ?? []
-                        let bad = st.unavailable_models ?? []
-                        VStack(alignment: .leading, spacing: 4) {
-                            if !okCdx.isEmpty {
-                                Text("✓ \(st.name) 实测真实可用 Codex 模型：\(okCdx.joined(separator: "、"))")
-                                    .appFont(.note).foregroundStyle(.green)
-                            } else if st.probed_at != nil {
-                                Text("⚠️ \(st.name) 最近实测没有可用的 Codex/GPT 模型，添加前请留意或重新检测。")
-                                    .appFont(.note).foregroundStyle(.orange)
-                            } else {
-                                Text("提示：\(st.name) 尚未实测常用模型，可先点「实测该站模型」。")
-                                    .appFont(.note).foregroundStyle(.secondary)
-                            }
-                            if !bad.isEmpty {
-                                Text("✗ 该站不可用记录：" + bad.map { "\($0.model)(\($0.reason))" }.joined(separator: "、"))
-                                    .appFont(.note).foregroundStyle(.secondary)
-                            }
-                        }
-                        HStack(spacing: 10) {
-                            Button(store.probeButtonLabel(for: st.name, normal: "实测该站模型")) { store.toggleOrEnqueueProbe([st.name]) }
-                                .disabled(store.activeProbeSites.contains(st.name))
-                            Spacer()
-                            Button("一键切换 Codex 到此站") {
-                                let m = pickModel.isEmpty ? (selectedStationModels.first ?? "gpt-6.1-sol") : pickModel
-                                store.run(["codex", "use", st.name, "--model", m])
-                            }
-                            Button("追加到分流路由表") {
-                                let m = pickModel.isEmpty ? (selectedStationModels.first ?? "gpt-6.1-sol") : pickModel
-                                let names = (shareStation != "off" && shareStation != st.name) ? "\(st.name)+\(shareStation)" : st.name
-                                store.run(["codex", "route-add", names, m])
-                            }
-                            .buttonStyle(.borderedProminent)
-                        }
-                        .fixedSize(horizontal: true, vertical: false)
-                    }
-                }
+                Text("高级：多站分流与故障转移配置（可选开启）").appFont(.sectionTitle)
+                Spacer()
             }
         }
         .onAppear {
@@ -3469,7 +3584,10 @@ struct AccountsView: View {
                         }
                         Spacer(minLength: 12)
                         HStack(spacing: 8) {
-                            if !p.current {
+                            if p.current {
+                                Button("当前使用") {}
+                                    .disabled(true)
+                            } else {
                                 Button("切换到此账号") {
                                     store.run(prefix + ["use", p.name], confirm: "切换到 \(p.name)（\(p.email ?? "")）？")
                                 }

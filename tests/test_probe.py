@@ -772,6 +772,73 @@ class ProbeTests(unittest.TestCase):
         self.assertIn("# My Personal Rule", after_off)
         self.assertNotIn("ccauth writing: begin", after_off)
 
+    def test_codex_pure_thirdparty_direct_switch_and_official_restore(self):
+        # 1. Seed a live official Codex OAuth login + existing user config.toml sections
+        codex_dir = self.home / ".codex"
+        codex_dir.mkdir(parents=True, exist_ok=True)
+        official_auth = {
+            "auth_mode": "chatgpt",
+            "OPENAI_API_KEY": None,
+            "tokens": {
+                "access_token": "official-access-tok-123",
+                "refresh_token": "official-refresh-tok-456",
+                "account_id": "acct-official-demo",
+            },
+        }
+        (codex_dir / "auth.json").write_text(json.dumps(official_auth), encoding="utf-8")
+        (codex_dir / "config.toml").write_text(
+            'approval_policy = "never"\n'
+            'model = "gpt-6.1-sol"\n\n'
+            '[mcp_servers.exa]\n'
+            'type = "stdio"\n',
+            encoding="utf-8",
+        )
+
+        # Save a third-party relay station in unified Station Management
+        cli.station_save("relay-direct", url="https://relay-direct.example.net",
+                         key="sk-direct-relay-secret-999", checkin_mode="none")
+
+        # 2. Switch Codex directly to pure third-party relay (NO split router, CC Switch style)
+        with contextlib.redirect_stdout(io.StringIO()):
+            cli.codex_main(["use", "relay-direct", "--model", "gpt-6.2-sol"])
+
+        st_json = cli.gui_state()
+        self.assertFalse(st_json["codex"]["enabled"])
+        self.assertEqual(st_json["codex"]["active_mode"], "direct")
+        self.assertEqual(st_json["codex"]["direct_station"], "relay-direct")
+        self.assertEqual(st_json["codex"]["direct_model"], "gpt-6.2-sol")
+        self.assertEqual(st_json["codex"]["direct_url"], "https://relay-direct.example.net/v1")
+
+        # Verify ~/.codex/auth.json matches CC Switch pure API key format
+        auth_now = json.loads((codex_dir / "auth.json").read_text(encoding="utf-8"))
+        self.assertEqual(auth_now, {"OPENAI_API_KEY": "sk-direct-relay-secret-999"})
+
+        # Verify ~/.codex/config.toml has direct custom provider + unquoted booleans + preserved user sections
+        cfg_txt = (codex_dir / "config.toml").read_text(encoding="utf-8")
+        self.assertIn('model_provider = "custom"', cfg_txt)
+        self.assertIn('model = "gpt-6.2-sol"', cfg_txt)
+        self.assertIn('base_url = "https://relay-direct.example.net/v1"', cfg_txt)
+        self.assertIn("requires_openai_auth = true", cfg_txt)
+        self.assertIn("supports_websockets = false", cfg_txt)
+        self.assertNotIn("127.0.0.1:18766", cfg_txt)
+        self.assertNotIn("experimental_bearer_token", cfg_txt)
+        self.assertIn("[mcp_servers.exa]", cfg_txt)
+
+        # 3. Change direct model cleanly without enabling split routing
+        with contextlib.redirect_stdout(io.StringIO()):
+            cli.codex_main(["direct-model", "gpt-6.2-astra"])
+        self.assertIn('model = "gpt-6.2-astra"', (codex_dir / "config.toml").read_text(encoding="utf-8"))
+        self.assertEqual(cli.gui_state()["codex"]["direct_model"], "gpt-6.2-astra")
+
+        # 4. Switch back to official without specifying a profile name -> auto-restores backed-up official OAuth!
+        with contextlib.redirect_stdout(io.StringIO()):
+            cli.codex_main(["use", "official"])
+        auth_restored = json.loads((codex_dir / "auth.json").read_text(encoding="utf-8"))
+        self.assertEqual(auth_restored["tokens"]["access_token"], "official-access-tok-123")
+        cfg_off = (codex_dir / "config.toml").read_text(encoding="utf-8")
+        self.assertNotIn('model_provider = "custom"', cfg_off)
+        self.assertEqual(cli.gui_state()["codex"]["active_mode"], "official")
+
 
 if __name__ == "__main__":
     unittest.main()

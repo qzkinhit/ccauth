@@ -426,7 +426,7 @@ class App:
             ["codex", "routes", "off"], confirm="清空全部 Codex 分流路由？")).pack(side="left", padx=6)
         ttk.Button(rb, text="切回 Codex 官方直连", command=lambda: self.run(["codex", "use", "official"])).pack(side="right")
 
-        add_r = ttk.LabelFrame(self.tab_codex, text="从「中转站管理与签到」追加站点到 Codex 路由", padding=8)
+        add_r = ttk.LabelFrame(self.tab_codex, text="纯第三方中转直连（类似 CC Switch，不开分流）或追加分流路由", padding=8)
         add_r.pack(fill="x", pady=(8, 0))
         ttk.Label(add_r, text="站点").pack(side="left")
         self.cdx_add_st = ttk.Combobox(add_r, width=22, state="readonly")
@@ -434,15 +434,25 @@ class App:
         ttk.Label(add_r, text="模型").pack(side="left")
         self.cdx_add_mdl = ttk.Combobox(add_r, width=22)
         self.cdx_add_mdl.pack(side="left", padx=(4, 12))
+        ttk.Button(add_r, text="纯中转直连到此站（不开分流）", command=lambda: self.cdx_add_st.get() and self.run(
+            ["codex", "use", self.cdx_add_st.get()] + (["--model", self.cdx_add_mdl.get()] if self.cdx_add_mdl.get() else []))).pack(side="left", padx=(0, 6))
         ttk.Button(add_r, text="追加到分流路由", command=lambda: self.cdx_add_st.get() and self.cdx_add_mdl.get() and self.run(
             ["codex", "route-add", self.cdx_add_st.get(), self.cdx_add_mdl.get()])).pack(side="left")
 
     def fill_codex(self):
         cdx = self.state.get("codex") or {}
         self.cdx_on.set(bool(cdx.get("enabled")))
-        self.cdx_router_lbl.configure(
-            text="分流服务运行中" if cdx.get("router") else "分流服务未运行",
-            foreground="#16a34a" if cdx.get("router") else "#666")
+        mode = "routing" if cdx.get("enabled") else (cdx.get("active_mode") or "official")
+        if mode == "routing":
+            status_txt = "多站分流运行中 (127.0.0.1:18766)" if cdx.get("router") else "多站分流已开启（等待服务）"
+            status_fg = "#16a34a" if cdx.get("router") else "#d97706"
+        elif mode == "direct":
+            status_txt = f"纯第三方中转直连（不开分流）：{cdx.get('direct_station') or 'custom'} ({cdx.get('direct_model') or '?'})"
+            status_fg = "#16a34a"
+        else:
+            status_txt = "官方 OpenAI 登录直连（未开分流）"
+            status_fg = "#2563eb"
+        self.cdx_router_lbl.configure(text=status_txt, foreground=status_fg)
         m_opts = cdx.get("model_options") or ["gpt-6.1-sol", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.2-astra"]
         self.cdx_main.configure(values=m_opts)
         self.cdx_main.set(cdx.get("main") or m_opts[0])

@@ -39,7 +39,7 @@ if os.name == "nt":
 else:
     import fcntl
 
-VERSION = "1.8.1"
+VERSION = "1.8.2"
 NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
 RESERVED = {"save", "use", "list", "ls", "status", "current", "rm", "remove",
             "help", "version", "path", "gemini", "agy", "official", "codex", "state", "collab",
@@ -5027,6 +5027,24 @@ def ccmd_forget_official(name):
     print(t("removed", name=name))
 
 
+def codex_official_backup_path():
+    return os.path.join(codex_store(), "official-auth-backup.json")
+
+
+def codex_backup_official_auth():
+    """Preserve any live official OpenAI OAuth tokens in ~/.codex/auth.json before overwriting with a relay key."""
+    live = _read_json(codex_auth_path())
+    toks = (live or {}).get("tokens") if isinstance(live, dict) else None
+    if not isinstance(toks, dict) or not (toks.get("access_token") or toks.get("refresh_token")):
+        return None
+    outgoing = codex_official_match(live)
+    if outgoing:
+        codex_official_write(outgoing, live)
+    os.makedirs(codex_store(), exist_ok=True)
+    _write_private(codex_official_backup_path(), json.dumps(live, indent=2, ensure_ascii=False))
+    return outgoing
+
+
 def ccmd_use_official(name=None):
     st = codex_state()
     if st.get("enabled"):
@@ -5046,6 +5064,37 @@ def ccmd_use_official(name=None):
                 print(t("restashed", name=outgoing))
         _write_private(codex_auth_path(), json.dumps(target["auth"], indent=2, ensure_ascii=False))
         st["official_profile"] = name
+    else:
+        # If ~/.codex/auth.json currently holds a third-party OPENAI_API_KEY (no OAuth tokens), restore official backup.
+        live = _read_json(codex_auth_path())
+        has_oauth = isinstance(live, dict) and isinstance(live.get("tokens"), dict) and bool(
+            live["tokens"].get("access_token") or live["tokens"].get("refresh_token")
+        )
+        if not has_oauth:
+            restored = None
+            pref = st.get("official_profile")
+            if pref:
+                rec = codex_official_read(pref)
+                if rec and isinstance(rec.get("auth"), dict):
+                    restored = rec["auth"]
+            if restored is None and os.path.exists(codex_official_backup_path()):
+                bak = _read_json(codex_official_backup_path())
+                if isinstance(bak, dict) and isinstance(bak.get("tokens"), dict):
+                    restored = bak
+            if restored is None:
+                for n0 in codex_official_names():
+                    rec = codex_official_read(n0)
+                    if rec and isinstance(rec.get("auth"), dict):
+                        restored = rec["auth"]
+                        st["official_profile"] = n0
+                        break
+            if restored is not None:
+                _write_private(codex_auth_path(), json.dumps(restored, indent=2, ensure_ascii=False))
+            elif isinstance(live, dict) and live.get("OPENAI_API_KEY") and not live.get("tokens"):
+                try:
+                    os.remove(codex_auth_path())
+                except OSError:
+                    pass
     # Ensure ~/.codex/config.toml uses official OpenAI auth (no third-party model_provider override).
     cpath = codex_config_path()
     if os.path.exists(cpath):
@@ -5057,11 +5106,15 @@ def ccmd_use_official(name=None):
             lines = _toml_del(lines, None, "model_provider")
         if _toml_get(lines, None, "model_catalog_json") == codex_catalog_path():
             lines = _toml_del(lines, None, "model_catalog_json")
+        lines = _toml_del(lines, "[agents]", "default_subagent_model")
         tmp = cpath + ".ccauth-tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             f.write("\n".join(lines))
         os.replace(tmp, cpath)
     st["active_mode"] = "official"
+    st.pop("direct_station", None)
+    st.pop("direct_model", None)
+    st.pop("direct_url", None)
     codex_state_save(st)
     who = ""
     if name:
@@ -5116,6 +5169,22 @@ def _toml_set(lines, header, key, value):
             lines.insert(a if header else 0, f"{key} = {_toml_quote(value)}")
             return lines
     lines += ["", header, f"{key} = {_toml_quote(value)}"]
+    return lines
+
+
+def _toml_set_raw(lines, header, key, raw_value):
+    """Set key = <raw_value> (unquoted bool/int) in section `header` (None = top level). Returns new lines."""
+    lines = list(lines)
+    secs = _toml_sections(lines)
+    for h, a, b in secs:
+        if h == header:
+            for i in range(a, b):
+                if re.match(r"\s*" + re.escape(key) + r"\s*=", lines[i]):
+                    lines[i] = f"{key} = {raw_value}"
+                    return lines
+            lines.insert(a if header else 0, f"{key} = {raw_value}")
+            return lines
+    lines += ["", header, f"{key} = {raw_value}"]
     return lines
 
 
@@ -6114,6 +6183,8 @@ def codex_enabled_stations(st=None):
     """Ordered list of third-party stations enabled in Codex management."""
     st = st if st is not None else codex_state()
     saved = list(st.get("stations") or [])
+    if st.get("direct_station") and st["direct_station"] not in saved and station_read(st["direct_station"]):
+        saved.insert(0, st["direct_station"])
     for tier in st.get("routes") or []:
         for e in tier:
             if e.get("name") and e["name"] not in saved:
@@ -6182,9 +6253,33 @@ def ccmd_off():
     if st.get("enabled"):
         codex_restore()
     st["enabled"] = False
+    direct_name = st.get("direct_station")
+    if direct_name and codex_route_endpoint(direct_name):
+        base_url, api_key = codex_route_endpoint(direct_name)
+        chosen = st.get("direct_model") or st.get("ccswitch_model") or "gpt-6.1-sol"
+        _codex_write_direct_files(base_url, api_key, chosen, st)
+        st["active_mode"] = "direct"
+        st["direct_url"] = base_url
+        codex_state_save(st)
+        print(tt(f"Codex split routing turned off; restored direct third-party relay {direct_name} ({chosen}).",
+                 f"Codex 分流已关闭，已恢复纯第三方中转直连：{direct_name}（{chosen}）"))
+        return
+    cpath = codex_config_path()
+    has_provider = False
+    if os.path.exists(cpath):
+        try:
+            with open(cpath, encoding="utf-8") as f:
+                lines = f.read().split("\n")
+            mp = _toml_get(lines, None, "model_provider")
+            if mp:
+                burl = (_toml_get(lines, f"[model_providers.{mp}]", "base_url") or "").rstrip("/")
+                has_provider = bool(burl and burl != CODEX_ROUTER_URL)
+        except OSError:
+            pass
+    st["active_mode"] = "direct" if has_provider else "official"
     codex_state_save(st)
-    print(tt("Codex routing turned off; the config is back to what CC Switch wrote.",
-             "Codex 分流已关闭，配置恢复为 CC Switch 写入的原样"))
+    print(tt("Codex routing turned off; the config is back to direct mode.",
+             "Codex 分流已关闭，配置已恢复为直连模式"))
 
 
 def ccmd_set(key, value):
@@ -6233,8 +6328,23 @@ def ccmd_routes(spec):
 
 def ccmd_status(header=True):
     st = codex_state()
+    mode = "routing" if st.get("enabled") else (st.get("active_mode") or "official")
     if header:
-        print(tt("Codex routing: ", "Codex 分流 ") + (tt("on", "开启") if st.get("enabled") else tt("off", "关闭")))
+        if mode == "routing":
+            print(tt("Codex mode: split routing (127.0.0.1:18766)", "Codex 运行模式：开启多站分流 (127.0.0.1:18766)"))
+        elif mode == "direct":
+            ds = st.get("direct_station") or st.get("upstream") or "custom"
+            dm = st.get("direct_model") or st.get("ccswitch_model") or "?"
+            print(tt(f"Codex mode: pure third-party direct relay ({ds}, model={dm}, routing OFF)",
+                     f"Codex 运行模式：纯第三方中转直连（不开分流）：{ds}，模型：{dm}"))
+        else:
+            print(tt("Codex mode: official OpenAI OAuth direct (routing OFF)",
+                     "Codex 运行模式：官方 OpenAI 账号直连（未开启分流）"))
+    if mode == "direct":
+        print(tt("  Direct station: ", "  直连站点   ") + f"{st.get('direct_station') or '?'} ({st.get('direct_url') or st.get('upstream') or '?'})")
+        print(tt("  Direct model:   ", "  直连模型   ") + str(st.get("direct_model") or st.get("ccswitch_model") or "?"))
+        print(tt("  Local router:   ", "  本地分流   ") + tt("off (direct connection)", "未运行（纯直连模式）"))
+        return
     sub = st["subagent"]
     if sub == "follow":
         sub = tt("follow CC Switch", "跟随 CC Switch") + f"（{st.get('ccswitch_model') or '?'}）"
@@ -6263,8 +6373,11 @@ CODEX_USAGE = {
     "en": """ccauth {version} (codex) - Gemini main agent on a relay, subagents on the CC Switch provider
 
 Usage:
-  ccauth codex on [--main MODEL] [--relay NAME]   turn routing on (backs up ~/.codex/config.toml)
-  ccauth codex off                                restore the config CC Switch wrote
+  ccauth codex use <station> [--model MODEL]      switch directly to a third-party relay (CC Switch style, routing OFF)
+  ccauth codex direct-model <MODEL>               change the active model in pure third-party direct mode
+  ccauth codex use official [account]             switch to official OpenAI OAuth login (routing OFF)
+  ccauth codex on [--main MODEL] [--relay NAME]   turn split routing on (127.0.0.1:18766 failover router)
+  ccauth codex off                                turn split routing off and restore direct mode
   ccauth codex subagent <model|follow>            subagent model (default gpt-6.1-sol; follow = CC Switch's)
   ccauth codex main <model>                       main agent model (default gemini-4-neon-xhigh)
   ccauth codex effort <max|xhigh|high|medium|low|off>  subagent reasoning effort (default max)
@@ -6276,8 +6389,11 @@ Usage:
     "zh": """ccauth {version} (codex) - Codex 主代理走 Gemini 中转站，子代理走 CC Switch 选中的服务商
 
 用法
-  ccauth codex on [--main 模型] [--relay 名字]    开启分流（先备份 ~/.codex/config.toml）
-  ccauth codex off                                关闭分流，恢复 CC Switch 写入的配置
+  ccauth codex use <站点名> [--model 模型]         纯第三方中转直连（类似 CC Switch，不开分流）
+  ccauth codex direct-model <模型>                切换纯中转直连模式下使用的模型
+  ccauth codex use official [账号名]              切回官方 OpenAI 账号直连（关闭分流）
+  ccauth codex on [--main 模型] [--relay 名字]    开启多站分流与故障转移（127.0.0.1:18766）
+  ccauth codex off                                关闭分流，恢复纯直连配置
   ccauth codex subagent <模型|follow>             子代理模型（默认 gpt-6.1-sol，follow 表示跟随 CC Switch）
   ccauth codex main <模型>                        主代理模型（默认 gemini-4-neon-xhigh）
   ccauth codex effort <max|xhigh|high|medium|low|off>  子代理思考强度（默认 max，off 表示交给 Codex）
@@ -6321,7 +6437,119 @@ def ccmd_rm_station(name):
              f"已从 Codex 列表与路由中移除 {name}（仍保留在中转站管理中）"))
 
 
-def ccmd_use_station(name, model=None):
+def _codex_write_direct_files(base_url, api_key, model, st):
+    """Write ~/.codex/auth.json + ~/.codex/config.toml directly for pure third-party relay (CC Switch style, no local router)."""
+    codex_dir = os.path.dirname(codex_config_path())
+    os.makedirs(codex_dir, exist_ok=True)
+    _write_private(codex_auth_path(), json.dumps({"OPENAI_API_KEY": api_key}, indent=2, ensure_ascii=False) + "\n")
+
+    cpath = codex_config_path()
+    if os.path.exists(cpath):
+        with open(cpath, encoding="utf-8") as f:
+            lines = f.read().split("\n")
+    else:
+        lines = []
+
+    lines = _toml_set(lines, None, "model_provider", "custom")
+    lines = _toml_set(lines, None, "model", model)
+    if _toml_get(lines, None, "model_catalog_json") == codex_catalog_path():
+        if st.get("orig_catalog"):
+            lines = _toml_set(lines, None, "model_catalog_json", st["orig_catalog"])
+        else:
+            lines = _toml_del(lines, None, "model_catalog_json")
+    lines = _toml_del(lines, "[agents]", "default_subagent_model")
+
+    header = "[model_providers.custom]"
+    lines = _toml_set(lines, header, "name", "custom")
+    lines = _toml_set(lines, header, "wire_api", "responses")
+    lines = _toml_set_raw(lines, header, "requires_openai_auth", "true")
+    lines = _toml_set(lines, header, "base_url", base_url)
+    lines = _toml_set_raw(lines, header, "supports_websockets", "false")
+    lines = _toml_del(lines, header, "experimental_bearer_token")
+
+    tmp = cpath + ".ccauth-tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+    os.replace(tmp, cpath)
+
+
+def ccmd_use_direct(name, model=None):
+    """Switch Codex directly to a pure third-party relay station without enabling local split routing (CC Switch style)."""
+    ep = codex_route_endpoint(name)
+    if not ep:
+        agy_die(f"Station {name} does not exist or has no API key.", f"站点 {name} 不存在或未配置 API Key")
+    base_url, api_key = ep
+    probed = station_probed_models(name, available=True)
+    gpt_probed = [m for m in probed if not m.lower().startswith("gemini")]
+    chosen = (model or "").strip()
+    if not chosen:
+        for pref in ("gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6-astra"):
+            if pref in gpt_probed:
+                chosen = pref
+                break
+        if not chosen:
+            chosen = (gpt_probed or probed or ["gpt-6.1-sol"])[0]
+
+    st = codex_state()
+    if st.get("enabled") or codex_router_alive():
+        codex_install(False)
+    codex_backup_official_auth()
+
+    _codex_write_direct_files(base_url, api_key, chosen, st)
+
+    cur = codex_enabled_stations(st)
+    if name not in cur:
+        cur.append(name)
+    st["stations"] = cur
+    st["enabled"] = False
+    st["active_mode"] = "direct"
+    st["direct_station"] = name
+    st["direct_model"] = chosen
+    st["direct_url"] = base_url
+    st["upstream"] = base_url
+    st["ccswitch_model"] = chosen
+    st["had_no_model_provider"] = False
+    st.pop("saved_thirdparty_provider", None)
+    codex_state_save(st)
+
+    print(tt(f"Switched Codex to pure third-party direct relay (routing OFF): {name} ({base_url}), model={chosen}.",
+             f"Codex 已切换为纯第三方中转直连（不开分流）：{name}（{base_url}），模型：{chosen}"))
+    print(tt("  Start a new Codex session (or restart the app) for it to take effect.",
+             "  新开 Codex 会话（或重启 Codex 应用）后生效"))
+
+
+def ccmd_direct_model(model):
+    """Change the active model when Codex is in pure third-party direct relay mode."""
+    model = (model or "").strip()
+    if not model:
+        agy_die("Model name is empty.", "模型名为空")
+    st = codex_state()
+    if st.get("enabled") or st.get("active_mode") != "direct" or not st.get("direct_station"):
+        agy_die("Codex is not currently in pure third-party direct mode.",
+                "Codex 当前不处于纯第三方中转直连模式，请先直连切换到目标站点")
+    ep = codex_route_endpoint(st["direct_station"])
+    if ep:
+        _codex_write_direct_files(ep[0], ep[1], model, st)
+    else:
+        cpath = codex_config_path()
+        if os.path.exists(cpath):
+            with open(cpath, encoding="utf-8") as f:
+                lines = f.read().split("\n")
+            lines = _toml_set(lines, None, "model", model)
+            tmp = cpath + ".ccauth-tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write("\n".join(lines))
+            os.replace(tmp, cpath)
+    st["direct_model"] = model
+    st["ccswitch_model"] = model
+    codex_state_save(st)
+    print(tt(f"Direct relay model updated to {model} on {st['direct_station']}.",
+             f"纯中转直连模型已更新为 {model}（站点：{st['direct_station']}），新开 Codex 会话生效"))
+
+
+def ccmd_use_station(name, model=None, routing=False):
+    if not routing:
+        return ccmd_use_direct(name, model=model)
     info = station_read(name)
     if not info or not info.get("key"):
         agy_die(f"Station {name} does not exist or has no API key.", f"站点 {name} 不存在或未配置 API Key")
@@ -6346,7 +6574,6 @@ def ccmd_use_station(name, model=None):
         st["relay"] = name
     else:
         st["subagent"] = chosen
-        # Put this station at the top of routes so Codex sends GPT requests straight to it.
         other_tiers = [[e for e in tier if not (e.get("name") == name and e.get("model") == chosen)]
                        for tier in (st.get("routes") or [])]
         st["routes"] = [[{"name": name, "model": chosen}]] + [t for t in other_tiers if t]
@@ -6517,12 +6744,28 @@ def codex_main(argv):
         ccmd_forget_official(rest[0])
     elif cmd == "use":
         model = _opt(rest, "--model")
+        want_routing = "--routing" in rest
+        rest = [a for a in rest if a != "--routing"]
         if rest and rest[0] == "official":
             ccmd_use_official(rest[1] if len(rest) > 1 else None)
         elif len(rest) == 1:
-            ccmd_use_station(rest[0], model=model)
+            ccmd_use_station(rest[0], model=model, routing=want_routing)
         else:
-            die("needs_arg", cmd="codex use <official [account] | station>")
+            die("needs_arg", cmd="codex use <official [account] | station> [--model MODEL] [--routing]")
+    elif cmd == "direct":
+        model = _opt(rest, "--model")
+        if len(rest) == 1:
+            ccmd_use_direct(rest[0], model=model)
+        else:
+            die("needs_arg", cmd="codex direct <station> [--model MODEL]")
+    elif cmd == "direct-model" and len(rest) == 1:
+        ccmd_direct_model(rest[0])
+    elif cmd == "route-top":
+        model = _opt(rest, "--model")
+        if len(rest) == 1:
+            ccmd_use_station(rest[0], model=model, routing=True)
+        else:
+            die("needs_arg", cmd="codex route-top <station> [--model MODEL]")
     elif cmd == "relay" and len(rest) == 1:
         if not (station_read(rest[0]) or {}).get("key"):
             agy_die(f"Station {rest[0]} has no saved API key.", f"中转站 {rest[0]} 未配置 API Key")
@@ -10662,7 +10905,10 @@ def system_https_proxy():
 
 def gui_codex_officials(cs):
     live = _read_json(codex_auth_path())
-    cur = codex_official_match(live) or cs.get("official_profile")
+    mode = "routing" if cs.get("enabled") else (cs.get("active_mode") or "official")
+    cur = codex_official_match(live)
+    if not cur and mode == "official":
+        cur = cs.get("official_profile")
     out = []
     for n in codex_official_names():
         d = codex_official_read(n) or {}
@@ -10815,6 +11061,9 @@ def gui_state():
         "probe": p_state,
         "codex": {"enabled": bool(cs.get("enabled")),
                   "active_mode": "routing" if cs.get("enabled") else (cs.get("active_mode") or "official"),
+                  "direct_station": cs.get("direct_station"),
+                  "direct_model": cs.get("direct_model"),
+                  "direct_url": cs.get("direct_url"),
                   "officials": gui_codex_officials(cs),
                   "stations": codex_enabled_stations(cs),
                   "main": cs.get("main"), "subagent": cs.get("subagent"),

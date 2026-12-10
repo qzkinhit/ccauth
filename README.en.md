@@ -31,11 +31,11 @@ All third-party relays live in Tab 5 (`1 account = 1 API key`):
 - **Five check-in modes & scheduled daily runs**: supports API-key-only, NewAPI button check-in, login-bonus check-in, headless Chrome browser-shield check-in, and Sub2API check-in via `launchd` (macOS) or Task Scheduler (Windows).
 - **LeetCode Hot 100 coding probes with anti-ban protection**: tests real code generation using concise LeetCode Hot 100 Python tasks instead of synthetic `ping` traffic, enforces a 1 to 2 probes/day anti-ban guard per station, supports multi-select batch probing, and queues clicks on additional stations without graying out the UI while a probe is running.
 
-### 2. Codex Management (Official OAuth + Multi-Tier Failover Routing)
+### 2. Codex Management (Official OAuth + Pure Third-Party Direct Switch + Multi-Tier Failover)
 
 ![Codex Management & Priority Failover Routing](docs/screenshots/codex.png)
 
-- **Official OAuth & local split router (`127.0.0.1:18766`)**: save multiple OpenAI OAuth logins or enable the local router on both macOS and Windows.
+- **Three clean operating modes**: switch between saved OpenAI OAuth logins (`official`), pure third-party relay direct mode (`ccauth codex use <station>` without starting any local proxy, writing `OPENAI_API_KEY` + `[model_providers.custom]` straight into `~/.codex` just like CC Switch while automatically backing up your official OAuth login), or the optional local split router (`127.0.0.1:18766` on both macOS and Windows).
 - **One-click sync of usable stations & models**: `Sync Available` builds clean priority failover tiers (`gpt-6.1-sol`, `gpt-6.2-sol`, `gpt-6-astra`, `gpt-6.2-astra`) from the latest probe results and prunes broken stations from Codex while preserving their keys in Station Management.
 - **Session-sticky load sharing & subagent effort control**: distributes sessions across same-tier stations by session hash (preserving upstream prompt caches), fails over automatically on 429/503, and enforces custom subagent reasoning effort (e.g. `max`).
 

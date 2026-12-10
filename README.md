@@ -31,11 +31,14 @@
 - **五种签到模式与定时巡检**：支持仅 API Key、NewAPI 站内按钮签到、老版登录即签到、无头 Chrome 过盾签到与 Sub2API 签到，可由系统定时任务每天自动完成签到与每日一次巡检。
 - **LeetCode Hot 100 编程题实测与防封号保护**：拒绝容易触发风控的空白 `ping`，改用 Hot 100 经典算法题测试模型真实代码生成能力；内置每日 1 至 2 次防封号频控提示，支持多选勾选批量检测，且单点某站「测模型」时其余站点按钮绝不置灰，可随时继续点击加入检测队列。
 
-### 2. Codex 管理（官方账号 + 多级优先级故障转移路由）
+### 2. Codex 管理（官方账号 + 纯第三方中转直连 + 多级分流路由）
 
 ![Codex 管理与多级故障转移分流](docs/screenshots/codex.png)
 
-- **官方 OAuth 与第三方分流随时切换**：既可保存多个 OpenAI 官方登录态一键切回官方直连，也可开启本地分流服务（`127.0.0.1:18766`，同时支持 macOS 与 Windows）。
+- **三种运行模式无缝切换（官方 / 纯中转直连 / 多站分流）**：
+  - **官方 OpenAI 账号直连**：保存多份 OpenAI OAuth 登录态一键切换，切往第三方时自动备份原官方登录态，切回时自动恢复。
+  - **纯第三方中转站直连（类似 CC Switch，不开分流）**：不启动本地代理，直接按 Codex 标准格式写入 `~/.codex/config.toml` 与 `auth.json`（含 `OPENAI_API_KEY`、`base_url`、`requires_openai_auth = true` 与 `supports_websockets = false`），并支持随时一键更换当前直连模型。
+  - **多站分流与故障转移（按需开启）**：开启本地分流服务（`127.0.0.1:18766`，同时支持 macOS 与 Windows），支持主/子代理拆分模型、会话黏性负载均衡与遇 429/503 自动故障转移。
 - **一键同步可用站点与模型**：点击「一键同步可用站点与模型」，自动从签到栏最新实测记录中提取真实能跑 `gpt-6.1-sol`、`gpt-6.2-sol`、`gpt-6-astra`、`gpt-6.2-astra` 的站点生成多级故障转移路由，并将失效站点从本栏移除（原账号与 Key 仍保留在签到栏）。
 - **会话黏性负载均衡与子代理强度接管**：同一级配置多个站点时按会话 ID 哈希分配（兼顾负载均衡与中转站 Prompt Cache 命中），单站遇 429/503 自动切换同级或下一级候选站；可独立指定派出的子代理模型与 `reasoning.effort` 思考强度（如 `max`）。
 
@@ -193,13 +196,16 @@ ccauth agy cheap agentrouter-main gemini-4-neon      # 工具返回步骤改用�
 ccauth agy writer agentrouter-main gemini-4-neon1    # 标记【写作】的步骤改用写作模型
 ccauth agy hint agentrouter-main on                  # 附加合并工具调用的省费系统提示
 
-# Codex：开启分流、设置主/子代理模型与自定义优先级故障转移路由
+# Codex：纯第三方中转直连（不开分流）、切换直连模型、官方账号与多站分流
 ccauth codex save lab-pro                            # 保存当前 Codex 官方 OAuth 登录态
-ccauth codex on --main gpt-6.1-sol --relay agentrouter-main
+ccauth codex use sub2api-plus --model gpt-6.2-sol    # 纯第三方中转直连（类似 CC Switch，不开分流）
+ccauth codex direct-model gpt-6.2-astra              # 更换纯中转直连模式下的模型
+ccauth codex use official lab-pro                    # 切回指定官方账号（自动恢复官方登录态）
+ccauth codex on --main gpt-6.1-sol --relay agentrouter-main  # 按需开启多站分流与故障转移
 ccauth codex subagent gpt-6.1-sol
 ccauth codex effort max
 ccauth codex route-add sub2api-plus+sub2api-lite gpt-6.1-sol
-ccauth codex use official lab-pro                    # 关闭分流并切回指定官方账号
+ccauth codex off                                     # 关闭分流并恢复纯直连模式
 ```
 
 ### 4. 六角色多模型协作模式
