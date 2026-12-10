@@ -248,6 +248,14 @@ When a relay answers a model with "load limit reached" or an empty stream, the b
 
 When a streamed reply ends without text or a tool call, for example after thinking only, the bridge asks the same relay and model once more and passes on the second reply. Thinking still appears as it arrives. If the second request fails or has no content either, Antigravity gets the first reply unchanged. Each retry is one more billed call. `bridge.log` records these cases as `relay-no-content`, `relay-recovered` and `relay-retry-failed`, and a reply cut off by a dropped connection as `relay-broken`.
 
+## Check model availability
+
+`ccauth probe` sends `ping` to models using the API keys saved for agy relays, `agy site --key` sites, and CC Switch providers. Run `ccauth probe "site name"` to check one site. The macOS app has the same action on the daily check-in page. Providers may charge for these requests.
+
+The command reads `/v1/models`, then falls back to configured models or the site's previous probe if no list is available. GPT and Codex models use Responses first. Gemini models use native `generateContent` first. Both fall back to Chat Completions. Claude uses Messages and other models use Chat Completions. Each request caps output at 8 tokens.
+
+Probes use `curl`, included with macOS. Matching endpoint and key pairs are tested once. Requests to the same host are at least one second apart, with at most three hosts active and a 30-second timeout per request. Exhausted quota stops the affected key. Rate limiting stops the host. An untested row has no model request, and latency refers to the final endpoint attempted. The `probe` field in `ccauth state` reads the results from `~/.ccauth/probe.json` without contacting the model providers.
+
 ## Codex: Gemini main agent, CC Switch subagents
 
 Codex sends the main agent and its subagents to one provider per session, and role files cannot change the provider. `ccauth codex` runs a local router that splits by model name: requests for `gemini-*` go to the Gemini relay saved with `ccauth agy add`, every other model goes to the upstream CC Switch last wrote into `~/.codex/config.toml`, with the request's own Authorization header.

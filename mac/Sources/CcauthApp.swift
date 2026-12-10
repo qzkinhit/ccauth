@@ -12,6 +12,7 @@ struct AppState: Decodable {
     var gemini: Accounts
     var agy: Agy
     var checkin: Checkin
+    var probe: ProbeState?
     var codex: CodexState
     var collab: CollabState?
 }
@@ -95,6 +96,23 @@ struct CheckinRecord: Decodable {
     var error: String?
 }
 
+struct ProbeState: Decodable {
+    var checked_at: String?
+    var results: [ModelProbe]
+}
+
+struct ModelProbe: Decodable, Identifiable {
+    var site: String
+    var model: String?
+    var available: Bool?
+    var endpoint: String?
+    var elapsed_ms: Int?
+    var http_status: Int?
+    var reason: String
+    var checked_at: String
+    var id: [String] { [site, model ?? ""] }
+}
+
 struct CodexState: Decodable {
     var enabled: Bool
     var main: String?
@@ -172,6 +190,7 @@ final class Store: ObservableObject {
     @Published var state: AppState?
     @Published var quota: [String: QuotaItem] = [:]
     @Published var quotaLoading = false
+    @Published var probing = false
     @Published var busy = false
     @Published var output = ""
     @Published var outputOK = true
@@ -224,6 +243,22 @@ final class Store: ObservableObject {
                 showOutput = true
             }
             quotaLoading = false
+        }
+    }
+
+    func probeModels() {
+        guard !probing else { return }
+        probing = true
+        Task {
+            defer { probing = false }
+            let (code, text) = await Runner.exec(["probe"])
+            if code == 0 {
+                await refresh()
+            } else {
+                output = text
+                outputOK = false
+                showOutput = true
+            }
         }
     }
 }
@@ -523,6 +558,41 @@ struct CollabView: View {
 
 // MARK: - Daily check-in
 
+struct ProbeResults: View {
+    let probe: ProbeState?
+
+    var body: some View {
+        if let rows = probe?.results, !rows.isEmpty {
+            Table(rows) {
+                TableColumn("站点", value: \.site)
+                TableColumn("模型") { Text($0.model ?? "（模型列表）") }
+                TableColumn("是否可用") { r in
+                    switch r.available {
+                    case true: Text("可用").foregroundStyle(.green)
+                    case false: Text("不可用").foregroundStyle(.red)
+                    default: Text("未检测").foregroundStyle(.secondary)
+                    }
+                }.width(58)
+                TableColumn("耗时") { r in
+                    Text(r.elapsed_ms.map { "\($0) ms" } ?? "无").monospacedDigit()
+                }.width(min: 55, ideal: 72)
+                TableColumn("原因") { r in
+                    Text(r.reason)
+                        .help([r.reason, r.endpoint, r.http_status.map { "HTTP \($0)" }]
+                            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n"))
+                }
+                TableColumn("检测时间") { r in
+                    Text(shortTime(r.checked_at)).help(r.checked_at)
+                }.width(min: 120, ideal: 132)
+            }
+            .frame(height: min(360, 42 + CGFloat(rows.count) * 24))
+        } else {
+            Text(probe?.checked_at == nil ? "还没有检测记录。" : "没有已保存 key 的站点。")
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
 struct CheckinView: View {
     @EnvironmentObject var store: Store
     let s: AppState
@@ -559,6 +629,13 @@ struct CheckinView: View {
                         .disabled(store.quotaLoading)
                     Button("立即签到") { store.run(["agy", "checkin"]) }.buttonStyle(.borderedProminent)
                 }
+                HStack {
+                    Text("检测会发送真实的 ping 请求，站点可能按次计费。").font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    if store.probing { ProgressView().controlSize(.small) }
+                    Button(store.probing ? "检测中…" : "检测可用模型") { store.probeModels() }
+                        .disabled(store.probing)
+                }
             } header: { Text("每日签到") }
 
             Section {
@@ -591,6 +668,10 @@ struct CheckinView: View {
                     }
                 }
             } header: { Text("签到记录") }
+
+            Section {
+                ProbeResults(probe: s.probe)
+            } header: { Text("模型检测结果") }
 
             Section {
                 Picker("中转站", selection: $lgProvider) {

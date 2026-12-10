@@ -17,10 +17,23 @@ import json
 import os
 import platform
 import re
+import shutil
+import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
+import unicodedata
+import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import datetime
+from pathlib import Path
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 VERSION = "1.6.0"
 NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
@@ -101,7 +114,8 @@ Usage (collaboration mode: Claude decides, Codex sol executes, Gemini neon revie
   ccauth collab <subcommand>     run 'ccauth collab help'
 
 Machine-readable state (used by the macOS app):
-  ccauth state                   print all accounts, relays, check-in and Codex routing as JSON
+  ccauth probe [site]            test live model availability for one site or all saved API keys
+  ccauth state                   print accounts, relays, check-in, model probes and Codex routing as JSON
 
 First run:
   1. ccauth save work            save the account you are logged in as
@@ -190,7 +204,8 @@ Profile directory:  {profiles}""",
   ccauth collab <子命令>         运行 ccauth collab help 查看
 
 机器可读状态（供 macOS 应用读取）
-  ccauth state                   以 JSON 输出全部账号、中转站、签到与 Codex 分流状态
+  ccauth probe [站点名]          实测指定站点的模型可用性，省略名字时检测所有有 key 的站点
+  ccauth state                   以 JSON 输出账号、中转站、签到、模型检测与 Codex 分流状态
 
 首次配置
   1. ccauth save work            保存现在登录的账号
@@ -404,10 +419,15 @@ def cur_email():
 # profiles
 # --------------------------------------------------------------------------
 
+def _legacy_probe_profile():
+    data = _read_json(os.path.join(STORE, "probe.json"))
+    return isinstance(data, dict) and "credentials" in data
+
+
 def prof_path(name):
     if not NAME_RE.match(name):
         die("bad_name", name=name)
-    if name in RESERVED:
+    if name in RESERVED or (name == "probe" and not _legacy_probe_profile()):
         die("reserved", name=name)
     return os.path.join(STORE, name + ".json")
 
@@ -416,7 +436,8 @@ def prof_names():
     if not os.path.isdir(STORE):
         return []
     return sorted(f[:-5] for f in os.listdir(STORE)
-                  if f.endswith(".json") and not f.startswith("claude.json"))
+                  if f.endswith(".json") and not f.startswith("claude.json")
+                  and (f != "probe.json" or _legacy_probe_profile()))
 
 
 def prof_read(name):
@@ -1012,12 +1033,16 @@ def agy_plist():
 
 
 def _write_private(path, text):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".ccauth-tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(text)
-    os.replace(tmp, path)
+    parent = os.path.dirname(path)
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
 
 
 def _read_json(path, default=None):
@@ -3139,8 +3164,48 @@ def _retry_net(fn, label, tries=3, wait=30):
             raise
 
 
+def agy_site_is_key(name):
+    """A site saved with an API key only: its balance is shown, it has no check-in."""
+    return (_read_json(os.path.join(agy_sites_dir(), name + ".json"), {}) or {}).get("mode") == "key"
+
+
+def agy_key_usage(url, key):
+    """Balance of an API key from the gateway's /v1/usage (Sub2API answers it with the key alone)."""
+    base = re.sub(r"/v1/?$", "", url.rstrip("/"))
+    req = urllib.request.Request(base + "/v1/usage", headers={"Authorization": "Bearer " + key,
+                                                              "User-Agent": AGY_UA})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        d = _json_body(r.read()) or {}
+    if d.get("isValid") is False:
+        raise RuntimeError(tt("the key is not valid", "key 已失效"))
+    left = d.get("remaining", d.get("balance"))
+    if left is None:
+        raise RuntimeError(tt("no balance in /v1/usage", "/v1/usage 没有返回余额"))
+    return float(left)
+
+
+def acmd_site_key(name, url, key):
+    if not NAME_RE.match(name):
+        die("bad_name", name=name)
+    if not url.startswith("http"):
+        url = "https://" + url
+    url = re.sub(r"/v1/?$", "", url.rstrip("/"))
+    try:
+        usd = agy_key_usage(url, key)
+    except Exception as e:  # noqa: BLE001
+        agy_die(f"Could not read the balance of this key: {e}", f"读不到这个 key 的余额：{e}")
+    os.makedirs(agy_sites_dir(), exist_ok=True)
+    _write_private(os.path.join(agy_sites_dir(), name + ".json"),
+                   json.dumps({"name": name, "url": url, "key": key, "mode": "key"}, indent=2))
+    st = agy_state()
+    st.setdefault("site_balance", {})[name] = {"usd": usd, "at": time.time()}
+    agy_state_save(st)
+    print(tt(f"Saved key site {name} ({url}, key ...{key[-4:]}). Balance ${usd:,.2f}, no check-in.",
+             f"已保存 key 站点 {name}（{url}，key ...{key[-4:]}），当前余额 ${usd:,.2f}，不参与签到"))
+
+
 def agy_checkin_all(names=None, force_all=False):
-    sites = [n for n in agy_site_names() if not names or n in names]
+    sites = [n for n in agy_site_names() if (not names or n in names) and not agy_site_is_key(n)]
     names = [n for n in (names or agy_provider_names())
              if n in agy_provider_names()
              and (_read_json(os.path.join(agy_provider_dir(), n + ".json"), {}) or {}).get("account")]
@@ -3600,10 +3665,12 @@ def agy_site_balance(name, max_age=AGY_SITE_BALANCE_TTL):
         except (KeyError, ValueError):
             at = now
         return r["balance"], now - at, None
-    if site.get("mode") != "sub2api" and not site.get("access_token"):
+    if site.get("mode") not in ("sub2api", "key") and not site.get("access_token"):
         return None, None, tt("no access token saved", "没有保存访问令牌")
     try:
-        if site.get("mode") == "sub2api":
+        if site.get("mode") == "key":
+            usd = agy_key_usage(site["url"], site["key"])
+        elif site.get("mode") == "sub2api":
             usd = float(agy_sub2api_status(name)["balance"])
         else:
             req = urllib.request.Request(site["url"].rstrip("/") + "/api/user/self",
@@ -3630,7 +3697,9 @@ def agy_site_balance_lines():
             out.append(f"  {n:<12} " + tt("query failed: ", "查询失败 ") + err)
             continue
         ago = "" if not age else tt(f"  ({int(age // 60)} min ago)", f"  （{int(age // 60)} 分钟前）")
-        out.append(f"  {n:<12} " + tt("balance", "余额") + f" ${usd:,.2f}{ago}")
+        key = (_read_json(os.path.join(agy_sites_dir(), n + ".json"), {}) or {}).get("key") or ""
+        tail = f"  key ...{key[-4:]}" if len(key) > 8 else ""
+        out.append(f"  {n:<12} " + tt("balance", "余额") + f" ${usd:,.2f}{tail}{ago}")
     return out
 
 
@@ -3796,6 +3865,8 @@ Usage:
   ccauth agy site <name> <url> --browser
                                     add a NewAPI site behind a browser check: log in once in the Chrome
                                     window that opens (LinuxDO works), check-ins then run headless
+  ccauth agy site <name> <url> --key <key>
+                                    save an API key whose balance is read from /v1/usage (no check-in)
   ccauth agy writer <name> <model|off>
                                     steps the model marks as writing run on this model
   ccauth agy fallback <name> <other|off>
@@ -3834,6 +3905,8 @@ Restart agy and the desktop app after switching.""",
   ccauth agy site <名字> <地址> --browser
                                     添加有浏览器校验的 NewAPI 站点，在弹出的 Chrome 窗口登录一次
                                     （可用 LinuxDO），之后在后台无界面签到
+  ccauth agy site <名字> <地址> --key 密钥
+                                    保存一个 API key，余额从 /v1/usage 读取，不参与签到
   ccauth agy writer <名字> <模型|off>
                                     模型标记为写作的步骤改用这个模型
   ccauth agy fallback <名字> <备用名字|off>
@@ -3906,6 +3979,12 @@ def agy_main(argv):
         if len(rest) != 2:
             die("needs_arg", cmd="agy login <name> <username>")
         acmd_login(rest[0], rest[1])
+    elif cmd == "site" and "--key" in rest:
+        key = _opt(rest, "--key")
+        args = [a for i, a in enumerate(rest) if a != "--key" and (i == 0 or rest[i - 1] != "--key")]
+        if len(args) != 2 or not key:
+            die("needs_arg", cmd="agy site <name> <url> --key <key>")
+        acmd_site_key(args[0], args[1], key)
     elif cmd == "site" and "--browser" in rest and "--user" in rest:
         args = [a for a in rest if a != "--browser"]
         user, token = _opt(args, "--user"), _opt(args, "--token")
@@ -4124,10 +4203,13 @@ def codex_write_catalog(st):
     order = {fam: i for i, fam in enumerate(AGY_MODEL_PREFERENCE)}
     gem = sorted([m for m in prov.get("models") or [] if m.lower().startswith("gemini")],
                  key=lambda m: order.get(_family(m), 99))
-    if st["main"] not in gem:
+    main_gem = st["main"].lower().startswith("gemini")
+    if main_gem and st["main"] not in gem:
         gem.insert(0, st["main"])
+    route_models = [e["model"] for t in st.get("routes") or [] for e in t]
     subs = []
-    for m in [st["subagent"] if st["subagent"] != "follow" else None, st.get("ccswitch_model")] + \
+    for m in [None if main_gem else st["main"]] + route_models + \
+             [st["subagent"] if st["subagent"] != "follow" else None, st.get("ccswitch_model")] + \
              [e["slug"] for e in orig + ccs]:
         if m and m not in subs and m not in gem:
             subs.append(m)
@@ -4146,7 +4228,8 @@ def codex_write_catalog(st):
             e.pop("upgrade", None)
         elif slug not in known:
             e["display_name"] = slug
-            e["description"] = tt("Subagent model on the CC Switch provider", "子代理模型，经 CC Switch 选中的服务商")
+            e["description"] = tt("Through the ccauth routes", "经 ccauth 路由") if st.get("routes") else \
+                tt("Subagent model on the CC Switch provider", "子代理模型，经 CC Switch 选中的服务商")
         out.append(e)
     path = codex_catalog_path()
     data = json.dumps({"models": out}, ensure_ascii=False, indent=1)
@@ -4285,7 +4368,138 @@ def codex_user_text(body):
 
 
 CODEX_ALIASES = {}
+# The same model tier under another version number. Providers serve different ones (AnyRouter and
+# Xingchi serve gpt-6.1-sol, Qiandao serves gpt-6.2-sol, AgentRouter has switched between the two),
+# so a refused model is retried as its sibling.
+CODEX_MODEL_SIBLINGS = {"gpt-6.1-sol": ("gpt-6.2-sol",), "gpt-6.2-sol": ("gpt-6.1-sol",),
+                        "gpt-6-astra": ("gpt-6.2-astra",), "gpt-6.2-astra": ("gpt-6-astra",)}
 CODEX_UNSUPPORTED_SECONDS = 1800
+# How long a route (key and model) is skipped after it fails, in seconds, by HTTP status. 429 is a
+# rate limit, 401, 402 and 403 a refused, empty or banned key, 404 a model the site does not serve,
+# 503 a busy site or one with no channel for the model (Qiandao answers a busy moment with 503, so
+# the wait is short). "other" covers the rest and connection failures.
+CODEX_ROUTE_COOL = {429: 60, 401: 1800, 402: 1800, 403: 1800, 404: 1800, 503: 60, "other": 120}
+# A busy site (concurrency limit, rate limit, temporarily unavailable) is skipped only briefly, and when
+# the whole first tier is busy the router waits once before it moves down to a weaker model.
+CODEX_ROUTE_BUSY_COOL = 20
+CODEX_ROUTE_WAIT = 5
+# The wait above happens only when the busy replies of the first tier came back within this many seconds
+# (a site that queued the request for a long time before refusing it has already made Codex wait).
+CODEX_ROUTE_WAIT_IF_FAST = 10
+# Qiandao queues a request for about 45 s when the account is at its concurrency limit. Without any event
+# within this many seconds the router gives up on that key and tries the next route. Once the first
+# event has arrived the request holds a slot, and the normal long timeout applies again.
+CODEX_PEEK_FIRST_EVENT = 20
+# Requests of this router per key before the other keys of the tier go first (Qiandao allows 2 per account).
+CODEX_ROUTE_SLOTS = 2
+CODEX_BUSY_WORDS = (b"concurrency", b"too many", b"temporarily unavailable", b"rate limit", b"retry later",
+                    b"overloaded", b"\xe5\xb9\xb6\xe5\x8f\x91")   # the last one is 并发 in UTF-8
+
+
+def codex_busy(raw):
+    low = (raw or b"").lower()
+    return any(w in low for w in CODEX_BUSY_WORDS)
+
+
+def codex_peek_stream(r, first_event=None, limit=1 << 20):
+    """Read an event stream up to its first event after response.created, in_progress or queued.
+    Returns (bytes read, error text or None). An error event, a failed response or a stream that ends
+    first counts as an error, so the router can still try another route before Codex sees anything.
+    With first_event set, a stream that sends no data line within that many seconds counts as busy."""
+    import socket
+    sock = getattr(getattr(getattr(r, "fp", None), "raw", None), "_sock", None)
+    old = sock.gettimeout() if sock is not None else None
+    if sock is not None and first_event:
+        sock.settimeout(first_event)
+    head = b""
+    try:
+        return _codex_peek_lines(r, head, limit, sock, old, first_event)
+    except socket.timeout:
+        return head, f"no event within {first_event} s, site queue full, retry later"
+    finally:
+        if sock is not None and first_event:
+            try:
+                sock.settimeout(old)
+            except OSError:
+                pass
+
+
+def _codex_peek_lines(r, head, limit, sock, old, first_event):
+    seen = False
+    while len(head) < limit:
+        ln = r.readline()
+        if not ln:
+            return head, "stream ended before any output" + (": " + head[-200:].decode("utf-8", "replace")
+                                                             if head.strip() else "")
+        head += ln
+        s = ln.strip()
+        if not s.startswith(b"data:"):
+            continue
+        if not seen and sock is not None and first_event:
+            seen = True
+            sock.settimeout(old)   # the request holds a slot now, so no short timeout from here on
+        try:
+            ev = json.loads(s[5:].strip() or b"{}")
+        except ValueError:
+            continue
+        t = ev.get("type") or ""
+        if t in ("response.created", "response.in_progress", "response.queued"):
+            continue
+        if t in ("error", "response.failed"):
+            err = (ev.get("response") or {}).get("error") or ev.get("error") or ev
+            return head, json.dumps(err, ensure_ascii=False)[:300]
+        return head, None
+    return head, None
+
+
+class _Replay:
+    """A reply whose first bytes were read ahead. They are handed back once, then the rest follows."""
+    def __init__(self, head, r):
+        self.head, self.r = head, r
+        self.status = self.code = 200
+        self.headers = r.headers
+
+    def read1(self, n=65536):
+        if self.head:
+            out, self.head = self.head, b""
+            return out
+        return self.r.read1(n) if hasattr(self.r, "read1") else self.r.read(n)
+
+    read = read1
+
+
+def codex_route_endpoint(name):
+    """(base URL ending in /v1, key) of a saved key site or relay, or None."""
+    for path in (os.path.join(agy_sites_dir(), name + ".json"), os.path.join(agy_provider_dir(), name + ".json")):
+        d = _read_json(path, {}) or {}
+        if d.get("url") and d.get("key"):
+            base = d["url"].rstrip("/")
+            return (base if base.endswith("/v1") else base + "/v1"), d["key"]
+    return None
+
+
+def codex_parse_routes(spec):
+    """'a+b:m1,c:m2' gives [[{name a, model m1}, {name b, model m1}], [{name c, model m2}]].
+    Tiers are tried in order. The names joined by + inside one tier share the load."""
+    tiers = []
+    for part in [p.strip() for p in spec.split(",") if p.strip()]:
+        names, _, model = part.rpartition(":")
+        if not names or not model.strip():
+            agy_die(f"Bad route {part!r}. Write name[+name]:model.", f"路由 {part!r} 写法不对，应为 名字[+名字]:模型")
+        tier = []
+        for n in [x.strip() for x in names.split("+") if x.strip()]:
+            if codex_route_endpoint(n) is None:
+                agy_die(f"{n} is not a saved key site or relay.", f"{n} 不是已保存的 key 站点或中转站")
+            tier.append({"name": n, "model": model.strip()})
+        tiers.append(tier)
+    return tiers
+
+
+def codex_routes_lines(tiers):
+    sep = "、" if LANG == "zh" else ", "
+    return [f"{i + 1}. {t[0]['model']} @ {sep.join(e['name'] for e in t)}"
+            + (tt(" (keys split by session)", "（多个 key 按会话分担）") if len(t) > 1 else "")
+            for i, t in enumerate(tiers)]
 CODEX_COOLDOWN_SECONDS = 180
 
 
@@ -4297,6 +4511,9 @@ def codex_router():
     cooled = {}
     unsupported = {}
     effort_cap = {}   # (upstream, model) -> (strongest effort it accepted, until)
+    route_cool = {}   # (route name, model) -> time until which to_routes tries it only as a last resort
+    rr = [0]          # round-robin counter for requests that carry no session id
+    inflight = {}     # route name -> replies of this router now streaming through that key
 
     def log(*a):
         with lock:
@@ -4442,6 +4659,8 @@ def codex_router():
             try:
                 if model.lower().startswith("gemini"):
                     self.to_relay(st, j, hdr, rec)
+                elif st.get("routes"):
+                    self.to_routes(st, j, body, hdr, rec)
                 else:
                     self.to_upstream(st, j, body, hdr, rec)
             except (BrokenPipeError, ConnectionResetError):
@@ -4465,15 +4684,18 @@ def codex_router():
             alias = CODEX_ALIASES.get(model)
             if alias:
                 model = sub_model(st) if alias == "@subagent" else alias
-            tries = [model] if model else [""]
             sub = sub_model(st)
-            if sub and model and sub != model:
-                if unsupported.get((up, model), 0) > time.time():
-                    tries = [sub]
-                    rec["note"] = tt(f"{model} is not offered by this provider; using {sub}",
-                                     f"当前服务商不支持 {model}，改用 {sub}")
-                else:
-                    tries.append(sub)
+            # The asked model and its sibling first, then the subagent model and its sibling.
+            tries = []
+            for t in ([model, sub] if sub and model and sub != model else [model or ""]):
+                for c in (t,) + CODEX_MODEL_SIBLINGS.get(t, ()):
+                    if c not in tries:
+                        tries.append(c)
+            now = time.time()
+            tries = [m for m in tries if unsupported.get((up, m), 0) <= now] or tries[-1:]
+            if model and tries[0] != model:
+                rec["note"] = tt(f"{model} is not offered by this provider; using {tries[0]}",
+                                 f"当前服务商不支持 {model}，改用 {tries[0]}")
             # Spawned subagents run at the configured effort, whatever the spawning agent asked for.
             # A model picked in Codex itself carries no subagent header and keeps its own effort.
             spawned = (self.headers.get(CODEX_SPAWN_HEADER[0]) or "") == CODEX_SPAWN_HEADER[1]
@@ -4503,7 +4725,10 @@ def codex_router():
                 code = code_of(r)
                 rec["tries"].append([m or "-", code])
                 rec["model"], rec["status"] = m, code
-                if code in (400, 404):
+                # NewAPI relays answer 503 "no available channel for model X" when the group has no channel
+                # for that model (AgentRouter for gpt-6.1-sol in Dec 2026). Such a 503 moves on to the next
+                # model in the same way as a 404.
+                if code in (400, 404, 503):
                     raw = r.read()
                     low = raw.lower()
                     cur = (j.get("reasoning") or {}).get("effort")
@@ -4528,6 +4753,147 @@ def codex_router():
                     rec["error"] = raw[:300].decode("utf-8", "replace")
                     return self.send_raw(code, raw, r.headers.get("Content-Type"))
                 return self.pipe(r, rec)
+
+        def to_routes(self, st, j, body, hdr, rec):
+            """Try the configured routes tier by tier, each with its own key and model. Inside a tier the
+            session id picks the key, so one conversation keeps one key (and the relay's prompt cache)
+            while different sessions and subagents spread over the keys. A key that already carries
+            CODEX_ROUTE_SLOTS of this router's requests goes after the others. A failed route is skipped
+            for a while (CODEX_ROUTE_COOL, or CODEX_ROUTE_BUSY_COOL when the site was only busy). When every
+            route of the first tier is busy, the router waits CODEX_ROUTE_WAIT seconds and tries that tier
+            once more before it moves down, so the preferred model is not given up at the first busy reply."""
+            rec["route"] = "routes"
+            path = self.path[3:] if self.path.startswith("/v1") else self.path
+            sticky = str((j.get("prompt_cache_key") if j else None) or self.headers.get("session-id")
+                         or self.headers.get("thread-id") or "")
+            tiers = []
+            for tier in st["routes"]:
+                tier = [dict(e, ep=codex_route_endpoint(e["name"])) for e in tier]
+                tier = [e for e in tier if e["ep"]]
+                if not tier:
+                    continue
+                if sticky:
+                    k = int(hashlib.md5(sticky.encode()).hexdigest(), 16) % len(tier)
+                else:
+                    with lock:
+                        rr[0] += 1
+                        k = rr[0] % len(tier)
+                tier = tier[k:] + tier[:k]
+                with lock:
+                    tier.sort(key=lambda e: inflight.get(e["name"], 0) >= CODEX_ROUTE_SLOTS)
+                tiers.append(tier)
+            if not tiers:
+                rec["status"] = 502
+                return self.send_json(502, {"error": {"message": "ccauth codex: no usable route"}})
+            now = time.time()
+            plan = [[e for e in t if max(route_cool.get((e["name"], e["model"]), 0),
+                                         route_cool.get((e["name"], "*"), 0)) <= now] for t in tiers]
+            if not any(plan):
+                plan = tiers   # everything is cooling down, so try all of it anyway
+            asked = (j.get("model") or "") if j else ""
+            rewrite = bool(j) and self.command == "POST" and "model" in j
+            spawned = (self.headers.get(CODEX_SPAWN_HEADER[0]) or "") == CODEX_SPAWN_HEADER[1]
+            want = codex_effort(st) if (spawned and rewrite and "/responses" in path and
+                                        not any(b in asked.lower() for b in CODEX_BACKGROUND)) else None
+            if want:
+                rec["effort_asked"] = (j.get("reasoning") or {}).get("effort")
+            base_hdr = {k: v for k, v in hdr.items() if k.lower() != "authorization"}
+            last, ti, waited = None, 0, False
+            def account_full(e):
+                return route_cool.get((e["name"], "*"), 0) > time.time()
+
+            while ti < len(plan):
+                tried, busy_n, t0 = 0, 0, time.time()
+                for k, e in enumerate(plan[ti]):
+                    rest = plan[ti][k + 1:] + [x for t in plan[ti + 1:] for x in t]
+                    if account_full(e) and not (ti == 0 and waited) and any(not account_full(x) for x in rest):
+                        continue   # this account refused for concurrency earlier in this request
+                    fail = self.route_once(e, path, j, body, base_hdr, want, rewrite, rec)
+                    if fail is None:
+                        return
+                    last = fail
+                    tried += 1
+                    busy_n += 1 if fail[3] else 0
+                all_busy = tried > 0 and busy_n == tried
+                if ti == 0 and all_busy and not waited and time.time() - t0 <= CODEX_ROUTE_WAIT_IF_FAST:
+                    waited = True
+                    log("route", "first tier busy, waiting", CODEX_ROUTE_WAIT, "s")
+                    time.sleep(CODEX_ROUTE_WAIT)
+                    continue
+                ti += 1
+            code, raw, ctype, _busy = last
+            rec["status"] = code
+            rec["error"] = raw[:300].decode("utf-8", "replace")
+            return self.send_raw(code, raw, ctype)
+
+        def route_once(self, e, path, j, body, base_hdr, want, rewrite, rec):
+            """One route, with effort steps when the site refuses the effort. None when the reply went
+            to Codex, else (status, body, content type, busy) for the caller to try the next route."""
+            url, key = e["ep"]
+            m, tag = e["model"], f"{e['name']}:{e['model']}"
+            while True:
+                if rewrite:
+                    j["model"] = m
+                    if want:
+                        eff = want
+                        cap = effort_cap.get((e["name"], m))
+                        if cap and cap[1] > time.time() and CODEX_EFFORTS.index(cap[0]) > CODEX_EFFORTS.index(eff):
+                            eff = cap[0]
+                        j["reasoning"] = dict(j.get("reasoning") or {}, effort=eff)
+                        rec["effort"] = eff
+                    body = json.dumps(j).encode()
+                r, raw, ctype = None, b"", None
+                try:
+                    r = self.open(proxied, url + path, body, dict(base_hdr, Authorization="Bearer " + key))
+                    code = code_of(r)
+                except Exception as ex:  # noqa: BLE001  DNS failure, refused connection, timeout
+                    code, raw = None, repr(ex)[:300].encode()
+                rec["tries"].append([tag, code or "net"])
+                rec["model"], rec["status"] = m, code
+                if code == 200:
+                    ctype = r.headers.get("Content-Type")
+                    head, err = (codex_peek_stream(r, CODEX_PEEK_FIRST_EVENT) if "event-stream" in (ctype or "")
+                                 else (b"", None))
+                    if err is None:
+                        log("route", self.command, rec["path"], tag, code)
+                        with lock:
+                            inflight[e["name"]] = inflight.get(e["name"], 0) + 1
+                        try:
+                            self.pipe(_Replay(head, r), rec)
+                        finally:
+                            with lock:
+                                inflight[e["name"]] -= 1
+                        return None
+                    # The site accepted the request and then sent an error as the first event (Qiandao's
+                    # concurrency limit arrives this way). Nothing has reached Codex yet, so move on.
+                    r.close()
+                    raw = err.encode()
+                    code = 429 if codex_busy(raw) else 502
+                    rec["tries"][-1][1] = f"200>{code}"
+                    log("route", tag, "stream error", "after response.created" if b"response.created" in head
+                        else "before any event", err[:120])
+                elif r is not None:
+                    ctype = r.headers.get("Content-Type")
+                    raw = r.read()
+                low = raw.lower()
+                cur = (j.get("reasoning") or {}).get("effort") if j else None
+                if want and code == 400 and b"effort" in low and cur in CODEX_EFFORTS[:-1]:
+                    nxt = CODEX_EFFORTS[CODEX_EFFORTS.index(cur) + 1]
+                    effort_cap[(e["name"], m)] = (nxt, time.time() + CODEX_UNSUPPORTED_SECONDS)
+                    log("route", tag, "effort", cur, "refused -> retry with", nxt)
+                    want = nxt
+                    continue
+                busy = code == 429 or codex_busy(raw)
+                cool = CODEX_ROUTE_BUSY_COOL if busy else (0 if code == 400 else
+                                                           CODEX_ROUTE_COOL.get(code, CODEX_ROUTE_COOL["other"]))
+                if cool:   # a 400 is about this request, not about the key or the model
+                    route_cool[(e["name"], m)] = time.time() + cool
+                if busy and (b"concurrency" in low or "\u5e76\u53d1".encode() in raw):
+                    # The concurrency limit belongs to the account, so its other models are full as well.
+                    route_cool[(e["name"], "*")] = time.time() + CODEX_ROUTE_BUSY_COOL
+                rec["note"] = f"{tag} {code or 'net'}: " + raw[:160].decode("utf-8", "replace")
+                log("route", tag, code or "net", "busy" if busy else "failed")
+                return (code or 502, raw, ctype, busy)
 
         def to_relay(self, st, j, hdr, rec):
             prov = _read_json(os.path.join(agy_provider_dir(), st["relay"] + ".json"))
@@ -4747,8 +5113,11 @@ def ccmd_on(main_model=None, relay=None):
             break
         time.sleep(0.25)
     st = codex_state()
-    print(tt("Codex: main agent on the Gemini relay, subagents on the CC Switch provider.",
-             "Codex 已开启分流：主代理走 Gemini 中转站，子代理走 CC Switch 选中的服务商"))
+    if st.get("routes"):
+        print(tt("Codex routing is on. GPT requests follow the routes below.", "Codex 已开启分流，GPT 请求按下方路由发送"))
+    else:
+        print(tt("Codex: main agent on the Gemini relay, subagents on the CC Switch provider.",
+                 "Codex 已开启分流：主代理走 Gemini 中转站，子代理走 CC Switch 选中的服务商"))
     ccmd_status(header=False)
     print(tt("  Start a new Codex session (or restart the app) for it to take effect.",
              "  新开 Codex 会话（或重启 Codex 应用）后生效"))
@@ -4789,6 +5158,25 @@ def ccmd_set(key, value):
     print(tt("  Applies to new Codex sessions.", "  对新开的 Codex 会话生效"))
 
 
+def ccmd_routes(spec):
+    st = codex_state()
+    if spec.strip().lower() == "off":
+        st.pop("routes", None)
+        print(tt("Routes removed. GPT requests go to the CC Switch provider again.",
+                 "已取消路由，GPT 请求恢复为发往 CC Switch 选中的服务商"))
+    else:
+        st["routes"] = codex_parse_routes(spec)
+        print(tt("Routes (tried in this order, a failed one is skipped for a while):",
+                 "路由（按顺序尝试，失败的会暂时跳过）"))
+        for line in codex_routes_lines(st["routes"]):
+            print("  " + line)
+    codex_state_save(st)
+    if st.get("enabled"):
+        codex_sync(quiet=True)
+    else:
+        print(tt("  Routing is off. Turn it on with ccauth codex on", "  分流当前关闭，用 ccauth codex on 开启"))
+
+
 def ccmd_status(header=True):
     st = codex_state()
     if header:
@@ -4796,9 +5184,18 @@ def ccmd_status(header=True):
     sub = st["subagent"]
     if sub == "follow":
         sub = tt("follow CC Switch", "跟随 CC Switch") + f"（{st.get('ccswitch_model') or '?'}）"
-    print(tt("  Main agent:  ", "  主代理   ") + f"{st['main']} @ {st['relay']}"
-          + tt(" (fallback ", "（冷却时改用 ") + ", ".join(st.get("fallback_models") or []) + tt(")", "）"))
-    print(tt("  Subagents:   ", "  子代理   ") + f"{sub} @ " + (st.get("upstream") or "?"))
+    gpt_dest = tt("the routes below", "下方路由") if st.get("routes") else (st.get("upstream") or "?")
+    if st["main"].lower().startswith("gemini"):
+        print(tt("  Main agent:  ", "  主代理   ") + f"{st['main']} @ {st['relay']}"
+              + tt(" (fallback ", "（冷却时改用 ") + ", ".join(st.get("fallback_models") or []) + tt(")", "）"))
+    else:
+        print(tt("  Main agent:  ", "  主代理   ") + f"{st['main']} @ {gpt_dest}")
+    print(tt("  Subagents:   ", "  子代理   ") + f"{sub} @ {gpt_dest}")
+    if st.get("routes"):
+        print(tt("  Routes (GPT requests use these models, whatever model was asked):",
+                 "  路由（GPT 请求一律按此顺序换用对应模型，不看请求里的模型名）"))
+        for line in codex_routes_lines(st["routes"]):
+            print("    " + line)
     eff = codex_effort(st)
     print(tt("  Subagent effort: ", "  子代理强度 ") + (
         tt(f"{eff} (every spawned subagent; models picked in Codex keep their own effort)",
@@ -4817,6 +5214,9 @@ Usage:
   ccauth codex subagent <model|follow>            subagent model (default gpt-6.1-sol; follow = CC Switch's)
   ccauth codex main <model>                       main agent model (default gemini-4-neon-xhigh)
   ccauth codex effort <max|xhigh|high|medium|low|off>  subagent reasoning effort (default max)
+  ccauth codex routes <name[+name]:model,...|off>  send GPT requests through these key sites or relays in
+                                                  order. Names joined by + share one tier by session, e.g.
+                                                  site1+site2:gpt-6-astra,relay:gpt-6.1-sol
   ccauth codex status                             show the routing
   ccauth codex log [-n N] [-f] [--json]           requests: model asked and used, route, result, time, tokens""",
     "zh": """ccauth {version} (codex) - Codex 主代理走 Gemini 中转站，子代理走 CC Switch 选中的服务商
@@ -4827,6 +5227,9 @@ Usage:
   ccauth codex subagent <模型|follow>             子代理模型（默认 gpt-6.1-sol，follow 表示跟随 CC Switch）
   ccauth codex main <模型>                        主代理模型（默认 gemini-4-neon-xhigh）
   ccauth codex effort <max|xhigh|high|medium|low|off>  子代理思考强度（默认 max，off 表示交给 Codex）
+  ccauth codex routes <名字[+名字]:模型,...|off>  GPT 请求按顺序走这些 key 站点或中转站，用 + 连接的
+                                                  名字同属一级，按会话分担，例如
+                                                  site1+site2:gpt-6-astra,relay:gpt-6.1-sol
   ccauth codex status                             查看分流状态
   ccauth codex log [-n 条数] [-f] [--json]        请求日志：请求与实际模型、去向、成败、耗时、token，-f 实时跟踪""",
 }
@@ -4846,6 +5249,8 @@ def codex_main(argv):
         ccmd_set("main", rest[0])
     elif cmd in ("effort", "subagent-effort") and len(rest) == 1:
         ccmd_set("subagent_effort", rest[0])
+    elif cmd == "routes" and len(rest) == 1:
+        ccmd_routes(rest[0])
     elif cmd in ("status", "current"):
         ccmd_status()
     elif cmd in ("log", "logs"):
@@ -5022,15 +5427,22 @@ def collab_strip(text):
                   text, flags=re.S).rstrip("\n") + "\n"
 
 
+def collab_writer_labels(st):
+    """The writer attempts as 'model @ provider': the collab routes when set, else the provider's own chain."""
+    if st.get("writer_routes"):
+        return [f"{m} @ {p}" for p, m, _level in collab_routes(st)]
+    pname = collab_provider_name(st) or "?"
+    return [f"{m} @ {pname}" for m in collab_writers(st, agy_provider(pname) if pname in agy_provider_names() else {})]
+
+
 def collab_write_blocks(on):
     st = collab_state()
-    pname = collab_provider_name(st) or "?"
-    writers = collab_writers(st, agy_provider(pname) if pname in agy_provider_names() else {})
+    writers = collab_writer_labels(st)
     zh = LANG == "zh"
     sep = "、" if zh else ", "
     lead = collab_lead(st)
     fill = {"executor": collab_executor(st), "exec_alt": sep.join(collab_executor_alt(st)) or "-",
-            "writer": f"{writers[0]} @ {pname}", "writer_alt": sep.join(writers[1:]) or "-"}
+            "writer": writers[0], "writer_alt": sep.join(writers[1:]) or "-"}
     if lead == "codex":
         fill["lead"] = tt("the Codex main agent", "Codex 主代理")
         fill["exec_channel"] = tt(f"Hand execution to Codex subagents running {fill['executor']}: state the goal, the constraints and the reporting rules when you spawn one, and check what it returns.",
@@ -5094,8 +5506,8 @@ def collab_status():
     print(tt(f"Lead model: {collab_lead(st)}", f"主模型：{collab_lead(st)}"))
     print(tt(f"Executor: {collab_executor(st)} (alternative: {', '.join(collab_executor_alt(st)) or '-'})",
              f"执行代理：{collab_executor(st)}（备选 {'、'.join(collab_executor_alt(st)) or '-'}）"))
-    print(tt(f"Writer: {' > '.join(collab_writers(st, prov))} through {pname or '?'}",
-             f"写作模型：{' > '.join(collab_writers(st, prov))}（中转站 {pname or '?'}，前一个额度不够时换下一个）"))
+    print(tt(f"Writer: {' > '.join(collab_writer_labels(st))}",
+             f"写作模型：{' > '.join(collab_writer_labels(st))}（前一个失败或额度不够时换下一个）"))
     print(tt(f"Writer requests today: {calls}", f"今天已调用写作模型 {calls} 次"))
     reserve = float(st.get("reserve_usd", 30))
     for p in (agy_chain(prov) if prov else []):
@@ -5404,6 +5816,471 @@ review、explain、ideas 都把全部文件放进一次请求发出，返回 Mar
         sys.exit(1)
 
 
+# ---- model availability probes --------------------------------------------
+
+PROBE_TIMEOUT = 30
+PROBE_INTERVAL = 1.0
+PROBE_WORKERS = 3
+PROBE_CHAT = "/v1/chat/completions"
+PROBE_RESPONSES = "/v1/responses"
+PROBE_MESSAGES = "/v1/messages"
+PROBE_MODELS = "/v1/models"
+
+
+def _probe_ids(models):
+    if isinstance(models, dict):
+        models = [(v.get("model") or v.get("id") or k) if isinstance(v, dict) else k
+                  for k, v in models.items()]
+    if not isinstance(models, list):
+        models = [models]
+    ids = []
+    for item in models:
+        if isinstance(item, dict):
+            item = item.get("id") or item.get("model") or item.get("slug") or item.get("name")
+        if isinstance(item, str) and item.strip():
+            ids.append(item.strip())
+    return ids
+
+
+def _probe_codex_config(config):
+    # Only the selected TOML section belongs to this credential.
+    if isinstance(config, str):
+        lines = config.splitlines()
+
+        def get(section, key):
+            value = _toml_get(lines, section, key)
+            return value.split("'", 2)[1] if value and value.startswith("'") else value
+
+        active = get(None, "model_provider")
+        headers = [None] if not active else [f"[model_providers.{q}{active}{q}]" for q in ('', '"', "'")]
+        provider = {k: next((v for h in headers for v in [get(h, k)] if v), None)
+                    for k in ("base_url", "experimental_bearer_token", "env_key")}
+        return provider, [get(None, "model"), get(None, "review_model")]
+    providers = config.get("model_providers")
+    active = providers.get(config.get("model_provider")) if isinstance(providers, dict) else None
+    return active if isinstance(active, dict) else config, [config.get("model"), config.get("review_model")]
+
+
+def _probe_switch_entries(app, cfg):
+    def fields(obj, *names):
+        return next((obj[k] for k in names if isinstance(obj.get(k), str) and obj[k].strip()), None)
+
+    env = cfg.get("env") or {}
+    auth = cfg.get("auth") or {}
+    config = cfg.get("config") or {}
+    if not isinstance(env, dict) or not isinstance(auth, dict) or not isinstance(config, (str, dict)):
+        return
+    catalog = cfg.get("modelCatalog")
+    models = _probe_ids(cfg.get("models")) + (_probe_ids(catalog.get("models")) if isinstance(catalog, dict) else [])
+    models += _probe_ids([cfg.get("model")]) + _probe_ids(cfg.get("modelSettings"))
+    models += _probe_ids([v for k, v in env.items() if k.endswith("_MODEL")])
+    if isinstance(config, dict):
+        models += _probe_ids([config.get("model")])
+    if app == "codex":
+        provider, extra = _probe_codex_config(config)
+        models += _probe_ids(extra)
+        key = fields(provider, "experimental_bearer_token") or fields(env, provider.get("env_key"))
+        base = provider.get("base_url") or fields(cfg, "base_url", "baseURL", "baseUrl")
+        yield base, key or fields(auth, "OPENAI_API_KEY") or fields(env, "OPENAI_API_KEY"), models, app
+    for urls, keys, family in (
+        (("ANTHROPIC_BASE_URL",), ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"), "claude"),
+        (("GOOGLE_GEMINI_BASE_URL", "GEMINI_BASE_URL"), ("GEMINI_API_KEY", "GOOGLE_API_KEY"), "gemini"),
+        (("OPENAI_BASE_URL", "OPENAI_API_BASE"), ("OPENAI_API_KEY",), "codex"),
+    ):
+        key = fields(env, *keys) or fields(auth, *keys)
+        if family == "claude" and key and key in (env.get("ANTHROPIC_AUTH_TOKEN"), auth.get("ANTHROPIC_AUTH_TOKEN")):
+            family = "claude-token"
+        yield fields(env, *urls), key, models, family
+    for obj in (cfg, cfg.get("provider"), cfg.get("options"), config):
+        if isinstance(obj, dict):
+            yield (fields(obj, "base_url", "baseURL", "baseUrl"), fields(obj, "api_key", "apiKey", "key"),
+                   models, app)
+
+
+def _probe_sources():
+    for source, folder, names in (("agy", agy_provider_dir(), agy_provider_names()),
+                                  ("key", agy_sites_dir(), agy_site_names())):
+        for name in names:
+            cfg = _read_json(os.path.join(folder, name + ".json"))
+            if isinstance(cfg, dict) and (source == "agy" or cfg.get("mode") == "key"):
+                models = _probe_ids(cfg.get("models")) + _probe_ids(cfg.get("default"))
+                yield source, name, cfg.get("url"), cfg.get("key"), models, source
+
+    db = Path(HOME, ".cc-switch", "cc-switch.db")
+    if db.is_file():
+        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
+            rows = conn.execute("SELECT app_type, name, settings_config FROM providers ORDER BY app_type, name")
+            for app, name, settings in rows:
+                try:
+                    cfg = json.loads(settings)
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(cfg, dict):
+                    for url, key, models, family in _probe_switch_entries(app, cfg):
+                        yield "ccswitch/" + app, name, url, key, models, family
+
+
+def _probe_root(url):
+    if not isinstance(url, str) or not url.isprintable():
+        return None
+    try:
+        p = urllib.parse.urlsplit(url.strip())
+        if p.scheme not in ("http", "https") or not p.hostname or p.username is not None or p.query or p.fragment:
+            return None
+        host = p.hostname if ":" not in p.hostname else "[" + p.hostname + "]"
+        if p.port and p.port != (443 if p.scheme == "https" else 80):
+            host += ":" + str(p.port)
+    except ValueError:
+        return None
+    path = re.sub(r"/(?:v1|v1beta)$", "", p.path.rstrip("/"))
+    return urllib.parse.urlunsplit((p.scheme, host, path, "", ""))
+
+
+def _probe_key(value):
+    return (isinstance(value, str) and value.isascii() and value.isprintable() and value.strip()
+            and not re.search(r"[\s${}<>]", value)
+            and value.lower() not in ("null", "none", "proxy_managed", "your_api_key", "your-api-key"))
+
+
+def _probe_public(value, keys, limit=256):
+    return (isinstance(value, str) and 0 < len(value) <= limit and value.isprintable()
+            and not any(key in value for key in keys)
+            and not re.search(r"\b(?:sk-[A-Za-z0-9_-]{12,}|AIza[\w-]{30,})", value))
+
+
+def probe_sites():
+    entries = [(source, name, _probe_root(url), key, models, family)
+               for source, name, url, key, models, family in _probe_sources() if _probe_key(key)]
+    keys = {e[3] for e in entries}
+    sites, labels = {}, set()
+    for source, name, root, key, models, family in entries:
+        if not root or any(secret in root for secret in keys):
+            continue
+        if not _probe_public(name, keys):
+            name = "site " + str(len(sites) + 1)
+        if not _probe_public(source, keys):
+            source = "ccswitch"
+        qualified = source + "/" + name
+        identity = (root, key)
+        if identity not in sites:
+            label = name if name not in labels else qualified
+            while label in labels:
+                label += " (2)"
+            labels.add(label)
+            sites[identity] = {"name": label, "root": root, "key": key, "family": family, "claude_bearer": False,
+                               "aliases": set(), "models": []}
+        site = sites[identity]
+        if family == "claude-token":
+            site["claude_bearer"] = True
+        site["aliases"].update([name, qualified, site["name"]])
+        site["models"] = list(dict.fromkeys(site["models"] + [m for m in models if _probe_public(m, keys)]))
+    return list(sites.values()), keys
+
+
+def _probe_routes(model):
+    lower = model.lower()
+    messages = [{"role": "user", "content": "ping"}]
+    if "claude" in lower or re.search(r"\b(opus|sonnet|haiku|fable)\b", lower):
+        yield PROBE_MESSAGES, {"model": model, "messages": messages, "max_tokens": 8}
+        return
+    gpt = "gpt" in lower or "codex" in lower or re.search(r"\bo[1-9]\b", lower)
+    if gpt:
+        yield PROBE_RESPONSES, {
+            "model": model, "instructions": "ping", "store": False, "stream": True, "max_output_tokens": 8,
+            "input": [{"role": "user", "content": [{"type": "input_text", "text": "ping"}]}],
+        }
+    elif "gemini" in lower:
+        name = model[len("models/"):] if model.startswith("models/") else model
+        yield "/v1beta/models/" + urllib.parse.quote(name, safe="") + ":generateContent", {
+            "contents": [{"role": "user", "parts": [{"text": "ping"}]}],
+            "generationConfig": {"maxOutputTokens": 8},
+        }
+    yield PROBE_CHAT, {"model": model, "messages": messages, ("max_completion_tokens" if gpt else "max_tokens"): 8}
+
+
+def _probe_http(site, path, body, cursor=None):
+    # curl enforces a wall-clock deadline even for streams that keep sending keepalives.
+    # Header input goes through stdin so credentials never enter the process arguments.
+    key = site["key"]
+    ua = "codex_cli_rs/0.128.0"
+    headers = ["Authorization: Bearer " + key]
+    if path == PROBE_MESSAGES or (path == PROBE_MODELS and site["family"] in ("claude", "claude-token")):
+        if not site["claude_bearer"]:
+            headers = ["x-api-key: " + key]
+        headers.append("anthropic-version: 2023-06-01")
+        ua = "claude-cli/2.1.0 (external, cli)"
+    elif path.startswith("/v1beta/") or (path == PROBE_MODELS and site["family"] == "gemini"):
+        headers = ["x-goog-api-key: " + key]
+        ua = "GeminiCLI/0.20.0"
+    headers.append("User-Agent: " + ua)
+    args = ["curl", "-q", "--silent", "--globoff", "--max-time", str(PROBE_TIMEOUT),
+            "--max-filesize", "8388608", "--write-out", "\n%{http_code}", "--header", "@-"]
+    if body is not None:
+        headers.append("Content-Type: application/json")
+        args.extend(["--data-binary", json.dumps(body)])
+    query = "?" + urllib.parse.urlencode([cursor]) if cursor else ""
+    args.extend(["--url", site["root"] + path + query])
+    try:
+        proc = subprocess.run(args, input=("\n".join(headers) + "\n").encode(), stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, timeout=PROBE_TIMEOUT + 1)
+    except subprocess.TimeoutExpired:
+        return None, b"", tt("Request timed out", "请求超时")
+    except OSError:
+        return None, b"", tt("Could not start curl", "无法启动 curl")
+    raw, _, status = proc.stdout.rpartition(b"\n")
+    code = int(status) if len(status) == 3 and status.isdigit() and status != b"000" else None
+    errors = {6: tt("DNS lookup failed", "域名解析失败"), 7: tt("Connection failed", "连接失败"),
+              28: tt("Request timed out", "请求超时"), 35: tt("TLS handshake failed", "TLS 握手失败"),
+              60: tt("Invalid TLS certificate", "TLS 证书无效"), 63: tt("Response too large", "响应过大")}
+    error = errors.get(proc.returncode, tt("Transfer failed", "传输失败")) if proc.returncode else ""
+    return code, raw, error
+
+
+def _probe_document(path, raw):
+    try:
+        doc = json.loads(raw)
+        return doc if isinstance(doc, dict) else {}
+    except (ValueError, RecursionError):
+        pass
+    if path == PROBE_RESPONSES:
+        event_name = ""
+        for line in raw.splitlines():
+            if line.startswith(b"event:") or not line:
+                event_name = line[6:].strip().decode("ascii", "ignore")
+                continue
+            if not line.startswith(b"data:"):
+                continue
+            try:
+                event = json.loads(line[5:])
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(event, dict):
+                continue
+            kind = event.get("type") or event_name
+            if kind in ("error", "response.failed") or event.get("error"):
+                return {"error": event}
+            response = event.get("response")
+            if kind in ("response.completed", "response.incomplete") and isinstance(response, dict) and response:
+                return {"object": "response", "status": kind.split(".")[1], **response}
+    return {}
+
+
+def _probe_value(path, doc):
+    if doc.get("error") or doc.get("success") is False:
+        return None
+    if path == PROBE_MODELS:
+        data = doc.get("data", doc.get("models"))
+        return _probe_ids(data) if isinstance(data, list) else None
+    if path == PROBE_RESPONSES:
+        if doc.get("status") == "incomplete":
+            details = doc.get("incomplete_details")
+            return isinstance(details, dict) and details.get("reason") == "max_output_tokens"
+        return (doc.get("status") in (None, "completed") and
+                ((isinstance(doc.get("output"), list) and bool(doc["output"])) or
+                 (isinstance(doc.get("output_text"), str) and bool(doc["output_text"])) or
+                 (doc.get("status") == "completed" and doc.get("object") == "response")))
+    if path == PROBE_MESSAGES:
+        return (doc.get("type") == "message" and isinstance(doc.get("content"), list)
+                and (bool(doc["content"]) or doc.get("stop_reason") == "max_tokens"))
+    if path == PROBE_CHAT:
+        choices = doc.get("choices")
+        return isinstance(choices, list) and any(
+            isinstance(c, dict) and isinstance(c.get("message"), dict)
+            and c.get("finish_reason") not in ("error", "content_filter")
+            and (c["message"].get("content") or c["message"].get("reasoning_content")
+                 or c.get("finish_reason") == "length") for c in choices)
+    candidates = doc.get("candidates")
+    return isinstance(candidates, list) and any(
+        isinstance(c, dict) and (c.get("finishReason") == "MAX_TOKENS" or (
+            c.get("finishReason") in (None, "STOP") and isinstance(c.get("content"), dict)
+            and c["content"].get("parts"))) for c in candidates)
+
+
+def _probe_problem(code, raw, doc, transport_error, path):
+    # Classify upstream text locally. A gateway may echo credentials in any error field.
+    text = (json.dumps(doc, ensure_ascii=False) if doc else raw[:8192].decode("utf-8", "replace")).lower()
+    text = re.sub(r"[_-]", " ", text)
+    if code == 402 or re.search(
+            r"(insufficient|not enough|no remaining|out of|low) (user |api |account )?(quota|balance|credits?|funds)"
+            r"|(quota|balance|credits?|budget).{0,32}(exceed|exhaust|insufficient|too low|deplet|not enough|limit reached)"
+            r"|payment required|billing hard limit|"
+            r"(余额|额度|配额|积分|点数).{0,12}(不足|耗尽|用完|用尽|超限|已满)|欠费", text):
+        return tt("Insufficient quota", "额度不足"), "rate" if code == 429 else "quota"
+    if code == 429 or any(s in text for s in ("rate limit", "too many requests", "resource exhausted",
+                                               "请求过于频繁", "请求频率")):
+        return tt("Rate limited", "请求限流"), "rate"
+    if transport_error:
+        return transport_error, None
+    if code in (401, 403):
+        return (tt("Invalid credentials", "凭据未通过验证") if code == 401 else tt("Access denied", "访问被拒")), None
+    if any(s in text for s in ("no available channel", "无可用渠道", "无可用通道", "model not found",
+                                "model not supported", "model does not exist", "model unavailable")):
+        return tt("Model unavailable on this route", "当前接口没有可用的模型渠道"), None
+    if code == 404:
+        return tt("Model or endpoint not found", "未找到模型或接口"), None
+    if any(s in text for s in ("unsupported parameter", "unknown parameter", "max tokens", "max output tokens",
+                                "max completion tokens", "not supported", "不支持")):
+        return tt("Model or request parameters unsupported", "不支持该模型或请求参数"), None
+    if code and 300 <= code < 400:
+        return tt("Redirect not followed", "未跟随重定向"), None
+    if code and code >= 500:
+        return tt("Upstream service error", "上游服务出错"), None
+    if code and code >= 400:
+        return tt("Request rejected", "请求被拒"), None
+    if path == PROBE_MODELS:
+        return tt("No model list returned", "未取得模型列表"), None
+    return tt("No valid model response", "未收到有效的模型响应"), None
+
+
+def _probe_now():
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+class ProbeOrigin:
+    def __init__(self):
+        self.next_request = 0
+        self.rate_limit = ""
+
+    def request(self, site, path, body=None, cursor=None):
+        delay = self.next_request - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+        started = time.monotonic()
+        code, raw, error = _probe_http(site, path, body, cursor)
+        finished = time.monotonic()
+        self.next_request = finished + PROBE_INTERVAL
+        doc = _probe_document(path, raw)
+        value = _probe_value(path, doc) if not error and code and 200 <= code < 300 else None
+        reason, stop = ("", None) if value else _probe_problem(code, raw, doc, error, path)
+        if path == PROBE_MODELS and value:
+            next_page = None
+            if doc.get("nextPageToken"):
+                next_page = ("pageToken", doc["nextPageToken"])
+            elif doc.get("has_more") is True:
+                next_page = ("after_id", doc.get("last_id") or value[-1])
+            value = value, next_page
+        if stop == "rate":
+            self.rate_limit = tt("Rate limited", "请求限流")
+        return value, {"endpoint": path, "http_status": code, "elapsed_ms": round((finished - started) * 1000),
+                       "reason": reason, "checked_at": _probe_now()}, stop
+
+    def models(self, site, keys):
+        found, seen, cursor = [], set(), None
+        while True:
+            page, info, stop = self.request(site, PROBE_MODELS, cursor=cursor)
+            if not page:
+                return found, info, stop
+            ids, cursor = page
+            found.extend(m for m in ids if _probe_public(m, keys))
+            if not cursor:
+                return found, info, stop
+            if not _probe_public(cursor[1], keys, limit=4096) or cursor in seen:
+                info["reason"] = tt("Invalid catalog cursor", "模型列表的分页标记无效")
+                return found, info, stop
+            seen.add(cursor)
+
+
+def _probe_skipped(site, model, reason):
+    return {"site": site, "model": model, "available": None, "endpoint": None, "http_status": None,
+            "elapsed_ms": None, "reason": reason, "checked_at": _probe_now()}
+
+
+def _probe_group(sites, cached, keys):
+    origin, rows = ProbeOrigin(), []
+    for site in sites:
+        name = site["name"]
+        models = site["models"] or cached.get(name, [])
+        if origin.rate_limit:
+            rows.extend(_probe_skipped(name, m, origin.rate_limit) for m in models or [None])
+            continue
+        live, info, stop = origin.models(site, keys)
+        models = list(dict.fromkeys(live + models)) if info["reason"] else list(dict.fromkeys(live)) or models
+        if not models or stop:
+            if not info["reason"]:
+                info["reason"] = tt("No model IDs to test", "没有可检测的模型")
+            rows.append(dict(info, site=name, model=None, available=None))
+        reason = info["reason"]
+        for model in models:
+            if stop:
+                rows.append(_probe_skipped(name, model, reason))
+                continue
+            for path, body in _probe_routes(model):
+                ok, info, stop = origin.request(site, path, body)
+                if ok or stop:
+                    break
+            reason = info["reason"]
+            rows.append(dict(info, site=name, model=model, available=bool(ok)))
+    return rows
+
+
+def probe_state():
+    data = _read_json(os.path.join(STORE, "probe.json"))
+    return data if isinstance(data, dict) and isinstance(data.get("results"), list) else {"checked_at": None, "results": []}
+
+
+def _probe_table(results):
+    headings = [tt("Site", "站点"), tt("Model", "模型"), tt("Status", "状态"), tt("Endpoint", "接口"),
+                "HTTP", "ms", tt("Reason", "原因"), tt("Checked at", "检测时间")]
+    rows = [headings]
+    for r in results:
+        state = {True: tt("Yes", "可用"), False: tt("No", "不可用"), None: tt("Untested", "未检测")}[r["available"]]
+        endpoint = r["endpoint"] or "-"
+        rows.append([r["site"], r["model"] or tt("(catalog)", "（模型列表）"), state,
+                     "generateContent" if endpoint.startswith("/v1beta/") else endpoint,
+                     str(r["http_status"] or "-"), "-" if r["elapsed_ms"] is None else str(r["elapsed_ms"]),
+                     r["reason"] or "-", r["checked_at"]])
+
+    def width(s):
+        return sum(2 if unicodedata.east_asian_width(c) in "FW" else 1 for c in s if not unicodedata.combining(c))
+
+    widths = [max(map(width, col)) for col in zip(*rows)]
+    for row in rows:
+        print("  ".join(s + " " * (w - width(s)) for s, w in zip(row, widths)).rstrip())
+
+
+def cmd_probe(name=None):
+    os.makedirs(STORE, exist_ok=True, mode=0o700)
+    # The GUI and CLI share this lock so two manual runs cannot double the request rate.
+    with os.fdopen(os.open(os.path.join(STORE, "probe.lock"), os.O_RDWR | os.O_CREAT, 0o600), "r+b") as lock:
+        try:
+            if IS_WIN:
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            agy_die("Another probe is running", "已有模型检测在运行")
+        if _legacy_probe_profile():
+            agy_die("A Claude profile already uses probe.json. Rename it to an unused profile name first.",
+                    "probe.json 已经保存了 Claude 账号，请先将该文件改为未用的账号名")
+        try:
+            sites, keys = probe_sites()
+        except sqlite3.Error:
+            agy_die("Cannot read the CC Switch provider database", "无法读取 CC Switch 服务商数据库")
+        if name is not None:
+            sites = [s for s in sites if any(a.casefold() == name.casefold() for a in s["aliases"])]
+            if not sites:
+                agy_die("No site with a saved API key matches this name", "没有找到该名字对应且已保存 key 的站点")
+        if sites and not shutil.which("curl"):
+            agy_die("Model probes require curl", "模型检测需要 curl")
+        old = probe_state()["results"]
+        cached, groups = {}, {}
+        for r in old:
+            if _probe_public(r.get("model"), keys):
+                cached.setdefault(r["site"], []).append(r["model"])
+        for site in sites:
+            groups.setdefault(urllib.parse.urlsplit(site["root"]).netloc, []).append(site)
+        with ThreadPoolExecutor(max_workers=PROBE_WORKERS) as pool:
+            batches = pool.map(lambda group: _probe_group(group, cached, keys), groups.values())
+            results = sorted((r for batch in batches for r in batch), key=lambda r: (r["site"], r["model"] or ""))
+        names = {s["name"] for s in sites}
+        kept = [r for r in old if r["site"] not in names] if name is not None else []
+        state = {"checked_at": _probe_now(), "results": sorted(kept + results, key=lambda r: (r["site"], r["model"] or ""))}
+        _write_private(os.path.join(STORE, "probe.json"), json.dumps(state, ensure_ascii=False, indent=2))
+    _probe_table(results)
+    if not sites:
+        print(tt("No sites with saved API keys", "没有已保存 key 的站点"))
+
+
 def system_https_proxy():
     """HTTPS proxy from the environment, else from macOS network settings."""
     px = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
@@ -5455,7 +6332,9 @@ def gui_state():
     sites = []
     for n in agy_site_names():
         s = _read_json(os.path.join(agy_sites_dir(), n + ".json"), {}) or {}
-        sites.append({"name": n, "url": s.get("url"), "username": s.get("username"), "user_id": s.get("user_id")})
+        key = s.get("key") or ""
+        sites.append({"name": n, "url": s.get("url"), "username": s.get("username"), "user_id": s.get("user_id"),
+                      "mode": s.get("mode"), "key_tail": key[-4:] if len(key) > 8 else ""})
     cs = codex_state()
     return {
         "version": VERSION,
@@ -5466,11 +6345,12 @@ def gui_state():
                 "officials": gui_officials(),
                 "session_saved": os.path.exists(agy_session_file()), "providers": provs, "sites": sites},
         "checkin": {"records": st.get("checkin") or {}, "scheduled": checkin_scheduled()},
+        "probe": probe_state(),
         "codex": {"enabled": bool(cs.get("enabled")), "main": cs.get("main"), "subagent": cs.get("subagent"),
                   "subagent_effort": codex_effort(cs) or "off",
                   "relay": cs.get("relay"), "upstream": cs.get("upstream"),
                   "ccswitch_model": cs.get("ccswitch_model"), "fallback_models": cs.get("fallback_models"),
-                  "router": codex_router_alive()},
+                  "routes": cs.get("routes") or [], "router": codex_router_alive()},
         "collab": gui_collab(),
     }
 
@@ -5556,6 +6436,15 @@ def main():
         return
     if cmd == "state":
         gui_print_state()
+        return
+    if cmd == "probe":
+        if len(rest) > 1:
+            agy_die("Usage: ccauth probe [site]", "用法：ccauth probe [站点名]")
+        if rest in (["-h"], ["--help"]):
+            print(tt("ccauth probe [site]  Test models using the saved API keys",
+                     "ccauth probe [站点名]  用已保存的 key 检测模型是否可用"))
+        else:
+            cmd_probe(rest[0] if rest else None)
         return
     if cmd == "collab":
         collab_main(rest)

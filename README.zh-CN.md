@@ -248,6 +248,14 @@ ccauth agy checkin --uninstall        # 取消自动签到
 
 流式回复没有正文也没有工具调用就结束时（例如只有思考），本地桥用同一中转站和同一模型再请求一次，把第二次的回复交给 Antigravity，思考内容仍然实时显示。第二次请求失败或仍然没有内容时，Antigravity 收到第一次的原始回复。每次重试多算一次调用。`bridge.log` 把这几种情况记为 `relay-no-content`、`relay-recovered` 和 `relay-retry-failed`，连接中断导致回复被截断时记为 `relay-broken`。
 
+## 检测模型可用性
+
+`ccauth probe` 使用 agy 中转站、`agy site --key` 站点和 CC Switch 服务商已保存的 API key，向各模型发送 `ping`。只检测一个站点时用 `ccauth probe 站点名`，名字含空格时加引号。macOS 应用的“每日签到”页也可以点击“检测可用模型”。这些请求可能计费。
+
+命令先读取 `/v1/models`。取不到列表时使用配置中的模型，再没有则使用该站点上次检测的模型。GPT 和 Codex 先试 Responses，Gemini 先试原生 `generateContent`，这两类请求失败后再试 Chat Completions。Claude 使用 Messages，其他模型使用 Chat Completions。每次请求的输出上限都是 8 个 token。
+
+探测使用 `curl`，macOS 自带。相同地址与 key 只检测一次，同一主机的请求间隔至少 1 秒，最多同时访问 3 个主机，每次请求超时 30 秒。额度不足时停止使用该 key，限流时停止访问该主机。表中的“未检测”表示没有发出模型请求，耗时是最终接口的请求耗时。`ccauth state` 的 `probe` 字段读取 `~/.ccauth/probe.json` 中的结果，刷新界面不会触发模型请求。
+
 ## Codex：主代理用 Gemini，子代理用 CC Switch 的服务商
 
 Codex 同一会话里的主代理和子代理共用一个服务商，角色配置也改不了服务商。`ccauth codex` 在本机启动一个分流服务，按请求里的模型名分发：`gemini-` 开头的请求发往 `ccauth agy add` 保存的 Gemini 中转站，其余模型发往 CC Switch 最近写入 `~/.codex/config.toml` 的服务商，并沿用请求自带的认证头。
