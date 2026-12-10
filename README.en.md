@@ -83,7 +83,7 @@ Share your configured relay stations, failover routes, and 6-role collaboration 
 
 Download prebuilt packages from [GitHub Releases](https://github.com/qzkinhit/ccauth/releases/latest):
 
-- **macOS (macOS 14+, Universal Apple Silicon + Intel)**: download `ccauth-macos-universal.zip`, extract `ccauth.app`, and move it to `/Applications`.
+- **macOS (macOS 14+, Universal Apple Silicon + Intel)**: download `ccauth-macos-universal.zip`, extract `ccauth.app`, and move it to `/Applications`. Includes full-screen adaptive font scaling (`⌘+` / `⌘-` / `⌘0`) and smart menu-bar stashing on window close (`×` or `⌘W`): folds directly into the [CleanQuit](https://github.com/qzkinhit/CleanQuit) menu-bar icon when CleanQuit is installed, or shows a standalone menu-bar icon automatically when CleanQuit is not installed.
 - **Windows (x64 portable)**: download `ccauth-windows-x64.zip`, extract the folder (keeping `ccauth-gui.exe` next to `ccauth.exe`), and run `ccauth-gui.exe`.
 
 ### CLI Install (macOS / Linux, Python 3.8+ standard library only)

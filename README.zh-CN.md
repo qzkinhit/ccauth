@@ -85,8 +85,8 @@
 
 前往 [GitHub Releases](https://github.com/qzkinhit/ccauth/releases/latest) 下载对应系统的编译包：
 
-- **macOS（macOS 14+，Apple Silicon 与 Intel 通用）**：下载 `ccauth-macos-universal.zip`，解压后将 `ccauth.app` 拖入 `/Applications`（应用程序）即可运行。应用内置了 `ccauth` 脚本，若本机已安装 `~/.local/bin/ccauth` 则优先调用本机版本。
-- **Windows（64 位免安装）**：下载 `ccauth-windows-x64.zip`，解压后保持 `ccauth-gui.exe` 与 `ccauth.exe` 在同一文件夹内，双击 `ccauth-gui.exe` 即可打开六栏图形界面。
+- **macOS（macOS 14+，Apple Silicon 与 Intel 通用）**：下载 `ccauth-macos-universal.zip`，解压后将 `ccauth.app` 拖入 `/Applications`（应用程序）即可运行。支持全屏自适应字号与 `⌘+` / `⌘-` / `⌘0` 全局缩放。点击窗口左上角关闭按钮（`×` 或 `⌘W`）时自动后台驻留收纳，若本机已安装 [CleanQuit](https://github.com/qzkinhit/CleanQuit) 则直接合并收纳至 CleanQuit 菜单栏图标内部，不额外占用菜单栏空间，未安装 CleanQuit 时自动在顶部菜单栏显示独立图标。
+- **Windows（64 位免安装）**：下载 `ccauth-windows-x64.zip`，解压后保持 `ccauth-gui.exe` 与 `ccauth.exe` 在同一文件夹内，双击 `ccauth-gui.exe` 即可打开七栏图形界面。
 
 ### 命令行一键安装（macOS / Linux）
 

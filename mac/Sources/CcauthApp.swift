@@ -310,7 +310,7 @@ final class Store: ObservableObject {
     @Published var showOutput = false
     @Published var loadError: String?
     @Published var showExportSheet = false
-    @Published var isWindowFullScreenOrWide = false
+    @Published var isWindowFullScreen = false
     private var queuedForceSites: Set<String> = []
 
     static let defaultFontScale: Double = 1.08
@@ -319,7 +319,7 @@ final class Store: ObservableObject {
         return (saved >= 0.85 && saved <= 1.50) ? saved : 1.08
     }() {
         didSet {
-            let clamped = min(1.40, max(0.90, fontScale))
+            let clamped = min(1.38, max(0.90, fontScale))
             if abs(clamped - fontScale) > 0.0001 {
                 fontScale = clamped
                 return
@@ -337,8 +337,8 @@ final class Store: ObservableObject {
     }
 
     var effectiveUIScale: CGFloat {
-        let boosted = (fullScreenBoost && isWindowFullScreenOrWide) ? (fontScale * 1.14) : fontScale
-        return CGFloat(min(1.40, max(0.90, boosted)))
+        let boosted = (fullScreenBoost && isWindowFullScreen) ? (fontScale * 1.12) : fontScale
+        return CGFloat(min(1.38, max(0.90, boosted)))
     }
 
     func adjustFontScale(by delta: Double) {
@@ -633,58 +633,380 @@ extension View {
     }
 }
 
-/// Observes native macOS full-screen or wide maximized window state so typography scales up automatically.
-struct WindowMetricsObserver: NSViewRepresentable {
-    @Binding var isFullScreenOrWide: Bool
+/// App lifecycle & CleanQuit tray integration:
+/// - Preserves native macOS traffic-light full-screen exit button (never mutates state mid-transition).
+/// - Closing the window (`×` or `⌘W`) stashes ccauth into CleanQuit's menu bar icon when CleanQuit is installed,
+///   or falls back automatically to a standalone ccauth menu bar icon when CleanQuit is absent.
+@MainActor
+final class AppLifecycleController: NSObject, NSApplicationDelegate {
+    static let shared = AppLifecycleController()
 
-    func makeNSView(context: Context) -> ObserverNSView {
-        let v = ObserverNSView()
-        v.onUpdate = { wide in
-            if self.isFullScreenOrWide != wide {
-                DispatchQueue.main.async {
-                    self.isFullScreenOrWide = wide
+    nonisolated private static let cleanQuitBundleID = "io.github.cleanquit.app"
+    nonisolated private static let selfBundleID = Bundle.main.bundleIdentifier ?? "io.github.qzkinhit.ccauth"
+
+    private static let stashRegisterNote = Notification.Name("io.github.cleanquit.stash.register")
+    private static let stashUnregisterNote = Notification.Name("io.github.cleanquit.stash.unregister")
+    private static let stashAckNote = Notification.Name("io.github.cleanquit.stash.ack")
+    private static let stashRestoreNote = Notification.Name("io.github.cleanquit.stash.restore")
+    private static let stashQuitNote = Notification.Name("io.github.cleanquit.stash.quit")
+    private static let stashPingNote = Notification.Name("io.github.cleanquit.stash.ping")
+
+    weak var mainWindow: NSWindow?
+    weak var store: Store?
+
+    private var windowTokens: [NSObjectProtocol] = []
+    private var dncTokens: [NSObjectProtocol] = []
+    private var wsTokens: [NSObjectProtocol] = []
+
+    private var isStashed = false
+    private var ackedByCleanQuit = false
+    private var pendingStashAfterExitFullScreen = false
+    private var standaloneStatusItem: NSStatusItem?
+    private var fallbackWorkItem: DispatchWorkItem?
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        UserDefaults.standard.set(false, forKey: "NSQuitAlwaysKeepsWindows")
+        setupCrossAppObservers()
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag || isStashed {
+            restoreMainWindow()
+        }
+        return true
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        sendUnregisterToCleanQuit()
+        hideStandaloneStatusItem()
+    }
+
+    private func setupCrossAppObservers() {
+        guard dncTokens.isEmpty else { return }
+        let dnc = DistributedNotificationCenter.default()
+
+        let ackTok = dnc.addObserver(forName: Self.stashAckNote, object: nil, queue: .main) { [weak self] note in
+            guard (note.userInfo?["bundleID"] as? String) == Self.selfBundleID else { return }
+            Task { @MainActor in
+                guard let self, self.isStashed else { return }
+                self.ackedByCleanQuit = true
+                self.fallbackWorkItem?.cancel()
+                self.fallbackWorkItem = nil
+                self.hideStandaloneStatusItem()
+            }
+        }
+
+        let restoreTok = dnc.addObserver(forName: Self.stashRestoreNote, object: nil, queue: .main) { [weak self] note in
+            guard (note.userInfo?["bundleID"] as? String) == Self.selfBundleID else { return }
+            Task { @MainActor in
+                self?.restoreMainWindow()
+            }
+        }
+
+        let quitTok = dnc.addObserver(forName: Self.stashQuitNote, object: nil, queue: .main) { [weak self] note in
+            guard (note.userInfo?["bundleID"] as? String) == Self.selfBundleID else { return }
+            Task { @MainActor in
+                self?.requestTrueQuit()
+            }
+        }
+
+        let pingTok = dnc.addObserver(forName: Self.stashPingNote, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.isStashed else { return }
+                self.sendRegisterToCleanQuit()
+            }
+        }
+
+        dncTokens = [ackTok, restoreTok, quitTok, pingTok]
+
+        let wsTok = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  app.bundleIdentifier == Self.cleanQuitBundleID else { return }
+            Task { @MainActor in
+                guard let self, self.isStashed else { return }
+                self.ackedByCleanQuit = false
+                self.showStandaloneStatusItem()
+            }
+        }
+        wsTokens = [wsTok]
+    }
+
+    func attachWindow(_ win: NSWindow) {
+        guard mainWindow !== win else { return }
+        windowTokens.forEach { NotificationCenter.default.removeObserver($0) }
+        windowTokens.removeAll()
+
+        mainWindow = win
+        win.isRestorable = false
+        win.collectionBehavior.insert(.fullScreenPrimary)
+        ensureStandardButtonsAndCloseHook(on: win)
+        store?.isWindowFullScreen = win.styleMask.contains(.fullScreen)
+
+        let enterTok = NotificationCenter.default.addObserver(
+            forName: NSWindow.didEnterFullScreenNotification,
+            object: win,
+            queue: .main
+        ) { [weak self, weak win] _ in
+            Task { @MainActor in
+                guard let self, let win else { return }
+                self.store?.isWindowFullScreen = true
+                self.ensureStandardButtonsAndCloseHook(on: win)
+            }
+        }
+
+        let exitTok = NotificationCenter.default.addObserver(
+            forName: NSWindow.didExitFullScreenNotification,
+            object: win,
+            queue: .main
+        ) { [weak self, weak win] _ in
+            Task { @MainActor in
+                guard let self, let win else { return }
+                self.store?.isWindowFullScreen = false
+                self.ensureStandardButtonsAndCloseHook(on: win)
+                if self.pendingStashAfterExitFullScreen {
+                    self.pendingStashAfterExitFullScreen = false
+                    self.performStash(win)
                 }
             }
         }
+
+        windowTokens = [enterTok, exitTok]
+    }
+
+    private func ensureStandardButtonsAndCloseHook(on win: NSWindow) {
+        for kind: NSWindow.ButtonType in [.closeButton, .miniaturizeButton, .zoomButton] {
+            if let btn = win.standardWindowButton(kind) {
+                btn.isHidden = false
+                btn.isEnabled = true
+                if kind == .closeButton {
+                    btn.target = self
+                    btn.action = #selector(handleCloseButton(_:))
+                }
+            }
+        }
+    }
+
+    @objc func handleCloseButton(_ sender: Any?) {
+        stashMainWindow()
+    }
+
+    func exitFullScreenIfNeeded() {
+        guard let win = mainWindow ?? NSApp.keyWindow ?? NSApp.mainWindow else { return }
+        if win.styleMask.contains(.fullScreen) {
+            win.toggleFullScreen(nil)
+        }
+    }
+
+    func toggleFullScreen() {
+        guard let win = mainWindow ?? NSApp.keyWindow ?? NSApp.mainWindow else { return }
+        win.toggleFullScreen(nil)
+    }
+
+    func stashMainWindow() {
+        guard let win = mainWindow ?? NSApp.keyWindow ?? NSApp.mainWindow else { return }
+        if win.styleMask.contains(.fullScreen) {
+            pendingStashAfterExitFullScreen = true
+            win.toggleFullScreen(nil)
+            return
+        }
+        performStash(win)
+    }
+
+    private func performStash(_ win: NSWindow) {
+        isStashed = true
+        ackedByCleanQuit = false
+        win.orderOut(nil)
+        NSApp.setActivationPolicy(.accessory)
+
+        let runningCQ = NSRunningApplication.runningApplications(withBundleIdentifier: Self.cleanQuitBundleID)
+            .first(where: { !$0.isTerminated })
+        let installedCQURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: Self.cleanQuitBundleID)
+            ?? (FileManager.default.fileExists(atPath: "/Applications/CleanQuit.app")
+                ? URL(fileURLWithPath: "/Applications/CleanQuit.app")
+                : nil)
+
+        fallbackWorkItem?.cancel()
+
+        if runningCQ != nil {
+            sendRegisterToCleanQuit()
+            scheduleStandaloneFallback(after: 0.45)
+        } else if let cqURL = installedCQURL {
+            let cfg = NSWorkspace.OpenConfiguration()
+            cfg.activates = false
+            NSWorkspace.shared.openApplication(at: cqURL, configuration: cfg) { [weak self] _, err in
+                Task { @MainActor in
+                    guard let self, self.isStashed else { return }
+                    if err == nil {
+                        self.sendRegisterToCleanQuit()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                            guard let self, self.isStashed, !self.ackedByCleanQuit else { return }
+                            self.sendRegisterToCleanQuit()
+                        }
+                    } else {
+                        self.showStandaloneStatusItem()
+                    }
+                }
+            }
+            scheduleStandaloneFallback(after: 1.15)
+        } else {
+            showStandaloneStatusItem()
+        }
+    }
+
+    private func scheduleStandaloneFallback(after seconds: Double) {
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.isStashed, !self.ackedByCleanQuit else { return }
+            self.showStandaloneStatusItem()
+        }
+        fallbackWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
+    }
+
+    private func currentStatusSubtitle() -> String {
+        guard let s = store?.state else { return "中转站分流与协作工作台" }
+        let agyText = s.agy.active == "official" ? "反重力官方" : "反重力:\(s.agy.active)"
+        let cdxText = s.codex.enabled ? "Codex分流开启" : "Codex直连"
+        return "\(agyText) · \(cdxText)"
+    }
+
+    private func sendRegisterToCleanQuit() {
+        DistributedNotificationCenter.default().postNotificationName(
+            Self.stashRegisterNote,
+            object: nil,
+            userInfo: [
+                "bundleID": Self.selfBundleID,
+                "name": "ccauth",
+                "subtitle": currentStatusSubtitle(),
+                "bundlePath": Bundle.main.bundlePath,
+                "pid": "\(ProcessInfo.processInfo.processIdentifier)"
+            ],
+            deliverImmediately: true
+        )
+    }
+
+    private func sendUnregisterToCleanQuit() {
+        DistributedNotificationCenter.default().postNotificationName(
+            Self.stashUnregisterNote,
+            object: nil,
+            userInfo: ["bundleID": Self.selfBundleID],
+            deliverImmediately: true
+        )
+    }
+
+    private func showStandaloneStatusItem() {
+        if standaloneStatusItem == nil {
+            let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+            if let btn = item.button {
+                let img = NSImage(systemSymbolName: "arrow.triangle.branch", accessibilityDescription: "ccauth")
+                img?.isTemplate = true
+                btn.image = img
+                btn.toolTip = "ccauth（点击展开或管理）"
+            }
+            standaloneStatusItem = item
+        }
+        rebuildStandaloneMenu()
+    }
+
+    private func rebuildStandaloneMenu() {
+        guard let item = standaloneStatusItem else { return }
+        let menu = NSMenu()
+
+        let openItem = NSMenuItem(title: "打开 ccauth 主界面", action: #selector(handleMenuRestore(_:)), keyEquivalent: "")
+        openItem.target = self
+        menu.addItem(openItem)
+
+        let infoItem = NSMenuItem(title: currentStatusSubtitle(), action: nil, keyEquivalent: "")
+        infoItem.isEnabled = false
+        menu.addItem(infoItem)
+
+        menu.addItem(.separator())
+
+        let checkinItem = NSMenuItem(title: "后台执行全部立即签到", action: #selector(handleMenuCheckin(_:)), keyEquivalent: "")
+        checkinItem.target = self
+        menu.addItem(checkinItem)
+
+        menu.addItem(.separator())
+
+        let quitItem = NSMenuItem(title: "彻底退出 ccauth", action: #selector(handleMenuQuit(_:)), keyEquivalent: "q")
+        quitItem.target = self
+        menu.addItem(quitItem)
+
+        item.menu = menu
+    }
+
+    private func hideStandaloneStatusItem() {
+        if let item = standaloneStatusItem {
+            NSStatusBar.system.removeStatusItem(item)
+            standaloneStatusItem = nil
+        }
+    }
+
+    @objc private func handleMenuRestore(_ sender: Any?) {
+        restoreMainWindow()
+    }
+
+    @objc private func handleMenuCheckin(_ sender: Any?) {
+        store?.run(["agy", "checkin"])
+    }
+
+    @objc private func handleMenuQuit(_ sender: Any?) {
+        requestTrueQuit()
+    }
+
+    func restoreMainWindow() {
+        fallbackWorkItem?.cancel()
+        fallbackWorkItem = nil
+        isStashed = false
+        ackedByCleanQuit = false
+        pendingStashAfterExitFullScreen = false
+        hideStandaloneStatusItem()
+        sendUnregisterToCleanQuit()
+
+        NSApp.setActivationPolicy(.regular)
+        if let win = mainWindow ?? NSApp.windows.first {
+            ensureStandardButtonsAndCloseHook(on: win)
+            if win.isMiniaturized { win.deminiaturize(nil) }
+            win.makeKeyAndOrderFront(nil)
+        }
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func requestTrueQuit() {
+        fallbackWorkItem?.cancel()
+        isStashed = false
+        hideStandaloneStatusItem()
+        sendUnregisterToCleanQuit()
+        NSApp.terminate(nil)
+    }
+}
+
+/// Attaches the hosting NSWindow once without firing state mutations during resize/full-screen animations.
+struct MainWindowAccessor: NSViewRepresentable {
+    let store: Store
+
+    func makeNSView(context: Context) -> AccessorView {
+        let v = AccessorView()
+        v.store = store
         return v
     }
 
-    func updateNSView(_ nsView: ObserverNSView, context: Context) {
-        nsView.report()
-    }
+    func updateNSView(_ nsView: AccessorView, context: Context) {}
 
-    final class ObserverNSView: NSView {
-        var onUpdate: ((Bool) -> Void)?
-        private var tokens: [NSObjectProtocol] = []
-
+    final class AccessorView: NSView {
+        weak var store: Store?
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            tokens.forEach { NotificationCenter.default.removeObserver($0) }
-            tokens.removeAll()
             guard let win = window else { return }
-            let names: [Notification.Name] = [
-                NSWindow.didEnterFullScreenNotification,
-                NSWindow.didExitFullScreenNotification,
-                NSWindow.didResizeNotification
-            ]
-            for name in names {
-                let tok = NotificationCenter.default.addObserver(forName: name, object: win, queue: .main) { [weak self] _ in
-                    self?.report()
-                }
-                tokens.append(tok)
-            }
-            report()
-        }
-
-        func report() {
-            guard let win = window else { return }
-            let isFS = win.styleMask.contains(.fullScreen)
-            let isWide = win.frame.width >= 1500
-            onUpdate?(isFS || isWide)
-        }
-
-        deinit {
-            tokens.forEach { NotificationCenter.default.removeObserver($0) }
+            AppLifecycleController.shared.store = store
+            AppLifecycleController.shared.attachWindow(win)
         }
     }
 }
@@ -722,7 +1044,7 @@ struct Tag: View {
     }
 }
 
-/// Full-width responsive scrollable page container that expands cleanly in full-screen / wide monitors.
+/// Full-width responsive scrollable page container using LazyVStack for smooth 120fps full-screen scrolling.
 struct PageScroll<Content: View>: View {
     @Environment(\.uiScale) private var uiScale
     @Environment(\.isWindowWide) private var isWindowWide
@@ -730,7 +1052,7 @@ struct PageScroll<Content: View>: View {
     var body: some View {
         let maxColWidth: CGFloat = isWindowWide ? max(1540, round(1360 * uiScale)) : max(1240, round(1160 * uiScale))
         ScrollView {
-            VStack(alignment: .leading, spacing: round(20 * min(uiScale, 1.25))) {
+            LazyVStack(alignment: .leading, spacing: 20) {
                 content
             }
             .frame(maxWidth: maxColWidth, alignment: .leading)
@@ -741,7 +1063,7 @@ struct PageScroll<Content: View>: View {
     }
 }
 
-/// Native macOS grouped card section with full width, non-truncating header actions, and optional footer.
+/// Native macOS grouped card section with opaque GPU-friendly fill, non-truncating header actions, and optional footer.
 struct CardSection<Header: View, Content: View>: View {
     var footer: String? = nil
     @ViewBuilder var content: Content
@@ -767,7 +1089,7 @@ struct CardSection<Header: View, Content: View>: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(Color(nsColor: .controlBackgroundColor).opacity(0.78))
+                    .fill(Color(nsColor: .controlBackgroundColor))
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -793,19 +1115,33 @@ extension CardSection where Header == AnyView {
     }
 }
 
-/// Flow layout that wraps tags, chips, and badges onto the next line instead of clipping horizontally.
+/// Cached flow layout that precomputes subview sizes once instead of re-measuring on every scroll/layout pass.
 struct FlowRow: Layout {
     var hSpacing: CGFloat = 8
     var vSpacing: CGFloat = 6
 
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    struct CacheData {
+        var sizes: [CGSize] = []
+    }
+
+    func makeCache(subviews: Subviews) -> CacheData {
+        CacheData(sizes: subviews.map { $0.sizeThatFits(.unspecified) })
+    }
+
+    func updateCache(_ cache: inout CacheData, subviews: Subviews) {
+        cache.sizes = subviews.map { $0.sizeThatFits(.unspecified) }
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout CacheData) -> CGSize {
+        if cache.sizes.count != subviews.count {
+            cache.sizes = subviews.map { $0.sizeThatFits(.unspecified) }
+        }
         let maxW = proposal.width ?? .infinity
         var x: CGFloat = 0
         var y: CGFloat = 0
         var rowH: CGFloat = 0
         var usedW: CGFloat = 0
-        for sub in subviews {
-            let sz = sub.sizeThatFits(.unspecified)
+        for sz in cache.sizes {
             if x > 0 && x + sz.width > maxW {
                 usedW = max(usedW, x - hSpacing)
                 x = 0
@@ -819,12 +1155,15 @@ struct FlowRow: Layout {
         return CGSize(width: proposal.width ?? usedW, height: y + rowH)
     }
 
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout CacheData) {
+        if cache.sizes.count != subviews.count {
+            cache.sizes = subviews.map { $0.sizeThatFits(.unspecified) }
+        }
         var x = bounds.minX
         var y = bounds.minY
         var rowH: CGFloat = 0
-        for sub in subviews {
-            let sz = sub.sizeThatFits(.unspecified)
+        for (idx, sub) in subviews.enumerated() {
+            let sz = cache.sizes[idx]
             if x > bounds.minX && x + sz.width > bounds.maxX {
                 x = bounds.minX
                 y += rowH + vSpacing
@@ -2157,11 +2496,6 @@ struct WritingView: View {
                                 )
                             }
                             .buttonStyle(.plain)
-                            .help(item.source == "custom"
-                                  ? "来源：用户自定义 · 点击删除违禁词「\(item.term)」"
-                                  : (item.source == "rb"
-                                     ? (item.enabled ? "来源：research-builder 开源技能库 · 点击临时停用" : "来源：research-builder（已停用，点击重新启用）")
-                                     : (item.enabled ? "来源：软件内置（\(item.cat)）· 点击临时停用" : "来源：软件内置（已停用，点击重新启用）")))
                         }
                     }
                 } header: {
@@ -2216,47 +2550,49 @@ struct WritingView: View {
 
                     Divider()
 
-                    ForEach(Array(w.term_items.enumerated()), id: \.element.id) { idx, item in
-                        if idx > 0 { Divider() }
-                        HStack(alignment: .top, spacing: 12) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack(spacing: 8) {
-                                    Text("✗ " + item.bad)
-                                        .appFont(.callout).bold()
-                                        .foregroundStyle(item.enabled ? .red : .secondary)
-                                        .strikethrough(!item.enabled)
-                                    Text("→")
-                                        .foregroundStyle(.secondary)
-                                    Text("✓ " + item.good)
-                                        .appFont(.callout).bold()
-                                        .foregroundStyle(item.enabled ? .green : .secondary)
-                                    if item.source == "custom" {
-                                        Tag(text: "自定义", color: .purple)
-                                    } else if item.source == "rb" {
-                                        Tag(text: "research-builder", color: .blue)
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        ForEach(Array(w.term_items.enumerated()), id: \.element.id) { idx, item in
+                            if idx > 0 { Divider() }
+                            HStack(alignment: .top, spacing: 12) {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack(spacing: 8) {
+                                        Text("✗ " + item.bad)
+                                            .appFont(.callout).bold()
+                                            .foregroundStyle(item.enabled ? .red : .secondary)
+                                            .strikethrough(!item.enabled)
+                                        Text("→")
+                                            .foregroundStyle(.secondary)
+                                        Text("✓ " + item.good)
+                                            .appFont(.callout).bold()
+                                            .foregroundStyle(item.enabled ? .green : .secondary)
+                                        if item.source == "custom" {
+                                            Tag(text: "自定义", color: .purple)
+                                        } else if item.source == "rb" {
+                                            Tag(text: "research-builder", color: .blue)
+                                        }
+                                    }
+                                    if !item.note.isEmpty {
+                                        Text(item.note)
+                                            .appFont(.note)
+                                            .foregroundStyle(.secondary)
+                                            .fixedSize(horizontal: false, vertical: true)
                                     }
                                 }
-                                if !item.note.isEmpty {
-                                    Text(item.note)
-                                        .appFont(.note)
-                                        .foregroundStyle(.secondary)
-                                        .fixedSize(horizontal: false, vertical: true)
+                                Spacer(minLength: 8)
+                                if item.source == "custom" {
+                                    Button("删除", role: .destructive) {
+                                        store.run(["writing", "term", "rm", item.bad])
+                                    }
+                                    .fixedSize()
+                                } else {
+                                    Button(item.enabled ? "停用" : "启用") {
+                                        store.run(["writing", "term", item.enabled ? "rm" : "enable", item.bad])
+                                    }
+                                    .fixedSize()
                                 }
                             }
-                            Spacer(minLength: 8)
-                            if item.source == "custom" {
-                                Button("删除", role: .destructive) {
-                                    store.run(["writing", "term", "rm", item.bad])
-                                }
-                                .fixedSize()
-                            } else {
-                                Button(item.enabled ? "停用" : "启用") {
-                                    store.run(["writing", "term", item.enabled ? "rm" : "enable", item.bad])
-                                }
-                                .fixedSize()
-                            }
+                            .padding(.vertical, 2)
                         }
-                        .padding(.vertical, 2)
                     }
                 } header: {
                     Text("科研术语规范对照表（生效 \(w.active_term_count) 条）").appFont(.sectionTitle)
@@ -2650,7 +2986,7 @@ struct ProbeResults: View {
         let wMs = round(78 * uiScale)
         let wAt = round(136 * uiScale)
         if !rows.isEmpty {
-            VStack(alignment: .leading, spacing: 0) {
+            LazyVStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 10) {
                     Text("站点").frame(width: wSite, alignment: .leading)
                     Text("实测模型").frame(width: wModel, alignment: .leading)
@@ -2838,7 +3174,8 @@ struct StationsView: View {
                     Text("还没有配置任何中转站，请在下方新增。").foregroundStyle(.secondary)
                 }
                 let maxDaily = s.probe?.daily_max ?? 2
-                ForEach(Array(stations.enumerated()), id: \.element.id) { idx, st in
+                LazyVStack(alignment: .leading, spacing: 10) {
+                    ForEach(Array(stations.enumerated()), id: \.element.id) { idx, st in
                     if idx > 0 { Divider() }
                     let r = s.checkin.records[st.name]
                     let todayCnt = st.today_probes ?? 0
@@ -2960,6 +3297,7 @@ struct StationsView: View {
                         }
                     }
                     .padding(.vertical, 4)
+                    }
                 }
             } header: {
                 Text("中转站与账号列表（一账号对应一 Key，支持勾选多站批量测模型或排队单测）").appFont(.sectionTitle)
@@ -3208,11 +3546,10 @@ struct ContentView: View {
             List(Page.allCases, selection: $store.page) { p in
                 Label(p.title, systemImage: p.icon)
                     .appFont(.sidebar)
-                    .padding(.vertical, scale >= 1.15 ? 4 : 2)
+                    .padding(.vertical, 3)
                     .tag(p)
             }
-            .navigationSplitViewColumnWidth(min: round(195 * min(scale, 1.28)),
-                                            ideal: round(220 * min(scale, 1.28)))
+            .navigationSplitViewColumnWidth(min: 205, ideal: 225)
         } detail: {
             Group {
                 if let s = store.state {
@@ -3245,6 +3582,16 @@ struct ContentView: View {
                         ProgressView().controlSize(.small)
                     }
                 }
+                if store.isWindowFullScreen {
+                    ToolbarItem {
+                        Button {
+                            AppLifecycleController.shared.exitFullScreenIfNeeded()
+                        } label: {
+                            Label("退出全屏", systemImage: "arrow.down.right.and.arrow.up.left")
+                        }
+                        .help("退出全屏恢复窗口模式（也可移至屏幕最顶端点击绿色按钮或按 ⌃⌘F）")
+                    }
+                }
                 ToolbarItem {
                     Menu {
                         Button("放大字号 (⌘+)") { store.adjustFontScale(by: 0.08) }
@@ -3263,7 +3610,7 @@ struct ContentView: View {
                             }
                         }
                         Divider()
-                        Toggle("全屏 / 宽屏自动放大字号", isOn: $store.fullScreenBoost)
+                        Toggle("全屏自动放大字号", isOn: $store.fullScreenBoost)
                     } label: {
                         Label("字号 \(Int(round(scale * 100)))%", systemImage: "textformat.size")
                     }
@@ -3331,11 +3678,11 @@ struct ContentView: View {
                 }
             }
         }
-        .background(WindowMetricsObserver(isFullScreenOrWide: $store.isWindowFullScreenOrWide))
+        .background(MainWindowAccessor(store: store))
         .environment(\.uiScale, scale)
-        .environment(\.isWindowWide, store.isWindowFullScreenOrWide)
+        .environment(\.isWindowWide, store.isWindowFullScreen)
         .environment(\.font, .system(size: round(13.8 * scale)))
-        .controlSize(scale >= 1.15 ? .large : .regular)
+        .controlSize(.regular)
         .task {
             await store.refresh()
             while !Task.isCancelled {
@@ -3348,6 +3695,7 @@ struct ContentView: View {
 
 @main
 struct CcauthApp: App {
+    @NSApplicationDelegateAdaptor(AppLifecycleController.self) private var appDelegate
     @StateObject private var store = Store()
 
     var body: some Scene {
@@ -3362,9 +3710,16 @@ struct CcauthApp: App {
                 Button("导入配置…") { store.importConfigDialog() }.keyboardShortcut("i", modifiers: [.command, .shift])
                 Button("导出配置…") { store.showExportSheet = true }.keyboardShortcut("e", modifiers: [.command, .shift])
                 Divider()
+                Button("收起到 CleanQuit / 菜单栏") { AppLifecycleController.shared.stashMainWindow() }
+                    .keyboardShortcut("w", modifiers: .command)
                 Button("刷新") { Task { await store.refresh() } }.keyboardShortcut("r")
             }
             CommandMenu("字号与显示") {
+                Button(store.isWindowFullScreen ? "退出全屏" : "进入全屏") {
+                    AppLifecycleController.shared.toggleFullScreen()
+                }
+                .keyboardShortcut("f", modifiers: [.command, .control])
+                Divider()
                 Button("放大字号") { store.adjustFontScale(by: 0.08) }
                     .keyboardShortcut("=", modifiers: .command)
                 Button("缩小字号") { store.adjustFontScale(by: -0.08) }
@@ -3372,7 +3727,7 @@ struct CcauthApp: App {
                 Button("恢复默认字号") { store.resetFontScale() }
                     .keyboardShortcut("0", modifiers: .command)
                 Divider()
-                Toggle("全屏 / 宽屏自动放大字号", isOn: $store.fullScreenBoost)
+                Toggle("全屏自动放大字号", isOn: $store.fullScreenBoost)
             }
         }
     }
