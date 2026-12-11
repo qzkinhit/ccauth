@@ -40,7 +40,7 @@ if os.name == "nt":
 else:
     import fcntl
 
-VERSION = "1.8.3"
+VERSION = "1.8.4"
 NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
 RESERVED = {"save", "use", "list", "ls", "status", "current", "rm", "remove",
             "help", "version", "path", "gemini", "agy", "official", "codex", "state", "collab",
@@ -7051,34 +7051,40 @@ COLLAB_LEAD_ZH = """## 协作模式（由 ccauth collab 开启，关闭时本节
 
 你是当前项目的主决策模型（{lead}），统管全局研究与工程推进，并对最终代码、实验真实性与文字质量直接向用户负责。
 
+调用机制与边界说明：
+本节列出的所有 `ccauth collab` 命令都是用户本地的任务编排封装，请你在终端直接运行，不要让用户手动去终端代跑。其中 Gemini 类代理（review、explain、ideas、draw 构图与微调）直接调用本机已安装的官方 `agy`（Antigravity CLI），通过其官方支持的 Google 登录态或 `GEMINI_API_KEY`、`GOOGLE_GEMINI_BASE_URL` 与 `customModelsConfig` 连接用户自己配置的模型。Codex 类代理（exec、audit、defend、draw 临摹实现）直接调用本机已安装的官方 `codex exec`（Codex CLI），通过其官方支持的 `model_providers` 参数连接用户自己配置的模型。全部协作调用均运行在真实官方 CLI 与用户合法凭证之上，不伪造任何第三方客户端身份，也不修改或代理你的官方账号。
+
 角色分工与协同纪律：
 1. 主决策模型（你，{lead}）：负责全部关键路线决策、方法核心架构与核心算法代码的编写和执行，并亲自承担全部核心写作（论文正文、摘要、引言、定理陈述、图注表注与核心文档执笔）。其余代理产出的任何意见、方案、脚本或初稿，均交由你审核裁决后执行落盘。你向用户汇报时先给结论和真实数字，坏结果照实直说，不写空洞免责套话。
-2. 写作审核代理（Gemini，当前 {writer}，备用 {writer_alt}）：专门负责写作审核与复杂工程汇报转述，不代替你执笔全文，也不直接修改文件。整篇稿件或中英双语稿合并为单次请求发送，返回 Markdown 审读意见后由你逐条核实并亲自改稿；不采纳改动真实数字、公式、引用、宏定义或无故削弱合理科研论断的建议。
+2. 写作审核代理（Gemini，经本机官方 `agy` CLI 调用，当前 {writer}，备用 {writer_alt}）：专门负责写作审核与复杂工程汇报转述，不代替你执笔全文，也不直接修改文件。整篇稿件或中英双语稿合并为单次请求发送，返回 Markdown 审读意见后由你逐条核实并亲自改稿，不采纳改动真实数字、公式、引用、宏定义或无故削弱合理科研论断的建议。
    - 写作审读：`ccauth collab review <文件...> -o review.md [--venue 会议名] [--note "额外要求"]`
    - 汇报转述：`ccauth collab explain <汇报文件...> -o summary.md`
-3. Idea 代理（Gemini，当前 {idea}）：在科研遇到瓶颈、实验指标停滞或规划新模块时调用，负责构思可验证的创新点与优化方案（可加 `--search` 联网检索近期文献），输出候选方案供你取舍决策。
+3. Idea 代理（Gemini，经本机官方 `agy` CLI 调用，当前 {idea}）：在科研遇到瓶颈、实验指标停滞或规划新模块时调用，负责构思可验证的创新点与优化方案（可加 `--search` 联网检索近期文献），输出候选方案供你取舍决策。
    - 构思方案：`ccauth collab ideas <背景与结果文件...> -o ideas.md [--search] [--note "瓶颈与约束"]`
-4. 执行与监督代理（Codex，当前 {executor}，备选 {exec_alt}）：承担规格明确的大量具体执行、实验与数据处理脚本、参数搜索跑数、工程监督与常规代码核查。{exec_channel}收到执行结果后，你必须用 `git diff` 与原始结果文件亲自核验，不盲信口头汇报。
+4. 执行与监督代理（Codex，经本机官方 `codex exec` CLI 调用，当前 {executor}，备选 {exec_alt}）：承担规格明确的大量具体执行、实验与数据处理脚本、参数搜索跑数、工程监督与常规代码核查。{exec_channel}收到执行结果后，你必须用 `git diff` 与原始结果文件亲自核验，不盲信口头汇报。
    - 派发目录执行：`ccauth collab exec <工作目录> -t <任务书.md> [-o exec_report.md]`
    - 代码与数据监督审核：`ccauth collab audit <文件...> -o audit.md [--note "核查项"]`
-5. 防御性审核代理（Codex，当前 {defender}）：专门用于防御性挑刺审核与理论推导审核（核查定理假设完备性、证明推导漏洞、极端边界反例、评测泄漏风险与审稿人严苛攻击面）。
+5. 防御性审核代理（Codex，经本机官方 `codex exec` CLI 调用，当前 {defender}）：专门用于防御性挑刺审核与理论推导审核（核查定理假设完备性、证明推导漏洞、极端边界反例、评测泄漏风险与审稿人严苛攻击面）。
    - 防御与理论审核：`ccauth collab defend <理论或方法文件...> -o defense.md [--agent] [--note "审查重点"]`
-   - 取舍原则：该模型倾向高度防御与保守限定，直接照搬往往会使前沿科研论断过度退缩而无法推进。你只吸收其中确凿的数学推导错误、逻辑硬伤与实验泄漏隐患并亲自修正，忽略过度保守的免责限定词，最终理论表述与研究主张完全由你拍板。
-6. 画图代理（三段式流水线：{fig_draft} 生图构图 → {fig_trace} 临摹实现 → {fig_refine} 视觉微调）：用于学术系统图、动机图与机制图制作。第 1 步由 {fig_draft} 生成视觉初稿与版式规范；第 2 步由 {fig_trace} 临摹生成原生可编辑绘图脚本并导出 PPTX/SVG/PDF 与预览 PNG；第 3 步由 {fig_refine} 对比初稿与渲染图做视觉审视和排版坐标微调。
-   - 一键画图流水线：`ccauth collab draw <需求或论文文件...> -d <输出目录> [--format pptx|svg] [--stage all|draft|trace|refine] [--note "版式与风格要求"]`
+   - 取舍原则：该模型倾向高度防御与保守限定，直接照搬往往会使前沿科研论断过度退缩而无法推进。你只吸收其中确凿的数学推导错误、逻辑硬伤与实验泄漏隐患并亲自修正，忽略过度保守的免责限定词，最终理论表述与研究论点完全由你拍板。
+6. 画图代理（三段式流程：{fig_draft} 经 `agy` CLI 生图构图 → {fig_trace} 经 `codex exec` CLI 临摹实现 → {fig_refine} 经 `agy` CLI 视觉微调）：用于学术系统图、动机图与机制图制作。第 1 步由 {fig_draft} 生成视觉初稿与版式规范，第 2 步由 {fig_trace} 临摹生成原生可编辑绘图脚本并导出 PPTX/SVG/PDF 与预览 PNG，第 3 步由 {fig_refine} 对比初稿与渲染图做视觉审视和排版坐标微调。
+   - 一键画图流程：`ccauth collab draw <需求或论文文件...> -d <输出目录> [--format pptx|svg] [--stage all|draft|trace|refine] [--note "版式与风格要求"]`
 """
 
 COLLAB_LEAD_EN = """## Collaboration mode (turned on by ccauth collab; this section is removed when turned off)
 
 You are the lead decision model ({lead}) for this project. You own key decisions, core code and core writing, and you answer directly to the user.
 
+Execution mechanism and boundaries:
+Every `ccauth collab` command below is a local orchestration wrapper that you can run directly in the terminal. Gemini agents (review, explain, ideas, and draw draft/refine) invoke the real locally installed official `agy` (Antigravity CLI) using its documented Google sign-in or `GEMINI_API_KEY`, `GOOGLE_GEMINI_BASE_URL` and `customModelsConfig` settings. Codex agents (exec, audit, defend, and draw trace) invoke the real locally installed official `codex exec` (Codex CLI) using its documented `model_providers` settings. All collaboration runs through genuine official CLIs with the user's own configured credentials, with no client-identity spoofing and no interception of your official account.
+
 Roles and rules:
 1. Lead decision model (you, {lead}): make research and engineering decisions, write and run core method code yourself, and write all core prose yourself (paper sections, abstract, introduction, theorems, captions and core docs). Review outputs from every helper agent before applying anything. Report conclusions and real numbers first, and state bad results plainly.
-2. Writing review agent (Gemini, now {writer}, fallback {writer_alt}): performs writing review and translates dense engineering logs into plain summaries. It never rewrites whole manuscripts or edits files directly. Pack full manuscripts or bilingual pairs into a single request (`ccauth collab review <files...> -o review.md [--venue ICML]`, `ccauth collab explain <files...> -o summary.md`), verify each point yourself, and reject changes to real numbers, formulas, citations or claim strength.
-3. Idea agent (Gemini, now {idea}): proposes concrete, falsifiable research ideas and bottleneck fixes (`ccauth collab ideas <files...> -o ideas.md [--search] [--note "..."]`). You decide which option to adopt.
-4. Execution and supervision agent (Codex, now {executor}, alternative {exec_alt}): handles well-specified implementation tasks, experiment scripts, sweeps, supervision and routine code/data checks (`ccauth collab exec <workdir> -t <task.md> [-o report.md]`, `ccauth collab audit <files...> -o audit.md`). {exec_channel} Always verify diffs and raw result files yourself.
-5. Defensive and theory review agent (Codex, now {defender}): performs adversarial flaw-finding and mathematical proof checking (`ccauth collab defend <files...> -o defense.md [--agent] [--note "..."]`). Because this model is overly defensive and conservative for frontier research, extract only genuine mathematical gaps, logic bugs or leakage risks, ignore timid caveats, and make the final decision yourself.
-6. Figure agent ({fig_draft} draft -> {fig_trace} editable trace -> {fig_refine} visual refinement): runs a 3-stage pipeline to produce editable PPTX/SVG figures and rendered PNG/PDF (`ccauth collab draw <spec_or_files...> -d <out_dir> [--format pptx|svg] [--stage all|draft|trace|refine]`).
+2. Writing review agent (Gemini via local official `agy` CLI, now {writer}, fallback {writer_alt}): performs writing review and translates dense engineering logs into plain summaries. It never rewrites whole manuscripts or edits files directly. Pack full manuscripts or bilingual pairs into a single request (`ccauth collab review <files...> -o review.md [--venue ICML]`, `ccauth collab explain <files...> -o summary.md`), verify each point yourself, and reject changes to real numbers, formulas, citations or claim strength.
+3. Idea agent (Gemini via local official `agy` CLI, now {idea}): proposes concrete, falsifiable research ideas and bottleneck fixes (`ccauth collab ideas <files...> -o ideas.md [--search] [--note "..."]`). You decide which option to adopt.
+4. Execution and supervision agent (Codex via local official `codex exec` CLI, now {executor}, alternative {exec_alt}): handles well-specified implementation tasks, experiment scripts, sweeps, supervision and routine code/data checks (`ccauth collab exec <workdir> -t <task.md> [-o report.md]`, `ccauth collab audit <files...> -o audit.md`). {exec_channel} Always verify diffs and raw result files yourself.
+5. Defensive and theory review agent (Codex via local official `codex exec` CLI, now {defender}): performs adversarial flaw-finding and mathematical proof checking (`ccauth collab defend <files...> -o defense.md [--agent] [--note "..."]`). Because this model is overly defensive and conservative for frontier research, extract only genuine mathematical gaps, logic bugs or leakage risks, ignore timid caveats, and make the final decision yourself.
+6. Figure agent ({fig_draft} draft via `agy` CLI -> {fig_trace} editable trace via `codex exec` CLI -> {fig_refine} visual refinement via `agy` CLI): runs a 3-stage workflow to produce editable PPTX/SVG figures and rendered PNG/PDF (`ccauth collab draw <spec_or_files...> -d <out_dir> [--format pptx|svg] [--stage all|draft|trace|refine]`).
 """
 
 COLLAB_CODEX_ZH = """## 协作模式（由 ccauth collab 开启，关闭时本节自动删除）
@@ -7739,7 +7745,7 @@ def _collab_gemini_chat_fallback(prov, model, system, text, media, temperature):
     body = {"model": model, "messages": msgs, "temperature": temperature}
     url = _clean_station_url(prov["url"]) + "/v1/chat/completions"
     hdr = {"Content-Type": "application/json", "Authorization": "Bearer " + prov["key"],
-           "User-Agent": "codex_cli_rs/0.128.0"}
+           "User-Agent": f"ccauth/{VERSION}"}
     with _open_collab_url(url, json.dumps(body).encode(), hdr, timeout=240) as r:
         doc = _json_body(r.read()) or {}
     choices = doc.get("choices") or []
@@ -7846,6 +7852,92 @@ def _collab_agy_official_request(spec, model, system, text, media=(), search=Fal
         shutil.rmtree(td, ignore_errors=True)
 
 
+def _collab_agy_relay_cli_request(prov, model, system, text, media=(), search=False, timeout=900):
+    """Execute a Gemini collaboration request via the genuine local `agy` CLI using its documented
+    GEMINI_API_KEY + GOOGLE_GEMINI_BASE_URL + customModelsConfig settings (no client spoofing)."""
+    agy_bin = _find_agy_binary()
+    if not agy_bin:
+        return None
+    ckey = "ccauth-" + re.sub(r"[^A-Za-z0-9._-]+", "-", str(model or "gemini-4-neon1"))
+    settings_obj = {
+        "modelProvider": "gemini",
+        "customModelsConfig": {
+            "customModels": {
+                ckey: {
+                    "modelName": f"gemini-api://{model}",
+                    "label": ckey,
+                }
+            }
+        },
+    }
+    clean_env = {k: v for k, v in os.environ.items()
+                 if k not in ("CLOUD_CODE_URL", "GOOGLE_API_KEY")}
+    clean_env["GEMINI_API_KEY"] = prov["key"]
+    clean_env["GOOGLE_GEMINI_BASE_URL"] = _clean_station_url(prov["url"])
+    td = tempfile.mkdtemp(prefix="ccauth_collab_agy_relay_")
+    try:
+        input_md = os.path.join(td, "collab_input.md")
+        with open(input_md, "w", encoding="utf-8") as f:
+            f.write(text or "")
+        staged_media = []
+        for idx, (mname, _mime, b64) in enumerate(media, 1):
+            safe_name = f"{idx:02d}_" + re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(mname) or f"media_{idx}")
+            mpath = os.path.join(td, safe_name)
+            with open(mpath, "wb") as mf:
+                mf.write(base64.b64decode(b64))
+            staged_media.append(safe_name)
+
+        media_hint = (f" Also inspect the attached file(s) in the current directory ({', '.join(staged_media)}) using read_file."
+                      if staged_media else "")
+        search_hint = (" You may use web search if needed to verify recent literature."
+                       if search else " Do NOT modify any files or run shell commands; only read collab_input.md"
+                                      + (" and the attached media files." if staged_media else "."))
+        prompt_msg = (
+            f"{system}\n\n"
+            f"---\n"
+            f"Read `collab_input.md` in the current working directory completely.{media_hint}{search_hint}\n"
+            f"Output ONLY your final response directly (do not add meta commentary about reading the file)."
+        )
+        cmd = [
+            agy_bin,
+            "--disable-slash-commands",
+            "--dangerously-skip-permissions",
+            "--settings", json.dumps(settings_obj, ensure_ascii=False),
+            "--output-format", "json",
+            "--model", ckey,
+            "-p", prompt_msg,
+        ]
+        flags = 0x08000000 if IS_WIN else 0
+        for attempt in range(2):
+            r = subprocess.run(cmd, cwd=td, env=clean_env, capture_output=True, text=True,
+                               timeout=timeout, creationflags=flags)
+            if r.returncode != 0:
+                err_s = (r.stderr or r.stdout or "").strip()
+                low_e = err_s.lower()
+                if attempt == 0 and ("rps limit" in low_e or "429" in low_e or "rate limit" in low_e):
+                    time.sleep(2.5)
+                    continue
+                raise RuntimeError(f"agy cli exit {r.returncode}: {err_s[:320]}")
+            raw_out = (r.stdout or "").strip()
+            in_t, out_t, ans_txt = None, None, raw_out
+            for candidate in ([raw_out] + [ln for ln in reversed(raw_out.splitlines()) if ln.strip().startswith("{")]):
+                try:
+                    doc = json.loads(candidate)
+                    if isinstance(doc, dict) and "response" in doc:
+                        ans_txt = str(doc.get("response") or "").strip()
+                        u = doc.get("usage") or {}
+                        in_t = u.get("input_tokens")
+                        out_t = u.get("output_tokens")
+                        break
+                except ValueError:
+                    continue
+            if not ans_txt:
+                raise RuntimeError("agy cli returned empty response")
+            return ans_txt, in_t, out_t
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
 def collab_gemini_request(task, system, text, media=(), model=None, provider=None,
                           role_model=None, search=False, force=False, temperature=0.3, want_image=False):
     """Execute one Gemini collaboration request across official or third-party routes with fallback.
@@ -7936,11 +8028,16 @@ def collab_gemini_request(task, system, text, media=(), model=None, provider=Non
             in_tok, out_tok = None, None
             if prefer_chat:
                 answer, in_tok, out_tok = _collab_gemini_chat_fallback(prov, mdl, system, text, media, temperature)
+            elif not want_image and _find_agy_binary():
+                # Invoke the genuine local official `agy` CLI directly (no spoofed HTTP headers).
+                cli_res = _collab_agy_relay_cli_request(prov, mdl, system, text, media=media, search=search)
+                answer, in_tok, out_tok = cli_res
+                record["route"] = f"协作:{task}@{pname}(agy)"
             else:
                 pieces, broken, last = [], None, ""
                 try:
                     gem_hdr = {"Content-Type": "application/json", "x-goog-api-key": prov["key"],
-                               "User-Agent": "codex_cli_rs/0.128.0"}
+                               "User-Agent": f"ccauth/{VERSION}"}
                     req_bytes = json.dumps(req_body).encode()
                     try:
                         r_ctx = _open_collab_url(url, req_bytes, gem_hdr, timeout=600)
@@ -8132,7 +8229,7 @@ def _stream_responses_sse(url, body_dict, key, timeout=600):
             with os.fdopen(fd, "wb") as f:
                 f.write(json.dumps(body_dict).encode("utf-8"))
             hdr_in = (f"Content-Type: application/json\nAuthorization: Bearer {key}\n"
-                      "User-Agent: codex_cli_rs/0.128.0\n").encode("utf-8")
+                      f"User-Agent: ccauth/{VERSION}\n").encode("utf-8")
             px = system_https_proxy()
             attempts = [None, px] if px else [None]
             for proxy_u in attempts:
@@ -8218,7 +8315,7 @@ def _stream_responses_sse(url, body_dict, key, timeout=600):
             except OSError:
                 pass
     # Fallback when curl is unavailable
-    hdr = {"Content-Type": "application/json", "Authorization": "Bearer " + key, "User-Agent": "codex_cli_rs/0.128.0"}
+    hdr = {"Content-Type": "application/json", "Authorization": "Bearer " + key, "User-Agent": f"ccauth/{VERSION}"}
     resp = _open_collab_url(url, json.dumps(body_dict).encode(), hdr, timeout=timeout)
     try:
         for raw_ln in resp:
@@ -8241,9 +8338,22 @@ def _stream_responses_sse(url, body_dict, key, timeout=600):
 
 
 def collab_codex_request(task, system, text, images=(), wanted_model=None, provider=None, effort="high"):
-    """Send one Codex /v1/responses (with /v1/chat/completions fallback) request for audit, defend or trace."""
+    """Run Codex collaboration via the genuine local `codex exec` CLI first (no client spoofing),
+    falling back to honest ccauth HTTP only when the `codex` binary is not installed."""
     st = collab_state()
     target = wanted_model or (collab_defender(st) if task == "defend" else collab_executor(st))
+    if _find_codex_binary():
+        tmp_wd = tempfile.mkdtemp(prefix="ccauth_codex_ro_")
+        try:
+            prompt_full = (system + "\n\n" + text) if system else text
+            res = collab_run_codex_agent(task, tmp_wd, prompt_full, target,
+                                         provider=provider, read_only=True, images=images, effort=effort)
+            if res is not None:
+                return res
+        finally:
+            shutil.rmtree(tmp_wd, ignore_errors=True)
+        agy_die(f"Codex CLI ({task}) failed across all configured stations.",
+                f"本机 codex exec 执行 {task} 在所有候选站点上均失败，请检查中转站状态或模型可用性")
     cands = collab_codex_candidates(st, target, provider=provider)
     px = system_https_proxy()
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": px, "https": px} if px else {}))
@@ -8299,49 +8409,87 @@ def collab_codex_request(task, system, text, images=(), wanted_model=None, provi
 
 
 def _find_codex_binary():
-    for p in ("/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
-              "/Applications/Codex.app/Contents/Resources/codex"):
+    which = shutil.which("codex")
+    if which:
+        return which
+    for p in ("/opt/homebrew/bin/codex", "/usr/local/bin/codex",
+              "/Applications/Codex.app/Contents/Resources/codex",
+              "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"):
         if os.access(p, os.X_OK):
             return p
-    return shutil.which("codex")
+    return None
 
 
-def collab_run_codex_agent(task_kind, workdir, prompt_text, wanted_model, provider=None, read_only=False):
-    """Run local `codex exec` pointed at the best configured Codex station when available."""
+def collab_run_codex_agent(task_kind, workdir, prompt_text, wanted_model, provider=None,
+                           read_only=False, images=(), effort=None):
+    """Run the genuine local `codex exec` CLI across candidate Codex stations (no client spoofing)."""
     cbin = _find_codex_binary()
     if not cbin:
         return None
     st = collab_state()
     cands = collab_codex_candidates(st, wanted_model, provider=provider)
-    sname, url_v1, key, mdl = cands[0]
     sandbox = "read-only" if read_only else "workspace-write"
-    started = time.time()
-    now_iso = datetime.now().astimezone().isoformat(timespec="seconds")
-    out_msg = tempfile.NamedTemporaryFile(prefix="ccauth_codex_", suffix=".md", delete=False)
-    out_msg.close()
-    cmd = [cbin, "exec", "--skip-git-repo-check", "-C", os.path.abspath(workdir), "-s", sandbox,
-           "-m", mdl, "-c", 'model_provider="ccauth_collab"',
-           "-c", 'model_providers.ccauth_collab.name="ccauth_collab"',
-           "-c", f'model_providers.ccauth_collab.base_url="{url_v1}"',
-           "-c", 'model_providers.ccauth_collab.wire_api="responses"',
-           "-c", 'model_providers.ccauth_collab.env_key="CCAUTH_COLLAB_KEY"',
-           "-o", out_msg.name, "-"]
-    env = dict(os.environ, CCAUTH_COLLAB_KEY=key)
+    img_dir = tempfile.mkdtemp(prefix="ccauth_codex_img_") if images else None
+    img_paths = []
     try:
-        r = subprocess.run(cmd, input=prompt_text.encode("utf-8"), capture_output=True, timeout=1800, env=env)
-        ans = _read_text(out_msg.name) or r.stdout.decode("utf-8", "replace")
-        if r.returncode == 0 and ans.strip():
-            ms = int((time.time() - started) * 1000)
-            _collab_log({"at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "ts": now_iso, "source": "collab",
-                         "task": task_kind, "asked": wanted_model, "model": mdl, "provider": sname,
-                         "route": f"协作:{task_kind}@{sname}(agent)", "ok": True, "status": 200, "ms": ms,
-                         "seconds": round(ms / 1000.0, 1), "user": prompt_text[:200], "reply": ans[:300]})
-            return ans, sname, mdl
-    except Exception:
-        pass
+        if images and img_dir:
+            for idx, (iname, _mime, b64) in enumerate(images, 1):
+                safe = f"{idx:02d}_" + re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(iname) or f"img_{idx}.png")
+                ipath = os.path.join(img_dir, safe)
+                with open(ipath, "wb") as f:
+                    f.write(base64.b64decode(b64))
+                img_paths.append(ipath)
+        for i, (sname, url_v1, key, mdl) in enumerate(cands):
+            started = time.time()
+            now_iso = datetime.now().astimezone().isoformat(timespec="seconds")
+            out_msg = tempfile.NamedTemporaryFile(prefix="ccauth_codex_", suffix=".md", delete=False)
+            out_msg.close()
+            cmd = [cbin, "exec", "--skip-git-repo-check", "-C", os.path.abspath(workdir), "-s", sandbox,
+                   "-m", mdl, "-c", 'model_provider="ccauth_collab"',
+                   "-c", 'model_providers.ccauth_collab.name="ccauth_collab"',
+                   "-c", f'model_providers.ccauth_collab.base_url="{url_v1}"',
+                   "-c", 'model_providers.ccauth_collab.wire_api="responses"',
+                   "-c", 'model_providers.ccauth_collab.env_key="CCAUTH_COLLAB_KEY"',
+                   "-c", "model_providers.ccauth_collab.supports_websockets=false"]
+            if effort:
+                cmd.extend(["-c", f'model_reasoning_effort="{effort}"'])
+            for ip in img_paths:
+                cmd.extend(["-i", ip])
+            cmd.extend(["-o", out_msg.name, "-"])
+            env = dict(os.environ, CCAUTH_COLLAB_KEY=key)
+            flags = 0x08000000 if IS_WIN else 0
+            try:
+                r = subprocess.run(cmd, input=prompt_text.encode("utf-8"), capture_output=True,
+                                   timeout=(240 if read_only else 1800), env=env, creationflags=flags)
+                ans = _read_text(out_msg.name) or r.stdout.decode("utf-8", "replace")
+                ms = int((time.time() - started) * 1000)
+                if r.returncode == 0 and ans.strip():
+                    _collab_log({"at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "ts": now_iso, "source": "collab",
+                                 "task": task_kind, "asked": wanted_model, "model": mdl, "provider": sname,
+                                 "route": f"协作:{task_kind}@{sname}(codex)", "ok": True, "status": 200, "ms": ms,
+                                 "seconds": round(ms / 1000.0, 1), "user": prompt_text[:200], "reply": ans[:300]})
+                    return ans.strip(), sname, mdl
+                err_s = (r.stderr or r.stdout or b"").decode("utf-8", "replace").strip()[:220]
+                _collab_log({"at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "ts": now_iso, "source": "collab",
+                             "task": task_kind, "asked": wanted_model, "model": mdl, "provider": sname,
+                             "route": f"协作:{task_kind}@{sname}(codex)", "ok": False, "status": r.returncode, "ms": ms,
+                             "error": err_s or f"codex exit {r.returncode}"})
+            except Exception as ex:
+                ms = int((time.time() - started) * 1000)
+                _collab_log({"at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "ts": now_iso, "source": "collab",
+                             "task": task_kind, "asked": wanted_model, "model": mdl, "provider": sname,
+                             "route": f"协作:{task_kind}@{sname}(codex)", "ok": False, "status": 0, "ms": ms,
+                             "error": repr(ex)[:200]})
+            finally:
+                if os.path.exists(out_msg.name):
+                    os.unlink(out_msg.name)
+            if i + 1 < len(cands):
+                print(tt(f"codex exec on {sname}:{mdl} failed, trying {cands[i + 1][0]}:{cands[i + 1][3]}",
+                         f"本机 codex exec 在 {sname}:{mdl} 执行失败，改用 {cands[i + 1][0]}:{cands[i + 1][3]}"),
+                      file=sys.stderr)
     finally:
-        if os.path.exists(out_msg.name):
-            os.unlink(out_msg.name)
+        if img_dir:
+            shutil.rmtree(img_dir, ignore_errors=True)
     return None
 
 
@@ -8371,9 +8519,13 @@ def collab_audit_or_defend(task, files, out, note=None, model=None, provider=Non
     if note:
         body = (tt("Extra instruction: ", "额外要求：") + note + "\n\n" + body)
     res = None
-    if agent_mode:
+    if agent_mode and _find_codex_binary():
         wdir = os.path.dirname(os.path.abspath(files[0])) if files else os.getcwd()
-        res = collab_run_codex_agent(task, wdir, system + "\n\n" + body, wanted, provider=provider, read_only=True)
+        res = collab_run_codex_agent(task, wdir, system + "\n\n" + body, wanted,
+                                     provider=provider, read_only=True, images=images, effort=eff)
+        if res is None:
+            agy_die(f"Codex CLI ({task}) failed across all configured stations.",
+                    f"本机 codex exec 执行 {task} 在所有候选站点上均失败，请检查中转站状态或模型可用性")
     if res is None:
         ans, sname, used_m = collab_codex_request(task, system, body, images=images,
                                                   wanted_model=wanted, provider=provider, effort=eff)
@@ -8406,12 +8558,15 @@ def collab_exec_cmd(workdir, task_file, extra_files, out=None, note=None, model=
     if not chunks:
         agy_die("Provide -t <task.md> or --note.", "请通过 -t <任务书.md> 或 --note 提供执行任务说明")
     prompt = "\n\n".join(chunks)
-    res = collab_run_codex_agent("exec", workdir, prompt, wanted, provider=provider, read_only=False)
-    if res is None:
+    if _find_codex_binary():
+        res = collab_run_codex_agent("exec", workdir, prompt, wanted, provider=provider, read_only=False)
+        if res is None:
+            agy_die("Codex CLI (exec) failed across all configured stations.",
+                    "本机 codex exec 执行任务在所有候选站点上均失败，请检查中转站状态或模型可用性")
+        ans, sname, used_m = res
+    else:
         ans, sname, used_m = collab_codex_request("exec", COLLAB_AUDIT_ZH if LANG == "zh" else COLLAB_AUDIT_EN,
                                                   prompt, wanted_model=wanted, provider=provider, effort="high")
-    else:
-        ans, sname, used_m = res
     if out:
         os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
         with open(out, "w", encoding="utf-8") as f:

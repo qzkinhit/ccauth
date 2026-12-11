@@ -929,6 +929,83 @@ class ProbeTests(unittest.TestCase):
         p2 = next(x for x in st2["agy"]["providers"] if x["name"] == "relay-neon")
         self.assertIsNone(p2["pin_model"])
 
+    def test_collab_uses_genuine_local_agy_and_codex_clis_without_spoofing(self):
+        """ccauth collab invokes the real local agy CLI (via documented GEMINI_API_KEY +
+        GOOGLE_GEMINI_BASE_URL + customModelsConfig) and real local codex exec CLI (via
+        documented model_providers), with zero codex_cli_rs UA spoofing in collab."""
+        src = Path(cli.__file__).read_text(encoding="utf-8")
+        collab_start = src.index("COLLAB_LEAD_ZH =")
+        collab_end = src.index("def collab_main(")
+        self.assertNotIn("codex_cli_rs", src[collab_start:collab_end])
+
+        # Setup station + agy provider with gemini-4-neon1 + collab config
+        with contextlib.redirect_stdout(io.StringIO()):
+            cli.acmd_add("ar-test", "https://ar.example.invalid", "sk-ar-secret-1234",
+                         models=["gemini-4-neon1"], force=True)
+        st = cli.collab_state()
+        st.update({"enabled": True, "lead": "claude", "provider": "ar-test",
+                   "codex_provider": "ar-test", "idea_model": "gemini-4-neon1",
+                   "defender": "gpt-6.2-astra"})
+        cli.collab_state_save(st)
+        cli.collab_write_blocks(True)
+
+        claude_md = (self.home / ".claude" / "CLAUDE.md").read_text(encoding="utf-8")
+        self.assertIn("官方 `agy`", claude_md)
+        self.assertIn("官方 `codex exec`", claude_md)
+        self.assertIn("不伪造任何第三方客户端身份", claude_md)
+
+        # Fake agy CLI verifying documented env vars + customModelsConfig
+        fake_agy = self.home / "fake_agy.py"
+        fake_agy.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "args = sys.argv[1:]\n"
+            "cfg = json.loads(args[args.index('--settings') + 1])\n"
+            "assert cfg['modelProvider'] == 'gemini'\n"
+            "cm = cfg['customModelsConfig']['customModels']\n"
+            "entry = next(iter(cm.values()))\n"
+            "assert entry['modelName'] == 'gemini-api://gemini-4-neon1'\n"
+            "assert os.environ['GEMINI_API_KEY'] == 'sk-ar-secret-1234'\n"
+            "assert os.environ['GOOGLE_GEMINI_BASE_URL'] == 'https://ar.example.invalid'\n"
+            "assert 'CLOUD_CODE_URL' not in os.environ\n"
+            "assert os.path.exists('collab_input.md')\n"
+            "print(json.dumps({'response': 'Mock agy CLI ideas OK', 'usage': {'input_tokens': 10, 'output_tokens': 5}}))\n",
+            encoding="utf-8",
+        )
+        fake_agy.chmod(0o755)
+
+        # Fake codex CLI verifying documented model_providers + read-only sandbox + -o output
+        fake_codex = self.home / "fake_codex.py"
+        fake_codex.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, sys\n"
+            "args = sys.argv[1:]\n"
+            "assert args[0] == 'exec'\n"
+            "assert args[args.index('-s') + 1] == 'read-only'\n"
+            "assert args[args.index('-m') + 1] == 'gpt-6.2-astra'\n"
+            "assert os.environ['CCAUTH_COLLAB_KEY'] == 'sk-ar-secret-1234'\n"
+            "out_path = args[args.index('-o') + 1]\n"
+            "prompt = sys.stdin.read()\n"
+            "assert 'Theorem 1' in prompt\n"
+            "open(out_path, 'w', encoding='utf-8').write('Mock codex exec defense OK\\n')\n",
+            encoding="utf-8",
+        )
+        fake_codex.chmod(0o755)
+
+        bg = self.home / "bg.md"
+        bg.write_text("Theorem 1: sample proposition.\n", encoding="utf-8")
+        ideas_out = self.home / "ideas.md"
+        defend_out = self.home / "defend.md"
+
+        with unittest.mock.patch.object(cli, "_find_agy_binary", return_value=str(fake_agy)), \
+                unittest.mock.patch.object(cli, "_find_codex_binary", return_value=str(fake_codex)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            cli.collab_call("ideas", [str(bg)], str(ideas_out), None)
+            cli.collab_audit_or_defend("defend", [str(bg)], str(defend_out))
+
+        self.assertIn("Mock agy CLI ideas OK", ideas_out.read_text(encoding="utf-8"))
+        self.assertIn("Mock codex exec defense OK", defend_out.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()
