@@ -1006,6 +1006,93 @@ class ProbeTests(unittest.TestCase):
         self.assertIn("Mock agy CLI ideas OK", ideas_out.read_text(encoding="utf-8"))
         self.assertIn("Mock codex exec defense OK", defend_out.read_text(encoding="utf-8"))
 
+    def test_sub2api_v1_and_legacy_checkin_support(self):
+        """Sub2API check-in auto-supports both modern /api/v1/check-in (e.g. Qingxiang v0.2.x)
+        and legacy /api/checkin endpoints, preserving existing API keys and recording balance."""
+        checked = {"v1": False, "legacy": False}
+
+        class Sub2Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _send(self, code, obj):
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(n) or b"{}") if n else {}
+                if self.path == "/v1site/api/v1/auth/login" or self.path == "/legacysite/api/v1/auth/login":
+                    if body.get("email") == "u@example.com" and body.get("password") == "pw123":
+                        return self._send(200, {"code": 0, "data": {"access_token": "tok-abc", "expires_in": 3600}})
+                    return self._send(401, {"code": 401, "message": "bad creds"})
+                if self.path == "/v1site/api/v1/check-in":
+                    if self.headers.get("Authorization") != "Bearer tok-abc":
+                        return self._send(401, {"code": "UNAUTHORIZED"})
+                    checked["v1"] = True
+                    return self._send(200, {"code": 0, "data": {
+                        "already_checked_in": False,
+                        "reward_amount": 1.5,
+                        "koi_win": {"won": True, "amount": 2.0},
+                    }})
+                if self.path == "/legacysite/api/checkin":
+                    checked["legacy"] = True
+                    return self._send(200, {"code": 0, "data": {"amount": 0.8}})
+                return self._send(404, {"code": 404, "message": "not found"})
+
+            def do_GET(self):
+                if self.headers.get("Authorization") != "Bearer tok-abc":
+                    return self._send(401, {"code": "UNAUTHORIZED"})
+                if self.path == "/v1site/api/v1/check-in/status":
+                    return self._send(200, {"code": 0, "data": {
+                        "enabled": True,
+                        "checked_in_today": checked["v1"],
+                        "today_reward": 3.5 if checked["v1"] else 1.5,
+                        "balance": 53.5 if checked["v1"] else 50.0,
+                    }})
+                if self.path == "/legacysite/api/checkin/status":
+                    return self._send(200, {"code": 0, "data": {
+                        "can_checkin": not checked["legacy"],
+                        "balance": 10.8 if checked["legacy"] else 10.0,
+                        "next_reset_at": "2026-12-15T00:00:00Z",
+                    }})
+                return self._send(404, {"code": 404, "message": "not found"})
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Sub2Handler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+            # 1. Modern Sub2API v0.2.x (/api/v1/check-in) preserving existing API key
+            cli.station_save("qx-v1", url=base + "/v1site", key="sk-qx-existing-key-1234", checkin_mode="none")
+            cli.station_save("qx-v1", checkin_mode="sub2api", username="u@example.com", password="pw123")
+            self.assertEqual(cli.station_read("qx-v1")["key"], "sk-qx-existing-key-1234")
+            status, got, bal, _rst = cli.agy_sub2api_checkin("qx-v1")
+            self.assertEqual(status, "done")
+            self.assertAlmostEqual(got, 3.5)
+            self.assertAlmostEqual(bal, 53.5)
+            # Second call same day reports already checked in
+            status2, got2, bal2, _rst2 = cli.agy_sub2api_checkin("qx-v1")
+            self.assertEqual(status2, "already")
+            self.assertAlmostEqual(got2, 3.5)
+            self.assertAlmostEqual(bal2, 53.5)
+
+            # 2. Legacy Sub2API (/api/checkin) auto-fallback on 404
+            cli.station_save("sub2-old", url=base + "/legacysite", checkin_mode="sub2api",
+                             username="u@example.com", password="pw123")
+            st_old, got_old, bal_old, rst_old = cli.agy_sub2api_checkin("sub2-old")
+            self.assertEqual(st_old, "done")
+            self.assertAlmostEqual(got_old, 0.8)
+            self.assertAlmostEqual(bal_old, 10.8)
+            self.assertEqual(rst_old, "2026-12-15T00:00:00Z")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

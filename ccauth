@@ -40,7 +40,7 @@ if os.name == "nt":
 else:
     import fcntl
 
-VERSION = "1.8.4"
+VERSION = "1.8.5"
 NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
 RESERVED = {"save", "use", "list", "ls", "status", "current", "rm", "remove",
             "help", "version", "path", "gemini", "agy", "official", "codex", "state", "collab",
@@ -2855,59 +2855,130 @@ def agy_sub2api_call(name, path, method="GET", body=None):
     path_ = os.path.join(agy_sites_dir(), name + ".json")
     site = _read_json(path_, {}) or {}
     base = site["url"].rstrip("/")
+    direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def send(p, m, b, token):
         h = {"Content-Type": "application/json", "User-Agent": AGY_UA}
         if token:
             h["Authorization"] = "Bearer " + token
-        req = urllib.request.Request(base + p, headers=h, method=m,
-                                     data=None if b is None else json.dumps(b).encode())
-        try:
-            with urllib.request.urlopen(req, timeout=30) as r:
-                return r.status, _json_body(r.read())
-        except urllib.error.HTTPError as e:
+        data_bytes = None if b is None else json.dumps(b).encode()
+        last_err = None
+        for op in (direct, urllib.request.build_opener()):
+            req = urllib.request.Request(base + p, headers=h, method=m, data=data_bytes)
             try:
-                return e.code, _json_body(e.read())
-            except Exception:
-                return e.code, {}
+                with op.open(req, timeout=30) as r:
+                    return r.status, _json_body(r.read())
+            except urllib.error.HTTPError as e:
+                try:
+                    return e.code, _json_body(e.read())
+                except Exception:
+                    return e.code, {}
+            except Exception as ex:
+                last_err = ex
+        raise last_err
 
     def login():
+        if site.get("refresh_token") and not (site.get("username") and site.get("password")):
+            code, d = send("/api/v1/auth/refresh", "POST", {"refresh_token": site["refresh_token"]}, None)
+            data = d.get("data") or {}
+            if code == 200 and data.get("access_token"):
+                site["access_token"] = data["access_token"]
+                if data.get("refresh_token"):
+                    site["refresh_token"] = data["refresh_token"]
+                site["token_exp"] = time.time() + float(data.get("expires_in") or 3600) - 60
+                _write_private(path_, json.dumps(site, indent=2, ensure_ascii=False))
+                return site["access_token"]
+        if not site.get("username") or not site.get("password"):
+            raise RuntimeError(tt("Sub2API login requires email and password",
+                                  "Sub2API 签到需要先配置登录邮箱与密码"))
         code, d = send("/api/v1/auth/login", "POST", {"email": site["username"], "password": site["password"]}, None)
         data = d.get("data") or {}
         if code != 200 or not data.get("access_token"):
             raise RuntimeError(d.get("message") or f"login failed (HTTP {code})")
         site["access_token"] = data["access_token"]
+        if data.get("refresh_token"):
+            site["refresh_token"] = data["refresh_token"]
         site["token_exp"] = time.time() + float(data.get("expires_in") or 3600) - 60
-        _write_private(path_, json.dumps(site, indent=2))
+        _write_private(path_, json.dumps(site, indent=2, ensure_ascii=False))
         return site["access_token"]
 
     token = site.get("access_token") if (site.get("token_exp") or 0) > time.time() else None
     token = token or login()
     code, d = send(path, method, body, token)
-    if code == 401 or d.get("code") == 401:
+    if code == 401 or d.get("code") in (401, "UNAUTHORIZED"):
         code, d = send(path, method, body, login())
     return code, d
 
 
+def _agy_sub2api_status_raw(name):
+    """Fetch Sub2API check-in status, auto-supporting both modern (/api/v1/check-in) and legacy (/api/checkin)."""
+    path_ = os.path.join(agy_sites_dir(), name + ".json")
+    site = _read_json(path_, {}) or {}
+    pref = site.get("checkin_api")
+    order = (["v1", "legacy"] if pref != "legacy" else ["legacy", "v1"])
+    endpoints = {
+        "v1": ("/api/v1/check-in/status", "/api/v1/check-in"),
+        "legacy": ("/api/checkin/status", "/api/checkin"),
+    }
+    last_code, last_d = 0, {}
+    for kind in order:
+        st_ep, post_ep = endpoints[kind]
+        code, d = agy_sub2api_call(name, st_ep)
+        if code == 404:
+            last_code, last_d = code, d
+            continue
+        if code != 200 or d.get("code") not in (0, None):
+            raise RuntimeError(d.get("message") or f"status failed (HTTP {code})")
+        data = dict(d.get("data") or {})
+        if kind == "v1":
+            enabled = data.get("enabled", True)
+            checked = bool(data.get("checked_in_today"))
+            data["can_checkin"] = bool(enabled) and not checked
+            if data.get("balance") is None:
+                mc, md = agy_sub2api_call(name, "/api/v1/auth/me")
+                if mc == 200 and isinstance(md.get("data"), dict) and md["data"].get("balance") is not None:
+                    data["balance"] = md["data"]["balance"]
+        if site.get("checkin_api") != kind:
+            site = _read_json(path_, {}) or site
+            site["checkin_api"] = kind
+            _write_private(path_, json.dumps(site, indent=2, ensure_ascii=False))
+        return data, kind, post_ep
+    raise RuntimeError(last_d.get("message") or f"check-in status endpoint not found (HTTP {last_code})")
+
+
 def agy_sub2api_status(name):
-    code, d = agy_sub2api_call(name, "/api/checkin/status")
-    if d.get("code") != 0:
-        raise RuntimeError(d.get("message") or f"status failed (HTTP {code})")
-    return d.get("data") or {}
+    data, _kind, _post_ep = _agy_sub2api_status_raw(name)
+    return data
 
 
 def agy_sub2api_checkin(name):
-    """Sub2API sites with a check-in page that resets at a fixed time. Returns (status, awarded, balance, next reset)."""
-    st = agy_sub2api_status(name)
+    """Sub2API sites with a check-in page (supports both /api/v1/check-in and legacy /api/checkin).
+    Returns (status, awarded, balance, next reset)."""
+    st, kind, post_ep = _agy_sub2api_status_raw(name)
+    if kind == "v1" and st.get("enabled") is False:
+        raise RuntimeError(tt("check-in is disabled on this site", "该站点当前未开启签到功能"))
     if not st.get("can_checkin"):
-        return "already", None, st.get("balance"), st.get("next_reset_at")
-    code, d = agy_sub2api_call(name, "/api/checkin", "POST")
+        today_r = st.get("today_reward")
+        return ("already",
+                float(today_r) if isinstance(today_r, (int, float)) and today_r > 0 else None,
+                st.get("balance"), st.get("next_reset_at"))
+    code, d = agy_sub2api_call(name, post_ep, "POST", {})
     if code == 409 or d.get("code") == 409:
         st = agy_sub2api_status(name)
         return "already", None, st.get("balance"), st.get("next_reset_at")
-    if d.get("code") != 0:
+    if code not in (200, 201) or d.get("code") not in (0, None):
         raise RuntimeError(d.get("message") or f"check-in failed (HTTP {code})")
-    got = (d.get("data") or {}).get("amount")
+    res = d.get("data") or {}
+    if res.get("already_checked_in"):
+        st = agy_sub2api_status(name)
+        today_r = st.get("today_reward")
+        return ("already",
+                float(today_r) if isinstance(today_r, (int, float)) and today_r > 0 else None,
+                st.get("balance"), st.get("next_reset_at"))
+    got = res.get("reward_amount") if res.get("reward_amount") is not None else res.get("amount")
+    koi = res.get("koi_win") if isinstance(res.get("koi_win"), dict) else {}
+    if koi.get("won") and isinstance(koi.get("amount"), (int, float)):
+        got = (float(got) if got is not None else 0.0) + float(koi["amount"])
     st = agy_sub2api_status(name)
     return "done", float(got) if got is not None else None, st.get("balance"), st.get("next_reset_at")
 
@@ -3414,9 +3485,10 @@ def acmd_site(name, url, user, uid, token):
         url = "https://" + url
     if not uid and not token and agy_is_sub2api(url):
         os.makedirs(agy_sites_dir(), exist_ok=True)
-        _write_private(os.path.join(agy_sites_dir(), name + ".json"),
-                       json.dumps({"name": name, "url": url.rstrip("/"), "username": user, "password": pw,
-                                   "mode": "sub2api"}, indent=2))
+        spath = os.path.join(agy_sites_dir(), name + ".json")
+        existing = _read_json(spath, {}) or {}
+        existing.update({"name": name, "url": url.rstrip("/"), "username": user, "password": pw, "mode": "sub2api"})
+        _write_private(spath, json.dumps(existing, indent=2, ensure_ascii=False))
         st = agy_sub2api_status(name)   # logs in once to check the password
         print(tt(f"Saved Sub2API check-in site {name} ({url}); balance ${float(st.get('balance') or 0):.2f}.",
                  f"已保存 Sub2API 签到站点 {name}（{url}），当前余额 ${float(st.get('balance') or 0):.2f}"))
@@ -3604,6 +3676,10 @@ def station_save(name, url=None, key=None, clear_key=False, checkin_mode=None,
             s_out.pop("access_token", None)
         if final_pw:
             s_out["password"] = final_pw
+        if cmode == "sub2api" and ((username is not None and final_user != cur.get("username")) or password):
+            s_out.pop("access_token", None)
+            s_out.pop("token_exp", None)
+            s_out.pop("refresh_token", None)
         if cmode == "browser" and not s_out.get("profile"):
             s_out["profile"] = agy_browser_profile(name)
 
@@ -3911,6 +3987,8 @@ def agy_checkin_all(names=None, force_all=False):
                       "status": "error" if status == "nobonus" else status, "awarded": got,
                       "error": word if status == "nobonus" else None, "next_reset": reset,
                       "last_done": last_done}
+            if bal is not None:
+                station_record_balance(n, left=bal)
             ok = ok and status != "nobonus"
         except Exception as e:
             ok = False
