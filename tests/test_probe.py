@@ -1093,6 +1093,49 @@ class ProbeTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_responses_sse_early_stop_on_output_delta_and_keepalive_timeout(self):
+        """Streaming /v1/responses probes succeed immediately once real output_text.delta tokens
+        arrive (even if the relay holds the SSE stream open), while keep-alive-only hangs still time out."""
+        def stream_then_hang(w):
+            try:
+                w.write(b": keep-alive\n\n")
+                w.write(b'event: response.created\ndata: {"type":"response.created","response":{"id":"r1"}}\n\n')
+                w.write(b'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"def two_sum(nums, target):"}\n\n')
+                w.flush()
+                # Simulate a relay that never closes the SSE stream or takes >30s to finish
+                for _ in range(40):
+                    time.sleep(0.1)
+                    w.write(b": keep-alive\n\n")
+                    w.flush()
+            except OSError:
+                pass
+
+        def keepalive_only(w):
+            try:
+                for _ in range(40):
+                    w.write(b": keep-alive\n\n")
+                    w.flush()
+                    time.sleep(0.05)
+            except OSError:
+                pass
+
+        def answer(path, body):
+            if body is None:
+                return 200, catalog("gpt-6.3-astra", "gpt-6-hang")
+            if body.get("model") == "gpt-6.3-astra":
+                return 200, stream_then_hang
+            return 200, keepalive_only
+
+        root, _ = self.relay(answer)
+        self.save("sub2-stream", root)
+        with patch.object(cli, "PROBE_TIMEOUT", 0.5):
+            rows, _ = self.probe(targets=["gpt-6.3-astra", "gpt-6-hang"])
+        by_m = {r["model"]: r for r in rows}
+        self.assertIs(by_m["gpt-6.3-astra"]["available"], True)
+        self.assertLess(by_m["gpt-6.3-astra"]["elapsed_ms"], 1500)
+        self.assertIs(by_m["gpt-6-hang"]["available"], False)
+        self.assertEqual(by_m["gpt-6-hang"]["reason"], "请求超时")
+
 
 if __name__ == "__main__":
     unittest.main()

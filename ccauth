@@ -40,7 +40,7 @@ if os.name == "nt":
 else:
     import fcntl
 
-VERSION = "1.8.5"
+VERSION = "1.8.6"
 NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
 RESERVED = {"save", "use", "list", "ls", "status", "current", "rm", "remove",
             "help", "version", "path", "gemini", "agy", "official", "codex", "state", "collab",
@@ -9132,7 +9132,7 @@ Agent workflows:
 
 # ---- model availability probes --------------------------------------------
 
-PROBE_TIMEOUT = 30
+PROBE_TIMEOUT = 60
 PROBE_INTERVAL = 2.4
 PROBE_DAILY_MAX = 2
 PROBE_WORKERS = 3
@@ -9174,6 +9174,8 @@ PROBE_TARGET_SHORTHANDS = {
     "6-astra": "gpt-6-astra",
     "6.1-astra": "gpt-6-astra",
     "6.2-astra": "gpt-6.2-astra",
+    "6.3-astra": "gpt-6.3-astra",
+    "6.3-sol": "gpt-6.3-sol",
 }
 
 
@@ -9416,8 +9418,13 @@ def _probe_http(site, path, body, cursor=None):
         headers = ["x-goog-api-key: " + key]
         ua = "codex_cli_rs/0.128.0"
     headers.append("User-Agent: " + ua)
+    stream_resp = (path == PROBE_RESPONSES and isinstance(body, dict) and bool(body.get("stream")))
     base_args = ["curl", "-q", "--silent", "--globoff", "--max-time", str(PROBE_TIMEOUT),
-                 "--max-filesize", "8388608", "--write-out", "\n%{http_code}", "--header", "@-"]
+                 "--max-filesize", "8388608", "--header", "@-"]
+    if stream_resp:
+        base_args.extend(["--no-buffer", "--include"])
+    else:
+        base_args.extend(["--write-out", "\n%{http_code}"])
     if body is not None:
         headers.append("Content-Type: application/json")
         base_args.extend(["--data-binary", json.dumps(body)])
@@ -9425,12 +9432,100 @@ def _probe_http(site, path, body, cursor=None):
     full_url = site["root"] + path + query
     host = urllib.parse.urlsplit(site["root"]).hostname or ""
     px = "" if host in ("127.0.0.1", "localhost", "::1") else system_https_proxy()
+    errors = {6: tt("DNS lookup failed", "域名解析失败"), 7: tt("Connection failed", "连接失败"),
+              28: tt("Request timed out", "请求超时"), 35: tt("TLS handshake failed", "TLS 握手失败"),
+              60: tt("Invalid TLS certificate", "TLS 证书无效"), 63: tt("Response too large", "响应过大")}
 
     def run_curl(proxy_url=None):
         args = list(base_args)
         if proxy_url:
             args.extend(["--proxy", proxy_url])
         args.extend(["--url", full_url])
+        if stream_resp:
+            try:
+                proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL)
+            except OSError:
+                return None, b"", tt("Could not start curl", "无法启动 curl")
+            try:
+                proc.stdin.write(("\n".join(headers) + "\n").encode())
+                proc.stdin.close()
+            except OSError:
+                pass
+            code, in_headers, status_line = None, True, b""
+            body_chunks, body_bytes = [], 0
+            ev_name, delta_chars, early_stop, too_large = "", 0, False, False
+            try:
+                for line in proc.stdout:
+                    if in_headers:
+                        stripped = line.strip()
+                        if not stripped:
+                            if code == 100 or (proxy_url and b"connection established" in status_line.lower()):
+                                code, status_line = None, b""
+                                continue
+                            if code is not None:
+                                in_headers = False
+                            continue
+                        if code is None and stripped.startswith(b"HTTP/"):
+                            status_line = stripped
+                            parts = stripped.split()
+                            if len(parts) >= 2 and parts[1].isdigit():
+                                code = int(parts[1])
+                        continue
+                    body_chunks.append(line)
+                    body_bytes += len(line)
+                    if body_bytes > 8388608:
+                        too_large = True
+                        break
+                    s = line.strip()
+                    if not s or s.startswith(b"event:"):
+                        ev_name = s[6:].strip().decode("ascii", "ignore") if s.startswith(b"event:") else ""
+                        continue
+                    if code and 200 <= code < 300 and s.startswith(b"data:"):
+                        payload_b = s[5:].strip()
+                        if payload_b == b"[DONE]":
+                            early_stop = True
+                            break
+                        try:
+                            ev = json.loads(payload_b)
+                        except (ValueError, RecursionError):
+                            continue
+                        if not isinstance(ev, dict):
+                            continue
+                        kind = ev.get("type") or ev_name
+                        if kind in ("response.completed", "response.incomplete", "response.failed", "error") or ev.get("error"):
+                            early_stop = True
+                            break
+                        if kind == "response.output_text.delta" and isinstance(ev.get("delta"), str):
+                            delta_chars += len(ev["delta"].strip())
+                            if delta_chars >= 12:
+                                early_stop = True
+                                break
+                        elif kind == "response.output_text.done" and isinstance(ev.get("text"), str) and ev["text"].strip():
+                            early_stop = True
+                            break
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=2)
+                if proc.stdout:
+                    try:
+                        proc.stdout.close()
+                    except OSError:
+                        pass
+            raw = b"".join(body_chunks)
+            if too_large:
+                return code, raw, errors[63]
+            if early_stop:
+                return code, raw, ""
+            rc = proc.returncode or 0
+            error = errors.get(rc, tt("Transfer failed", "传输失败")) if rc else ""
+            return code, raw, error
+
         try:
             proc = subprocess.run(args, input=("\n".join(headers) + "\n").encode(), stdout=subprocess.PIPE,
                                   stderr=subprocess.DEVNULL, timeout=PROBE_TIMEOUT + 1)
@@ -9440,9 +9535,6 @@ def _probe_http(site, path, body, cursor=None):
             return None, b"", tt("Could not start curl", "无法启动 curl")
         raw, _, status = proc.stdout.rpartition(b"\n")
         code = int(status) if len(status) == 3 and status.isdigit() and status != b"000" else None
-        errors = {6: tt("DNS lookup failed", "域名解析失败"), 7: tt("Connection failed", "连接失败"),
-                  28: tt("Request timed out", "请求超时"), 35: tt("TLS handshake failed", "TLS 握手失败"),
-                  60: tt("Invalid TLS certificate", "TLS 证书无效"), 63: tt("Response too large", "响应过大")}
         error = errors.get(proc.returncode, tt("Transfer failed", "传输失败")) if proc.returncode else ""
         return code, raw, error
 
@@ -9462,6 +9554,7 @@ def _probe_document(path, raw):
         pass
     if path == PROBE_RESPONSES:
         event_name = ""
+        deltas = []
         for line in raw.splitlines():
             if line.startswith(b"event:") or not line:
                 event_name = line[6:].strip().decode("ascii", "ignore")
@@ -9477,9 +9570,16 @@ def _probe_document(path, raw):
             kind = event.get("type") or event_name
             if kind in ("error", "response.failed") or event.get("error"):
                 return {"error": event}
+            if kind == "response.output_text.delta" and isinstance(event.get("delta"), str):
+                deltas.append(event["delta"])
+            elif kind == "response.output_text.done" and isinstance(event.get("text"), str) and event["text"]:
+                deltas.append(event["text"])
             response = event.get("response")
             if kind in ("response.completed", "response.incomplete") and isinstance(response, dict) and response:
                 return {"object": "response", "status": kind.split(".")[1], **response}
+        text = "".join(deltas).strip()
+        if text:
+            return {"object": "response", "status": "completed", "output_text": text}
     return {}
 
 
