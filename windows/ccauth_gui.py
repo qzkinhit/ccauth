@@ -817,7 +817,7 @@ class App:
             return
         code, cur_key = run_cli(["station", "key", name], timeout=15)
         new_k = simpledialog.askstring("查看 / 修改 API Key", f"站点 {name} 的 API Key：",
-                                       initialvalue=cur_key if code == 0 else "", parent=self.root)
+                                       initialvalue=cur_key.strip() if code == 0 else "", parent=self.root)
         if new_k is not None and new_k.strip():
             st = next((x for x in (self.state.get("stations") or []) if x["name"] == name), {})
             self.run(["station", "save", name, "--url", st.get("url") or "", "--key", new_k.strip()])

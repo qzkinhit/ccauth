@@ -2934,6 +2934,7 @@ struct StationEditSheet: View {
     @State private var apiKey = ""
     @State private var keyLoaded = false
     @State private var showPlainKey = false
+    @State private var copiedKey = false
     @State private var clearKey = false
     @State private var checkinMode: String
     @State private var username: String
@@ -2952,10 +2953,42 @@ struct StationEditSheet: View {
     func revealKey() {
         Task {
             let (code, text) = await Runner.exec(["station", "key", station.name])
-            if code == 0 {
-                apiKey = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                keyLoaded = true
-                showPlainKey = true
+            await MainActor.run {
+                if code == 0 {
+                    apiKey = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    keyLoaded = true
+                    showPlainKey = true
+                }
+            }
+        }
+    }
+
+    func copyKey() {
+        let copyAndFlash: (String) -> Void = { val in
+            guard !val.isEmpty else { return }
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(val, forType: .string)
+            copiedKey = true
+            Task {
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                await MainActor.run { copiedKey = false }
+            }
+        }
+        let trimmed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            copyAndFlash(trimmed)
+            return
+        }
+        guard station.has_key else { return }
+        Task {
+            let (code, text) = await Runner.exec(["station", "key", station.name])
+            await MainActor.run {
+                if code == 0 {
+                    let k = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    apiKey = k
+                    keyLoaded = true
+                    copyAndFlash(k)
+                }
             }
         }
     }
@@ -2978,19 +3011,11 @@ struct StationEditSheet: View {
                     }
 
                     Divider()
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 8) {
-                            Text("API Key").fixedSize()
-                            if showPlainKey {
-                                TextField(station.has_key ? "留空保持原 Key 不变，或点右侧读取" : "sk-...", text: $apiKey, axis: .vertical)
-                                    .lineLimit(1...3)
-                                    .textFieldStyle(.roundedBorder)
-                                    .appFont(.monoBody)
-                            } else {
-                                SecureField(station.has_key ? "留空保持原 Key 不变，或点右侧读取" : "sk-...", text: $apiKey)
-                                    .textFieldStyle(.roundedBorder)
-                            }
-                            Button(showPlainKey ? "隐藏" : (keyLoaded ? "显示" : "读取当前 Key")) {
+                            Text("API Key").appFont(.body).bold().fixedSize()
+                            Spacer()
+                            Button(showPlainKey ? "隐藏明文" : (keyLoaded ? "显示明文" : "读取当前 Key")) {
                                 if !keyLoaded && station.has_key {
                                     revealKey()
                                 } else {
@@ -2998,13 +3023,40 @@ struct StationEditSheet: View {
                                 }
                             }
                             .fixedSize(horizontal: true, vertical: false)
-                            if !apiKey.isEmpty {
-                                Button("复制") {
-                                    NSPasteboard.general.clearContents()
-                                    NSPasteboard.general.setString(apiKey, forType: .string)
-                                }
-                                .fixedSize(horizontal: true, vertical: false)
+                            Button(copiedKey ? "已复制" : "复制 Key") {
+                                copyKey()
                             }
+                            .disabled(apiKey.isEmpty && !station.has_key)
+                            .fixedSize(horizontal: true, vertical: false)
+                        }
+                        if showPlainKey {
+                            TextField(station.has_key ? "留空保持原 Key 不变，或点右上角读取" : "sk-...", text: $apiKey)
+                                .textFieldStyle(.roundedBorder)
+                                .appFont(.monoBody)
+                                .frame(maxWidth: .infinity)
+                        } else {
+                            SecureField(station.has_key ? "留空保持原 Key 不变，或点右上角读取" : "sk-...", text: $apiKey)
+                                .textFieldStyle(.roundedBorder)
+                                .frame(maxWidth: .infinity)
+                        }
+                        if showPlainKey && !apiKey.isEmpty {
+                            ScrollView(.horizontal, showsIndicators: true) {
+                                Text(apiKey)
+                                    .appFont(.monoBody)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .textSelection(.enabled)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 6)
+                            }
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(Color(nsColor: .textBackgroundColor))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .stroke(Color(nsColor: .separatorColor), lineWidth: 1)
+                            )
                         }
                         if station.has_key {
                             Toggle("清空已保存的 API Key", isOn: $clearKey).appFont(.note)
@@ -3096,7 +3148,7 @@ struct StationEditSheet: View {
             }
         }
         .padding(22)
-        .frame(width: round(650 * min(uiScale, 1.25)), height: round((checkinMode == "none" ? 330 : 540) * min(uiScale, 1.25)))
+        .frame(width: round(680 * min(uiScale, 1.25)), height: round((checkinMode == "none" ? 390 : 590) * min(uiScale, 1.25)))
     }
 }
 
