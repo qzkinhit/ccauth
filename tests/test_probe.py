@@ -818,17 +818,37 @@ class ProbeTests(unittest.TestCase):
         self.assertIn('model_provider = "custom"', cfg_txt)
         self.assertIn('model = "gpt-6.2-sol"', cfg_txt)
         self.assertIn('base_url = "https://relay-direct.example.net/v1"', cfg_txt)
+        self.assertIn('model_catalog_json =', cfg_txt)
         self.assertIn("requires_openai_auth = true", cfg_txt)
         self.assertIn("supports_websockets = false", cfg_txt)
         self.assertNotIn("127.0.0.1:18766", cfg_txt)
         self.assertNotIn("experimental_bearer_token", cfg_txt)
         self.assertIn("[mcp_servers.exa]", cfg_txt)
 
+        # Verify generated model catalog exposes configurable reasoning levels even when models_cache has only "none"
+        (codex_dir / "models_cache.json").write_text(json.dumps({
+            "models": [{
+                "slug": "gpt-6.3-astra",
+                "display_name": "gpt-6.3-astra",
+                "default_reasoning_level": "none",
+                "supported_reasoning_levels": [{"effort": "none", "description": "none"}],
+                "supports_reasoning_effort_updates": False,
+                "experimental_supported_tools": [],
+                "input_modalities": ["text"],
+            }]
+        }), encoding="utf-8")
+
         # 3. Change direct model cleanly without enabling split routing
         with contextlib.redirect_stdout(io.StringIO()):
-            cli.codex_main(["direct-model", "gpt-6.2-astra"])
-        self.assertIn('model = "gpt-6.2-astra"', (codex_dir / "config.toml").read_text(encoding="utf-8"))
-        self.assertEqual(cli.gui_state()["codex"]["direct_model"], "gpt-6.2-astra")
+            cli.codex_main(["direct-model", "gpt-6.3-astra"])
+        self.assertIn('model = "gpt-6.3-astra"', (codex_dir / "config.toml").read_text(encoding="utf-8"))
+        self.assertEqual(cli.gui_state()["codex"]["direct_model"], "gpt-6.3-astra")
+        cat_data = json.loads(Path(cli.codex_catalog_path()).read_text(encoding="utf-8"))
+        m_entry = next(m for m in cat_data["models"] if m["slug"] == "gpt-6.3-astra")
+        efforts = [e["effort"] for e in m_entry["supported_reasoning_levels"]]
+        self.assertEqual(efforts, ["low", "medium", "high", "xhigh", "max", "ultra"])
+        self.assertTrue(m_entry["supports_reasoning_effort_updates"])
+        self.assertIn("image", m_entry["input_modalities"])
 
         # 4. Switch back to official without specifying a profile name -> auto-restores backed-up official OAuth!
         with contextlib.redirect_stdout(io.StringIO()):
@@ -837,6 +857,7 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(auth_restored["tokens"]["access_token"], "official-access-tok-123")
         cfg_off = (codex_dir / "config.toml").read_text(encoding="utf-8")
         self.assertNotIn('model_provider = "custom"', cfg_off)
+        self.assertNotIn("model_catalog_json", cfg_off)
         self.assertEqual(cli.gui_state()["codex"]["active_mode"], "official")
 
     def test_agy_neon1_mapping_and_model_picker_injection(self):

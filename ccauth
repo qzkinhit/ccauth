@@ -40,7 +40,7 @@ if os.name == "nt":
 else:
     import fcntl
 
-VERSION = "1.8.8"
+VERSION = "1.8.9"
 NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
 RESERVED = {"save", "use", "list", "ls", "status", "current", "rm", "remove",
             "help", "version", "path", "gemini", "agy", "official", "codex", "state", "collab",
@@ -5795,6 +5795,16 @@ def codex_request_log():
     return os.path.join(codex_store(), "requests.jsonl")
 
 
+CODEX_DEFAULT_REASONING_LEVELS = [
+    {"effort": "low", "description": "Fast responses with lighter reasoning"},
+    {"effort": "medium", "description": "Balances speed and reasoning depth for everyday tasks"},
+    {"effort": "high", "description": "Greater reasoning depth for complex problems"},
+    {"effort": "xhigh", "description": "Extra high reasoning depth for complex problems"},
+    {"effort": "max", "description": "Maximum reasoning depth for the hardest problems"},
+    {"effort": "ultra", "description": "Maximum reasoning with automatic task delegation"},
+]
+
+
 def codex_catalog_entries(path):
     try:
         d = _read_json(path, {}) or {}
@@ -5803,15 +5813,134 @@ def codex_catalog_entries(path):
         return []
 
 
+def _codex_catalog_has_reasoning(entry):
+    if not isinstance(entry, dict):
+        return False
+    lvls = entry.get("supported_reasoning_levels") or []
+    efforts = [x.get("effort") if isinstance(x, dict) else x for x in lvls]
+    return any(e and e != "none" for e in efforts)
+
+
+def _codex_catalog_sources(orig_path=None):
+    home = os.path.dirname(codex_config_path())
+    ccs = codex_catalog_entries(os.path.join(home, "cc-switch-model-catalog.json"))
+    orig = codex_catalog_entries(orig_path) if (orig_path and orig_path != codex_catalog_path()) else []
+    cache = codex_catalog_entries(os.path.join(home, "models_cache.json"))
+    # Prefer entries that already carry configurable reasoning levels over bare relay stubs (e.g. Sub2API).
+    rich = [m for m in (ccs + orig + cache) if _codex_catalog_has_reasoning(m)]
+    if rich:
+        template = rich[0]
+    elif ccs or orig or cache:
+        template = (ccs or orig or cache)[0]
+    else:
+        template = {
+            "slug": "gpt-6.3-astra",
+            "display_name": "gpt-6.3-astra",
+            "description": "Coding model routed through ccauth.",
+            "default_reasoning_level": "medium",
+            "supported_reasoning_levels": copy.deepcopy(CODEX_DEFAULT_REASONING_LEVELS),
+            "default_reasoning_summary": "auto",
+            "default_verbosity": "medium",
+            "shell_type": "unified_exec",
+            "apply_patch_tool_type": "freeform",
+            "visibility": "list",
+            "supported_in_api": True,
+            "priority": 0,
+            "additional_speed_tiers": [],
+            "service_tiers": [],
+            "availability_nux": None,
+            "upgrade": None,
+            "base_instructions": "",
+            "experimental_supported_tools": [],
+            "include_apps_usage_instructions": True,
+            "include_plugin_usage_instructions": True,
+            "include_skills_usage_instructions": True,
+            "supports_reasoning_summaries": True,
+            "supports_reasoning_effort_updates": True,
+            "supports_parallel_tool_calls": True,
+            "supports_experimental_context": False,
+            "supports_image_detail_original": True,
+            "supports_search_tool": True,
+            "support_verbosity": True,
+            "node_repl_auto_review_required": False,
+            "node_repl_disabled": False,
+            "use_responses_lite": False,
+            "web_search_tool_type": "text_and_image",
+            "input_modalities": ["text", "image"],
+            "context_window": 272000,
+            "max_context_window": 272000,
+            "effective_context_window_percent": 95,
+            "truncation_policy": {"mode": "tokens", "limit": 10000},
+        }
+    known_rich = {}
+    for e in cache + orig + ccs:
+        if _codex_catalog_has_reasoning(e):
+            known_rich[e["slug"]] = e
+    return template, known_rich, ccs, orig, cache
+
+
+def _codex_enrich_catalog_entry(base_entry, slug, priority, description=None, keep_display_name=False):
+    e = copy.deepcopy(base_entry)
+    e["slug"] = slug
+    e["visibility"] = "list"
+    e["priority"] = priority
+    e["supported_in_api"] = True
+    if not keep_display_name or not e.get("display_name"):
+        e["display_name"] = slug
+    if description:
+        e["description"] = description
+    if not _codex_catalog_has_reasoning(e):
+        e["supported_reasoning_levels"] = copy.deepcopy(CODEX_DEFAULT_REASONING_LEVELS)
+    if not e.get("default_reasoning_level") or e.get("default_reasoning_level") == "none":
+        e["default_reasoning_level"] = "medium"
+    e["supports_reasoning_effort_updates"] = True
+    e["supports_reasoning_summaries"] = True
+    mods = list(e.get("input_modalities") or ["text"])
+    if "image" not in mods:
+        mods.append("image")
+    e["input_modalities"] = mods
+    e.pop("upgrade", None)
+    return e
+
+
+def codex_write_direct_catalog(station_name, active_model, st=None):
+    """Build ~/.ccauth/codex/model-catalog.json for pure third-party direct mode so Codex App
+    exposes configurable reasoning effort (low..ultra) even when the relay's /v1/models omits metadata."""
+    st = st if st is not None else codex_state()
+    template, known_rich, _, _, _ = _codex_catalog_sources(st.get("orig_catalog"))
+    models = []
+    if active_model:
+        models.append(active_model)
+    if station_name:
+        for m in station_probed_models(station_name, available=True):
+            if m and not m.lower().startswith("gemini") and "cc-format" not in m.lower() and m not in models:
+                models.append(m)
+        info = station_read(station_name) or {}
+        for m in info.get("models") or []:
+            if m and not m.lower().startswith("gemini") and "cc-format" not in m.lower() and m not in models:
+                models.append(m)
+    if not models:
+        return None
+    out = []
+    desc_default = (tt(f"Direct relay via {station_name} (ccauth)", f"经 {station_name} 直连（ccauth）")
+                    if station_name else tt("Direct relay model (ccauth)", "中转直连模型（ccauth）"))
+    for i, slug in enumerate(models):
+        rich = known_rich.get(slug)
+        e = _codex_enrich_catalog_entry(rich or template, slug, i,
+                                        description=None if rich else desc_default,
+                                        keep_display_name=bool(rich))
+        out.append(e)
+    path = codex_catalog_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    data = json.dumps({"models": out}, ensure_ascii=False, indent=1)
+    if _read_text(path) != data:
+        _write_private(path, data)
+    return path
+
+
 def codex_write_catalog(st):
     """A model catalog for the Codex picker: the relay's Gemini models, then the subagent models."""
-    home = os.path.dirname(codex_config_path())
-    cache = codex_catalog_entries(os.path.join(home, "models_cache.json"))
-    orig = codex_catalog_entries(st["orig_catalog"]) if st.get("orig_catalog") else []
-    ccs = codex_catalog_entries(os.path.join(home, "cc-switch-model-catalog.json"))
-    template = (cache or orig or ccs or [None])[0]
-    if template is None:
-        return None
+    template, known_rich, ccs, orig, _ = _codex_catalog_sources(st.get("orig_catalog"))
     relay_info = station_read(st["relay"]) or {}
     prov = _read_json(os.path.join(agy_provider_dir(), st["relay"] + ".json"), {}) or {}
     order = {fam: i for i, fam in enumerate(AGY_MODEL_PREFERENCE)}
@@ -5829,25 +5958,23 @@ def codex_write_catalog(st):
              [e["slug"] for e in orig + ccs]:
         if m and m not in subs and m not in gem:
             subs.append(m)
-    known = {e["slug"]: e for e in cache + orig + ccs}
     out = []
     for i, slug in enumerate(gem + subs):
-        e = json.loads(json.dumps(known.get(slug) or template))
-        e["slug"] = slug
-        e["visibility"] = "list"
-        e["priority"] = i
+        rich = known_rich.get(slug)
         if slug in gem:
-            e["display_name"] = slug
-            e["description"] = tt(f"Gemini via {st['relay']} (ccauth)", f"经 {st['relay']} 的 Gemini（ccauth 分流）")
+            desc = tt(f"Gemini via {st['relay']} (ccauth)", f"经 {st['relay']} 的 Gemini（ccauth 分流）")
+            e = _codex_enrich_catalog_entry(rich or template, slug, i, description=desc, keep_display_name=False)
             if isinstance(e.get("base_instructions"), str):
                 e["base_instructions"] = codex_neutralise(e["base_instructions"])
-            e.pop("upgrade", None)
-        elif slug not in known:
-            e["display_name"] = slug
-            e["description"] = tt("Through the ccauth routes", "经 ccauth 路由") if st.get("routes") else \
-                tt("Subagent model on the CC Switch provider", "子代理模型，经 CC Switch 选中的服务商")
+        elif rich:
+            e = _codex_enrich_catalog_entry(rich, slug, i, keep_display_name=True)
+        else:
+            desc = (tt("Through the ccauth routes", "经 ccauth 路由") if st.get("routes")
+                    else tt("Subagent model on the CC Switch provider", "子代理模型，经 CC Switch 选中的服务商"))
+            e = _codex_enrich_catalog_entry(template, slug, i, description=desc, keep_display_name=False)
         out.append(e)
     path = codex_catalog_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
     data = json.dumps({"models": out}, ensure_ascii=False, indent=1)
     if _read_text(path) != data:
         _write_private(path, data)
@@ -6842,7 +6969,7 @@ def ccmd_off():
     if direct_name and codex_route_endpoint(direct_name):
         base_url, api_key = codex_route_endpoint(direct_name)
         chosen = st.get("direct_model") or st.get("ccswitch_model") or "gpt-6.1-sol"
-        _codex_write_direct_files(base_url, api_key, chosen, st)
+        _codex_write_direct_files(base_url, api_key, chosen, st, station_name=direct_name)
         st["active_mode"] = "direct"
         st["direct_url"] = base_url
         codex_state_save(st)
@@ -7022,7 +7149,7 @@ def ccmd_rm_station(name):
              f"已从 Codex 列表与路由中移除 {name}（仍保留在中转站管理中）"))
 
 
-def _codex_write_direct_files(base_url, api_key, model, st):
+def _codex_write_direct_files(base_url, api_key, model, st, station_name=None):
     """Write ~/.codex/auth.json + ~/.codex/config.toml directly for pure third-party relay (CC Switch style, no local router)."""
     codex_dir = os.path.dirname(codex_config_path())
     os.makedirs(codex_dir, exist_ok=True)
@@ -7037,11 +7164,12 @@ def _codex_write_direct_files(base_url, api_key, model, st):
 
     lines = _toml_set(lines, None, "model_provider", "custom")
     lines = _toml_set(lines, None, "model", model)
-    if _toml_get(lines, None, "model_catalog_json") == codex_catalog_path():
-        if st.get("orig_catalog"):
-            lines = _toml_set(lines, None, "model_catalog_json", st["orig_catalog"])
-        else:
-            lines = _toml_del(lines, None, "model_catalog_json")
+    cat_now = _toml_get(lines, None, "model_catalog_json")
+    if cat_now and cat_now != codex_catalog_path() and not st.get("orig_catalog"):
+        st["orig_catalog"] = cat_now
+    cat = codex_write_direct_catalog(station_name or st.get("direct_station"), model, st)
+    if cat:
+        lines = _toml_set(lines, None, "model_catalog_json", cat)
     lines = _toml_del(lines, "[agents]", "default_subagent_model")
 
     header = "[model_providers.custom]"
@@ -7080,7 +7208,7 @@ def ccmd_use_direct(name, model=None):
         codex_install(False)
     codex_backup_official_auth()
 
-    _codex_write_direct_files(base_url, api_key, chosen, st)
+    _codex_write_direct_files(base_url, api_key, chosen, st, station_name=name)
 
     cur = codex_enabled_stations(st)
     if name not in cur:
@@ -7114,7 +7242,7 @@ def ccmd_direct_model(model):
                 "Codex 当前不处于纯第三方中转直连模式，请先直连切换到目标站点")
     ep = codex_route_endpoint(st["direct_station"])
     if ep:
-        _codex_write_direct_files(ep[0], ep[1], model, st)
+        _codex_write_direct_files(ep[0], ep[1], model, st, station_name=st["direct_station"])
     else:
         cpath = codex_config_path()
         if os.path.exists(cpath):
