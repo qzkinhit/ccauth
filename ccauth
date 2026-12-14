@@ -40,7 +40,7 @@ if os.name == "nt":
 else:
     import fcntl
 
-VERSION = "1.8.7"
+VERSION = "1.8.8"
 NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
 RESERVED = {"save", "use", "list", "ls", "status", "current", "rm", "remove",
             "help", "version", "path", "gemini", "agy", "official", "codex", "state", "collab",
@@ -3063,53 +3063,67 @@ def out(o):
 with sync_playwright() as p:
     ctx, errs = None, []
     for ch in ("chrome", "msedge", None):
-        try:
-            ctx = p.chromium.launch_persistent_context(profile, channel=ch, headless=True)
+        for attempt in range(2):
+            try:
+                ctx = p.chromium.launch_persistent_context(profile, channel=ch, headless=True)
+                break
+            except Exception as e:
+                msg = str(e).strip().splitlines()[0]
+                if attempt == 0 and "ProcessSingleton" in msg:
+                    time.sleep(2)
+                    continue
+                errs.append((ch or "chromium", msg))
+                break
+        if ctx is not None:
             break
-        except Exception as e:
-            errs.append(str(e).strip().splitlines()[0])
     if ctx is None:
-        out({"error": "cannot start Chrome, Edge or Playwright Chromium: " + " | ".join(errs)})
+        singleton = [m for _, m in errs if "ProcessSingleton" in m]
+        if singleton:
+            out({"error": "Chrome profile lock conflict (ProcessSingleton): " + singleton[0]})
+        else:
+            out({"error": "cannot start Chrome, Edge or Playwright Chromium: " + " | ".join(m for _, m in errs)})
         sys.exit(1)
-    if state:
-        ctx.add_cookies(json.load(open(state, encoding="utf-8")))
-    pg = ctx.pages[0] if ctx.pages else ctx.new_page()
     try:
-        pg.goto(url + "/api/status", wait_until="domcontentloaded", timeout=60000)
-    except Exception as e:
-        out({"error": "cannot open the site: " + str(e).strip().splitlines()[0]})
-        ctx.close()
-        sys.exit(1)
-    ready = False
-    for _ in range(60):
+        if state:
+            ctx.add_cookies(json.load(open(state, encoding="utf-8")))
+        pg = ctx.pages[0] if ctx.pages else ctx.new_page()
         try:
-            text = pg.evaluate("() => document.body ? document.body.innerText.trim() : ''")
-        except Exception:
-            text = ""
-        ready = text.startswith("{")
-        if ready:
-            break
-        if "http_ratelimit" in text or "you have been blocked" in text.lower():
-            out({"error": "the site is rate-limiting this network (CDN http_ratelimit); try again later"})
-            ctx.close()
-            sys.exit(1)
-        time.sleep(1)
-    if not ready:
-        out({"error": "the browser check did not finish within 60 s"})
-        ctx.close()
-        sys.exit(1)
-    out({"ready": True, "user": pg.evaluate("() => localStorage.getItem('user')")})
-    for line in sys.stdin:
-        q = json.loads(line)
-        try:
-            r = pg.evaluate("""async (q) => {
-                const r = await fetch(q.path, {method: q.method, headers: q.headers, body: q.body || undefined});
-                return [r.status, await r.text()];
-            }""", q)
-            out({"status": r[0], "text": r[1]})
+            pg.goto(url + "/api/status", wait_until="domcontentloaded", timeout=60000)
         except Exception as e:
-            out({"error": str(e).strip().splitlines()[0]})
-    ctx.close()
+            out({"error": "cannot open the site: " + str(e).strip().splitlines()[0]})
+            sys.exit(1)
+        ready = False
+        for _ in range(60):
+            try:
+                text = pg.evaluate("() => document.body ? document.body.innerText.trim() : ''")
+            except Exception:
+                text = ""
+            ready = text.startswith("{")
+            if ready:
+                break
+            if "http_ratelimit" in text or "you have been blocked" in text.lower():
+                out({"error": "the site is rate-limiting this network (CDN http_ratelimit); try again later"})
+                sys.exit(1)
+            time.sleep(1)
+        if not ready:
+            out({"error": "the browser check did not finish within 60 s"})
+            sys.exit(1)
+        out({"ready": True, "user": pg.evaluate("() => localStorage.getItem('user')")})
+        for line in sys.stdin:
+            q = json.loads(line)
+            try:
+                r = pg.evaluate("""async (q) => {
+                    const r = await fetch(q.path, {method: q.method, headers: q.headers, body: q.body || undefined});
+                    return [r.status, await r.text()];
+                }""", q)
+                out({"status": r[0], "text": r[1]})
+            except Exception as e:
+                out({"error": str(e).strip().splitlines()[0]})
+    finally:
+        try:
+            ctx.close()
+        except Exception:
+            pass
 '''
 
 
@@ -3134,24 +3148,145 @@ def agy_browser_profile(name):
     return os.path.join(agy_store(), "browser", name)
 
 
+def _pid_is_live_chromium(pid):
+    """Return True if pid is alive and looks like a Chromium/Chrome/Edge process, False if dead or unrelated."""
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    except OSError:
+        return False
+    if IS_WIN:
+        return True
+    try:
+        r = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True, timeout=3)
+        cmd = (r.stdout or "").strip().lower()
+        if r.returncode != 0 or not cmd:
+            return False
+        return any(k in cmd for k in ("chrome", "chromium", "msedge", "headless_shell"))
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def _cleanup_stale_chrome_locks(profile, wait_s=4.0):
+    """Remove leftover SingletonLock/Socket/Cookie files when no live Chromium owns this profile."""
+    if IS_WIN or not os.path.isdir(profile):
+        return False
+    lock_path = os.path.join(profile, "SingletonLock")
+    extras = (lock_path, os.path.join(profile, "SingletonSocket"), os.path.join(profile, "SingletonCookie"))
+    if os.path.lexists(lock_path):
+        pid = None
+        if os.path.islink(lock_path):
+            try:
+                target = os.readlink(lock_path)
+                m = re.search(r"-(\d+)$", target)
+                if m:
+                    pid = int(m.group(1))
+            except OSError:
+                pid = None
+        if pid is not None:
+            deadline = time.monotonic() + max(0.0, float(wait_s))
+            while _pid_is_live_chromium(pid):
+                if time.monotonic() >= deadline:
+                    return False
+                time.sleep(0.25)
+        removed = False
+        for fp in extras:
+            if os.path.lexists(fp):
+                try:
+                    os.unlink(fp)
+                    removed = True
+                except OSError:
+                    pass
+        return removed
+    removed = False
+    for fp in extras[1:]:
+        if os.path.lexists(fp):
+            try:
+                os.unlink(fp)
+                removed = True
+            except OSError:
+                pass
+    return removed
+
+
+def _acquire_profile_lock(profile):
+    """Acquire an exclusive cross-process lock for one Chrome profile directory."""
+    abs_prof = os.path.abspath(profile)
+    parent = os.path.dirname(abs_prof)
+    os.makedirs(parent, exist_ok=True)
+    lock_file = os.path.join(parent, "." + os.path.basename(abs_prof) + ".lock")
+    fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        if IS_WIN:
+            os.lseek(fd, 0, os.SEEK_SET)
+            for _ in range(6):
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                    break
+                except OSError:
+                    time.sleep(0.5)
+            else:
+                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+        else:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+    return fd
+
+
+def _release_profile_lock(fd):
+    if fd is None:
+        return
+    try:
+        if IS_WIN:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
 class AgyBrowser:
     """A headless Chrome page on a site whose /api sits behind a JavaScript browser check (Aliyun WAF),
     using the site's own profile under ~/.ccauth/agy/browser. The browser runs the check as
     any visitor's browser would; requests then go out as fetch() calls from that page."""
 
     def __init__(self, url, profile, state=None):
+        self.p = None
+        self._lock_fd = None
         os.makedirs(profile, exist_ok=True)
-        cmd = [agy_browser_python(), "-I", "-c", AGY_BROWSER_HELPER, url, profile] + ([state] if state else [])
-        self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                  stderr=subprocess.DEVNULL, text=True, encoding="utf-8")
-        first = self._read()
-        if not first.get("ready"):
-            self.close()
-            raise RuntimeError(first.get("error") or tt("the browser exited", "浏览器意外退出"))
+        self._lock_fd = _acquire_profile_lock(profile)
         try:
-            self.user = json.loads(first.get("user") or "null") or {}
-        except ValueError:
-            self.user = {}
+            _cleanup_stale_chrome_locks(profile)
+            cmd = [agy_browser_python(), "-I", "-c", AGY_BROWSER_HELPER, url, profile] + ([state] if state else [])
+            kw = {"start_new_session": True} if not IS_WIN else {}
+            self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      stderr=subprocess.DEVNULL, text=True, encoding="utf-8", **kw)
+            first = self._read()
+            if not first.get("ready"):
+                self.close()
+                raise RuntimeError(first.get("error") or tt("the browser exited", "浏览器意外退出"))
+            try:
+                self.user = json.loads(first.get("user") or "null") or {}
+            except ValueError:
+                self.user = {}
+        except Exception:
+            self.close()
+            raise
 
     def _read(self):
         line = self.p.stdout.readline()
@@ -3174,11 +3309,47 @@ class AgyBrowser:
         return r["status"], r["text"]
 
     def close(self):
+        import signal
+        proc, self.p = self.p, None
         try:
-            self.p.stdin.close()
-            self.p.wait(timeout=30)
-        except Exception:  # noqa: BLE001
-            self.p.kill()
+            if proc is not None:
+                try:
+                    if proc.stdin:
+                        proc.stdin.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    proc.wait(timeout=15)
+                except Exception:  # noqa: BLE001
+                    try:
+                        if not IS_WIN:
+                            os.killpg(proc.pid, signal.SIGTERM)
+                        else:
+                            proc.terminate()
+                    except OSError:
+                        pass
+                    try:
+                        proc.wait(timeout=3)
+                    except Exception:  # noqa: BLE001
+                        try:
+                            if not IS_WIN:
+                                os.killpg(proc.pid, signal.SIGKILL)
+                            else:
+                                proc.kill()
+                        except OSError:
+                            pass
+                        try:
+                            proc.wait(timeout=5)
+                        except Exception:  # noqa: BLE001
+                            pass
+                try:
+                    if proc.stdout:
+                        proc.stdout.close()
+                except Exception:  # noqa: BLE001
+                    pass
+        finally:
+            fd, self._lock_fd = self._lock_fd, None
+            _release_profile_lock(fd)
 
     def __enter__(self):
         return self
@@ -3316,6 +3487,34 @@ def agy_browser_checkin(name):
         m = re.search(r"[＄$]\s*([0-9.]+)", msg)
         got = float(m.group(1)) if m else None
     return "done", got, bal, None
+
+
+def agy_browser_balance(name):
+    """Fetch live (remaining_usd, used_usd) for a browser-mode NewAPI site via AgyBrowser."""
+    path_ = os.path.join(agy_sites_dir(), name + ".json")
+    site = _read_json(path_, {}) or {}
+    if not site.get("url"):
+        info = station_read(name) or {}
+        if info.get("url"):
+            site = dict(site)
+            site["url"] = info["url"]
+    if not site.get("url"):
+        raise RuntimeError(tt("station URL is missing", "站点缺少地址"))
+    per = 500000.0
+    with AgyBrowser(site["url"], site.get("profile") or agy_browser_profile(name)) as br:
+        if site.get("username") and site.get("password") and not site.get("access_token"):
+            agy_browser_login(br, site)
+        me = agy_browser_call(br, site, "/api/user/self").get("data") or {}
+        if site.get("user_id") and os.path.exists(path_):
+            saved = _read_json(path_, {}) or {}
+            if saved.get("user_id") != site["user_id"]:
+                saved["user_id"] = site["user_id"]
+                _write_private(path_, json.dumps(saved, indent=2))
+    left = me.get("quota") / per if isinstance(me.get("quota"), (int, float)) else None
+    used = me.get("used_quota") / per if isinstance(me.get("used_quota"), (int, float)) else None
+    if left is None and used is None:
+        raise RuntimeError(tt("no balance returned by /api/user/self", "/api/user/self 未返回余额"))
+    return left, used
 
 
 def _chrome_binary():
@@ -3523,8 +3722,13 @@ def _transient_net_error(e):
         return False
     low = str(e).lower()
     return (isinstance(e, (ssl.SSLError, TimeoutError, ConnectionError, urllib.error.URLError))
-            or any(w in low for w in ("eof occurred", "timed out", "connection reset",
-                                       "remote end closed", "temporarily unavailable")))
+            or any(w in low for w in ("eof occurred", "timed out", "err_timed_out",
+                                      "connection reset", "err_connection_reset",
+                                      "err_connection_closed", "err_connection_aborted",
+                                      "err_network_changed", "remote end closed",
+                                      "temporarily unavailable",
+                                      "the browser check did not finish"))
+            or ("timeout " in low and "exceeded" in low))
 
 
 def _retry_net(fn, label, tries=3, wait=30):
@@ -3599,7 +3803,8 @@ def station_read(name):
 
 
 def station_save(name, url=None, key=None, clear_key=False, checkin_mode=None,
-                 username=None, user_id=None, access_token=None, password=None, clear_token=False):
+                 username=None, user_id=None, access_token=None, password=None,
+                 clear_token=False, clear_password=False):
     if not NAME_RE.match(name):
         die("bad_name", name=name)
     if name in RESERVED or name == "official":
@@ -3634,7 +3839,12 @@ def station_save(name, url=None, key=None, clear_key=False, checkin_mode=None,
         final_tok = access_token.strip()
     else:
         final_tok = cur.get("access_token") or ""
-    final_pw = password if (password is not None and password != "") else (cur.get("password") or "")
+    if clear_password:
+        final_pw = ""
+    elif password is not None and password != "":
+        final_pw = password
+    else:
+        final_pw = cur.get("password") or ""
 
     s_out = dict(s)
     s_out["name"] = name
@@ -3647,18 +3857,34 @@ def station_save(name, url=None, key=None, clear_key=False, checkin_mode=None,
     if cmode == "none":
         s_out["mode"] = "key"
         s_out.pop("account", None)
+        if final_user:
+            s_out["username"] = final_user
+        elif username == "":
+            s_out.pop("username", None)
+        if final_pw:
+            s_out["password"] = final_pw
+        elif clear_password:
+            s_out.pop("password", None)
     elif cmode == "newapi":
         s_out["mode"] = "newapi"
         acct = dict(cur.get("account") or {})
         if final_user:
             acct["username"] = final_user
+            s_out["username"] = final_user
+        elif username == "":
+            acct.pop("username", None)
+            s_out.pop("username", None)
         if final_uid:
             acct["user_id"] = int(final_uid) if final_uid.isdigit() else final_uid
+        elif user_id == "":
+            acct.pop("user_id", None)
         if final_pw:
             acct["password"] = final_pw
+            s_out["password"] = final_pw
+        elif clear_password:
+            acct.pop("password", None)
+            s_out.pop("password", None)
         s_out["account"] = acct
-        if final_user:
-            s_out["username"] = final_user
     else:
         s_out["mode"] = cmode
         s_out.pop("account", None)
@@ -3676,7 +3902,9 @@ def station_save(name, url=None, key=None, clear_key=False, checkin_mode=None,
             s_out.pop("access_token", None)
         if final_pw:
             s_out["password"] = final_pw
-        if cmode == "sub2api" and ((username is not None and final_user != cur.get("username")) or password):
+        elif clear_password:
+            s_out.pop("password", None)
+        if cmode == "sub2api" and ((username is not None and final_user != cur.get("username")) or password or clear_password):
             s_out.pop("access_token", None)
             s_out.pop("token_exp", None)
             s_out.pop("refresh_token", None)
@@ -3795,7 +4023,20 @@ def station_saved_balance(name, st=None):
     return b
 
 
-def station_query_balance(name):
+def _balance_is_fresh(entry, fresh_window):
+    if not fresh_window or not isinstance(entry, dict):
+        return False
+    if entry.get("error") or entry.get("left") is None or not entry.get("at"):
+        return False
+    try:
+        dt = datetime.fromisoformat(str(entry["at"]).replace("Z", "+00:00"))
+        age = (datetime.now().astimezone() - dt.astimezone()).total_seconds()
+        return 0 <= age <= fresh_window
+    except ValueError:
+        return False
+
+
+def station_query_balance(name, fresh_window=0):
     """Query live balance for one unified station (account or key) and persist it to state.json."""
     info = station_read(name)
     if not info:
@@ -3803,10 +4044,24 @@ def station_query_balance(name):
     url, key, cmode = info["url"], info["key"], info["checkin_mode"]
     left, used, errs = None, None, []
 
-    # 1. Account-level balance when available (Sub2API login, classic NewAPI token, NewAPI v1 session).
+    if cmode == "browser" and fresh_window > 0:
+        cur = station_saved_balance(name)
+        if _balance_is_fresh(cur, fresh_window):
+            return cur
+
+    # 1. Account-level balance when available (Sub2API login, classic NewAPI token, NewAPI v1 session, browser).
     if cmode == "sub2api":
         try:
             left = float(agy_sub2api_status(name)["balance"])
+        except Exception as e:
+            errs.append(str(e))
+    elif cmode == "browser":
+        try:
+            b_left, b_used = _retry_net(lambda: agy_browser_balance(name), name, tries=2, wait=5)
+            if b_left is not None:
+                left = b_left
+            if b_used is not None:
+                used = b_used
         except Exception as e:
             errs.append(str(e))
     elif cmode == "login" and info.get("access_token"):
@@ -3834,7 +4089,7 @@ def station_query_balance(name):
             errs.append(str(e))
 
     # 2. Key-level balance / usage (/v1/usage for Sub2API keys, else NewAPI token/billing endpoints).
-    if key:
+    if key and not (cmode == "browser" and left is not None):
         if left is None:
             try:
                 left = agy_key_usage(url, key)
@@ -3855,8 +4110,8 @@ def station_query_balance(name):
             elif left is None and used is None and k_err:
                 errs.append(k_err)
 
-    # 3. Browser check-in stations keep their account balance from the latest check-in when key is unlimited.
-    if left is None and cmode == "browser":
+    # 3. Fallback to cached check-in balance only if no live browser query error occurred.
+    if left is None and cmode == "browser" and not errs:
         ck_bal = ((agy_state().get("checkin") or {}).get(name) or {}).get("balance")
         if ck_bal is not None:
             left = float(ck_bal)
@@ -3869,11 +4124,19 @@ def station_query_balance(name):
     return station_record_balance(name, left=left, used=used, err=err_msg)
 
 
-def station_refresh_balances(names=None):
+def station_refresh_balances(names=None, fresh_window=0):
     targets = [names] if isinstance(names, str) else (list(names) if names else station_names())
     out = {}
+    last_browser_host = None
     for n in targets:
-        out[n] = station_query_balance(n)
+        info = station_read(n) or {}
+        if len(targets) > 1 and info.get("checkin_mode") == "browser":
+            if not (fresh_window > 0 and _balance_is_fresh(station_saved_balance(n), fresh_window)):
+                host = urllib.parse.urlparse(info.get("url") or "").netloc
+                if host and host == last_browser_host:
+                    time.sleep(8)
+                last_browser_host = host
+        out[n] = station_query_balance(n, fresh_window=fresh_window)
     if not names:
         st = agy_state()
         st["balances_checked_date"] = datetime.now().strftime("%Y-%m-%d")
@@ -3939,6 +4202,7 @@ def agy_checkin_all(names=None, force_all=False):
                 "还没有配置任何签到账户，请先在中转站管理与签到里添加签到账号")
     st = agy_state()
     rec = dict(st.get("checkin") or {})
+    touched = set()
     ok = True
     today = datetime.now().strftime("%Y-%m-%d")
 
@@ -3987,6 +4251,7 @@ def agy_checkin_all(names=None, force_all=False):
                       "status": "error" if status == "nobonus" else status, "awarded": got,
                       "error": word if status == "nobonus" else None, "next_reset": reset,
                       "last_done": last_done}
+            touched.add(n)
             if bal is not None:
                 station_record_balance(n, left=bal)
             ok = ok and status != "nobonus"
@@ -3995,6 +4260,7 @@ def agy_checkin_all(names=None, force_all=False):
             msg = f"{n}: " + tt("check-in failed: ", "签到失败：") + str(e)
             rec[n] = {"at": stamp, "date": datetime.now().strftime("%Y-%m-%d"), "status": "error", "error": str(e),
                       "last_done": (rec.get(n) or {}).get("last_done")}
+            touched.add(n)
         print(time.strftime("%Y-%m-%d %H:%M:%S"), msg, flush=True)
     for n in names:
         if done_today(n) and not force_all:
@@ -4020,19 +4286,25 @@ def agy_checkin_all(names=None, force_all=False):
             msg = f"{n} ({sess.acct.get('username')}): {word}{gain}{tail}"
             rec[n] = {"at": stamp, "date": datetime.now().strftime("%Y-%m-%d"), "status": status, "awarded": got,
                       "balance": bal}
+            touched.add(n)
         except Exception as e:
             ok = False
             msg = f"{n}: " + tt("check-in failed: ", "签到失败：") + str(e)
             rec[n] = {"at": stamp, "date": datetime.now().strftime("%Y-%m-%d"), "status": "error", "error": str(e)}
+            touched.add(n)
         print(time.strftime("%Y-%m-%d %H:%M:%S"), msg, flush=True)
     try:
         agy_refresh_all_models()
     except Exception:
         pass
     st = agy_state()
-    st["checkin"] = rec
+    merged_ck = dict(st.get("checkin") or {})
+    for n in touched:
+        merged_ck[n] = rec[n]
+    st["checkin"] = merged_ck
     bals = dict(st.get("balances") or {})
-    for n, r in rec.items():
+    for n in touched:
+        r = merged_ck[n]
         if r.get("balance") is not None and r.get("date") == today:
             b = dict(bals.get(n) or {})
             b["left"] = round(float(r["balance"]), 4)
@@ -4057,7 +4329,7 @@ def cmd_daily(force=False):
     if force or st.get("balances_checked_date") != today:
         print(time.strftime("%Y-%m-%d %H:%M:%S"), tt("Refreshing station balances...", "正在每日自动更新各站点余额..."), flush=True)
         try:
-            station_refresh_balances()
+            station_refresh_balances(fresh_window=600)
         except Exception as e:
             print(time.strftime("%Y-%m-%d %H:%M:%S"), "balance refresh error:", e, flush=True)
     ps = probe_state()
@@ -5074,8 +5346,9 @@ def station_main(argv):
 
   ccauth station list
   ccauth station save <name> --url URL [--key KEY|--clear-key] [--mode none|newapi|login|browser|sub2api]
-                      [--user USER] [--uid UID] [--token TOKEN|--clear-token]
+                      [--user USER] [--uid UID] [--token TOKEN|--clear-token] [--clear-password]
   ccauth station key <name>                 print the saved API key of this station
+  ccauth station secret <name>              print saved URL, username, password, token and API key as JSON
   ccauth station balance [name] [--json]    query live balance(s) and persist to disk
   ccauth station browser-login <name>       open Chrome to save login cookie for a browser check-in station
   ccauth station rm <name>                  delete a station""",
@@ -5083,9 +5356,10 @@ def station_main(argv):
 
   ccauth station list
   ccauth station save <名字> --url 地址 [--key 密钥|--clear-key] [--mode none|newapi|login|browser|sub2api]
-                      [--user 用户名] [--uid 用户ID] [--token 访问令牌|--clear-token]
-                      （如需修改签到密码，通过标准输入或环境变量 CCAUTH_PASSWORD 传入）
+                      [--user 用户名] [--uid 用户ID] [--token 访问令牌|--clear-token] [--clear-password]
+                      （如需修改登录密码，通过标准输入或环境变量 CCAUTH_PASSWORD 传入）
   ccauth station key <名字>                 输出该站点当前保存的完整 API Key
+  ccauth station secret <名字>              以 JSON 输出该站点保存的官网、账号、密码、令牌与 API Key
   ccauth station balance [名字] [--json]    实时查询单个或全部站点余额并落盘保存
   ccauth station browser-login <名字>       打开 Chrome 登录浏览器过盾签到站点
   ccauth station rm <名字>                  删除中转站""")
@@ -5110,11 +5384,12 @@ def station_main(argv):
         key = _opt(rest, "--key")
         clear_key = "--clear-key" in rest
         clear_tok = "--clear-token" in rest
+        clear_pw = "--clear-password" in rest
         mode = _opt(rest, "--mode")
         user = _opt(rest, "--user")
         uid = _opt(rest, "--uid")
         tok = _opt(rest, "--token")
-        rest = [a for a in rest if a not in ("--clear-key", "--clear-token")]
+        rest = [a for a in rest if a not in ("--clear-key", "--clear-token", "--clear-password")]
         if len(rest) != 1:
             die("needs_arg", cmd="station save <name>")
         name = rest[0]
@@ -5126,11 +5401,13 @@ def station_main(argv):
         elif mode is None and not station_read(name) and user and pw and not uid and not tok and url and agy_is_sub2api(url):
             mode = "sub2api"
         saved = station_save(name, url=url, key=key, clear_key=clear_key, checkin_mode=mode,
-                             username=user, user_id=uid, access_token=tok, password=pw, clear_token=clear_tok)
+                             username=user, user_id=uid, access_token=tok, password=pw,
+                             clear_token=clear_tok, clear_password=clear_pw)
         print(tt(f"Saved station {name} ({saved['url']}, mode={saved['checkin_mode']}).",
                  f"已保存中转站 {name}（{saved['url']}，签到模式：{saved['checkin_mode']}）"))
         if saved.get("key") or saved.get("checkin_mode") in ("sub2api", "login", "newapi"):
-            b = station_query_balance(name)
+            fw = 3600 if saved.get("checkin_mode") == "browser" else 0
+            b = station_query_balance(name, fresh_window=fw)
             if b.get("left") is not None:
                 print(tt(f"  Current balance: ${b['left']:,.2f}", f"  当前余额：${b['left']:,.2f}"))
             elif b.get("used") is not None:
@@ -5142,6 +5419,21 @@ def station_main(argv):
         if not info:
             agy_die(f"No station named {rest[0]}", f"没有名为 {rest[0]} 的中转站")
         print(info.get("key") or "")
+    elif cmd in ("secret", "cred", "creds"):
+        if len(rest) != 1:
+            die("needs_arg", cmd="station secret <name>")
+        info = station_read(rest[0])
+        if not info:
+            agy_die(f"No station named {rest[0]}", f"没有名为 {rest[0]} 的中转站")
+        print(json.dumps({
+            "name": info["name"],
+            "url": info.get("url") or "",
+            "key": info.get("key") or "",
+            "username": info.get("username") or "",
+            "user_id": info.get("user_id") or "",
+            "password": info.get("password") or "",
+            "access_token": info.get("access_token") or "",
+        }, ensure_ascii=False))
     elif cmd in ("balance", "quota"):
         as_json = "--json" in rest
         rest = [a for a in rest if a != "--json"]
@@ -9623,7 +9915,10 @@ def _probe_problem(code, raw, doc, transport_error, path):
             r"|(quota|balance|credits?|budget).{0,32}(exceed|exhaust|insufficient|too low|deplet|not enough|limit reached)"
             r"|payment required|billing hard limit|"
             r"(余额|额度|配额|积分|点数).{0,12}(不足|耗尽|用完|用尽|超限|已满)|欠费", text):
-        return tt("Insufficient quota", "额度不足"), "quota"
+        is_user_quota = bool(re.search(
+            r"insufficient user quota|user quota|token quota|api key quota|"
+            r"(用户|令牌|账户|账号|您的|你的)(余额|额度|配额)", text))
+        return tt("Insufficient quota", "额度不足"), ("user_quota" if is_user_quota else "quota")
     if any(s in text for s in ("chat completions disabled", "已停用 /v1/chat/completions")):
         return tt("Model unavailable on this route", "无可用模型渠道"), "chat_disabled"
     if any(s in text for s in ("no available channel", "无可用渠道", "无可用通道", "model not found",
@@ -9740,8 +10035,12 @@ def _match_target_in_catalog(model_id, t_list):
 def _probe_group(sites, cached, keys, targets=None, all_catalog=False):
     origin, rows = ProbeOrigin(), []
     catalog_map = {}
+    st_snap = agy_state()
     for site in sites:
         name = site["name"]
+        saved_bal = station_saved_balance(name, st_snap)
+        has_positive_bal = (saved_bal.get("left") is not None and float(saved_bal["left"]) > 0.1
+                            and not saved_bal.get("error"))
         # Step 1: Query /v1/models first to discover what models this station actually serves.
         live, cat_info, cat_stop = origin.models(site, keys)
         if live:
@@ -9772,9 +10071,9 @@ def _probe_group(sites, cached, keys, targets=None, all_catalog=False):
                 if matched or extra_targets:
                     models_to_test = list(dict.fromkeys(matched + extra_targets))
                 else:
-                    # Station serves models outside default targets (e.g. grok/deepseek): test up to 6 listed models.
-                    models_to_test = list(dict.fromkeys(m for m in live if "cc-format" not in m.lower()))[:6]
-            elif cat_stop in ("quota", "auth", "net"):
+                    # Station serves models outside default targets (e.g. grok/deepseek): test up to 10 listed models.
+                    models_to_test = list(dict.fromkeys(m for m in live if "cc-format" not in m.lower()))[:10]
+            elif cat_stop in ("quota", "user_quota", "auth", "net"):
                 models_to_test = list(dict.fromkeys(site["models"]))
             else:
                 # Station did not return /v1/models (e.g. 404 on catalog endpoint): probe configured/target models directly.
@@ -9789,7 +10088,7 @@ def _probe_group(sites, cached, keys, targets=None, all_catalog=False):
 
         # Only skip the key early if /v1/models explicitly reported insufficient quota or invalid auth,
         # or if /v1/models failed with transport/TLS dead host.
-        key_dead = cat_stop in ("quota", "auth", "net") and not live
+        key_dead = cat_stop in ("quota", "user_quota", "auth", "net") and not live
         dead_reason = cat_info["reason"]
         consec_429, any_ok = 0, False
 
@@ -9815,13 +10114,16 @@ def _probe_group(sites, cached, keys, targets=None, all_catalog=False):
                 # cleanly on /v1/chat/completions with Bearer auth; allow fallback in that case!
                 if stop == "auth" and path.startswith("/v1beta/"):
                     continue
-                if stop in ("quota", "rate", "auth", "no_channel", "chat_disabled", "net", "redirect"):
+                if stop in ("quota", "user_quota", "rate", "auth", "no_channel", "chat_disabled", "net", "redirect"):
                     break
-            rows.append(dict(info, site=name, model=model, available=bool(ok)))
+            row = dict(info, site=name, model=model, available=bool(ok))
+            if not ok and stop == "quota" and has_positive_bal:
+                row["reason"] = tt("Upstream channel quota exhausted", "上游渠道额度不足")
+            rows.append(row)
             if ok:
                 any_ok = True
                 consec_429 = 0
-            elif stop == "quota":
+            elif stop == "user_quota" or (stop == "quota" and not has_positive_bal):
                 key_dead = True
                 dead_reason = info["reason"]
             elif stop == "auth" and not any_ok:

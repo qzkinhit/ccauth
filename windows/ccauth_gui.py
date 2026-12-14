@@ -773,7 +773,8 @@ class App:
             ["station", "balance", self.selected(self.st_tree)])).pack(side="left", padx=4)
         ttk.Button(act, text="单站签到", command=lambda: self.selected(self.st_tree) and self.run(
             ["agy", "checkin", self.selected(self.st_tree)])).pack(side="left", padx=4)
-        ttk.Button(act, text="查看/修改 API Key", command=self.edit_station_key_dialog).pack(side="left", padx=4)
+        ttk.Button(act, text="打开官网", command=self.open_station_website).pack(side="left", padx=4)
+        ttk.Button(act, text="查看账号/Key", command=self.edit_station_key_dialog).pack(side="left", padx=4)
         ttk.Button(act, text="删除所选", command=lambda: self.selected(self.st_tree) and self.run(
             ["station", "rm", self.selected(self.st_tree)],
             confirm=f"删除中转站 {self.selected(self.st_tree)}？")).pack(side="right")
@@ -811,16 +812,112 @@ class App:
             if vals and vals[1] != "未配Key" and str(vals[4]).startswith("0/"):
                 self.st_tree.selection_add(iid)
 
+    def open_station_website(self):
+        name = self.selected(self.st_tree)
+        if not name:
+            return
+        st = next((x for x in (self.state.get("stations") or []) if x["name"] == name), {})
+        u = (st.get("url") or "").strip()
+        if u:
+            if not u.startswith(("http://", "https://")):
+                u = "https://" + u
+            webbrowser.open(u)
+
     def edit_station_key_dialog(self):
         name = self.selected(self.st_tree)
         if not name:
             return
-        code, cur_key = run_cli(["station", "key", name], timeout=15)
-        new_k = simpledialog.askstring("查看 / 修改 API Key", f"站点 {name} 的 API Key：",
-                                       initialvalue=cur_key.strip() if code == 0 else "", parent=self.root)
-        if new_k is not None and new_k.strip():
-            st = next((x for x in (self.state.get("stations") or []) if x["name"] == name), {})
-            self.run(["station", "save", name, "--url", st.get("url") or "", "--key", new_k.strip()])
+        code, raw = run_cli(["station", "secret", name], timeout=15)
+        sec = {}
+        if code == 0 and raw:
+            try:
+                sec = json.loads(raw)
+            except Exception:
+                sec = {}
+        st = next((x for x in (self.state.get("stations") or []) if x["name"] == name), {})
+        win = tk.Toplevel(self.root)
+        win.title(f"站点凭据与配置：{name}")
+        win.geometry("620x310")
+        win.transient(self.root)
+
+        frm = ttk.Frame(win, padding=12)
+        frm.pack(fill="both", expand=True)
+
+        def copy_val(v):
+            s = v.get().strip()
+            if s:
+                self.root.clipboard_clear()
+                self.root.clipboard_append(s)
+                self.root.update()
+
+        url_var = tk.StringVar(value=sec.get("url") or st.get("url") or "")
+        user_var = tk.StringVar(value=sec.get("username") or st.get("username") or "")
+        pw_var = tk.StringVar(value=sec.get("password") or "")
+        key_var = tk.StringVar(value=sec.get("key") or "")
+
+        r0 = ttk.Frame(frm)
+        r0.pack(fill="x", pady=4)
+        ttk.Label(r0, text="中转站官网", width=11).pack(side="left")
+        ttk.Entry(r0, textvariable=url_var).pack(side="left", fill="x", expand=True, padx=4)
+        ttk.Button(r0, text="复制", width=6, command=lambda: copy_val(url_var)).pack(side="left", padx=2)
+        ttk.Button(r0, text="打开官网", width=9, command=lambda: url_var.get().strip() and webbrowser.open(
+            url_var.get().strip() if url_var.get().strip().startswith(("http://", "https://"))
+            else "https://" + url_var.get().strip())).pack(side="left", padx=2)
+
+        r1 = ttk.Frame(frm)
+        r1.pack(fill="x", pady=4)
+        ttk.Label(r1, text="登录账号", width=11).pack(side="left")
+        ttk.Entry(r1, textvariable=user_var).pack(side="left", fill="x", expand=True, padx=4)
+        ttk.Button(r1, text="复制", width=6, command=lambda: copy_val(user_var)).pack(side="left", padx=2)
+
+        r2 = ttk.Frame(frm)
+        r2.pack(fill="x", pady=4)
+        ttk.Label(r2, text="登录密码", width=11).pack(side="left")
+        pw_ent = ttk.Entry(r2, textvariable=pw_var, show="•")
+        pw_ent.pack(side="left", fill="x", expand=True, padx=4)
+        pw_shown = {"v": False}
+
+        def toggle_pw():
+            pw_shown["v"] = not pw_shown["v"]
+            pw_ent.configure(show="" if pw_shown["v"] else "•")
+            pw_btn.configure(text="隐藏" if pw_shown["v"] else "显示")
+
+        pw_btn = ttk.Button(r2, text="显示", width=6, command=toggle_pw)
+        pw_btn.pack(side="left", padx=2)
+        ttk.Button(r2, text="复制", width=6, command=lambda: copy_val(pw_var)).pack(side="left", padx=2)
+
+        r3 = ttk.Frame(frm)
+        r3.pack(fill="x", pady=4)
+        ttk.Label(r3, text="API Key", width=11).pack(side="left")
+        key_ent = ttk.Entry(r3, textvariable=key_var, show="•")
+        key_ent.pack(side="left", fill="x", expand=True, padx=4)
+        key_shown = {"v": False}
+
+        def toggle_key():
+            key_shown["v"] = not key_shown["v"]
+            key_ent.configure(show="" if key_shown["v"] else "•")
+            key_btn.configure(text="隐藏" if key_shown["v"] else "显示")
+
+        key_btn = ttk.Button(r3, text="显示", width=6, command=toggle_key)
+        key_btn.pack(side="left", padx=2)
+        ttk.Button(r3, text="复制", width=6, command=lambda: copy_val(key_var)).pack(side="left", padx=2)
+
+        btns = ttk.Frame(frm)
+        btns.pack(fill="x", pady=(14, 0))
+
+        def do_save():
+            u = url_var.get().strip()
+            if not u:
+                return
+            args = ["station", "save", name, "--url", u, "--user", user_var.get().strip()]
+            if key_var.get().strip():
+                args += ["--key", key_var.get().strip()]
+            pw = pw_var.get() or None
+            win.destroy()
+            self.run(args, stdin_text=pw)
+
+        ttk.Button(btns, text="取消", command=win.destroy).pack(side="right", padx=4)
+        ttk.Button(btns, text="保存修改", command=do_save).pack(side="right", padx=4)
 
     def save_new_station(self):
         n, u, k = self.s_name.get().strip(), self.s_url.get().strip(), self.s_key.get().strip()

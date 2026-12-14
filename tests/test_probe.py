@@ -1136,6 +1136,139 @@ class ProbeTests(unittest.TestCase):
         self.assertIs(by_m["gpt-6-hang"]["available"], False)
         self.assertEqual(by_m["gpt-6-hang"]["reason"], "请求超时")
 
+    def test_chrome_stale_lock_cleanup_and_transient_playwright_errors(self):
+        prof = self.store / "agy" / "browser" / "test-prof"
+        prof.mkdir(parents=True)
+
+        # 1. Dead PID SingletonLock + Socket + Cookie are cleaned up.
+        (prof / "SingletonLock").symlink_to("test-host-99999999")
+        (prof / "SingletonSocket").write_text("")
+        (prof / "SingletonCookie").symlink_to("123456")
+        self.assertTrue(cli._cleanup_stale_chrome_locks(str(prof), wait_s=0))
+        self.assertFalse(os.path.lexists(prof / "SingletonLock"))
+        self.assertFalse(os.path.lexists(prof / "SingletonSocket"))
+        self.assertFalse(os.path.lexists(prof / "SingletonCookie"))
+
+        # 2. Live non-Chromium PID (recycled PID, e.g. this Python process) is also treated as stale.
+        (prof / "SingletonLock").symlink_to(f"test-host-{os.getpid()}")
+        self.assertTrue(cli._cleanup_stale_chrome_locks(str(prof), wait_s=0))
+        self.assertFalse(os.path.lexists(prof / "SingletonLock"))
+
+        # 3. Live Chromium PID is preserved and NOT deleted.
+        (prof / "SingletonLock").symlink_to("test-host-424242")
+        with patch.object(cli, "_pid_is_live_chromium", return_value=True):
+            self.assertFalse(cli._cleanup_stale_chrome_locks(str(prof), wait_s=0.05))
+        self.assertTrue(os.path.lexists(prof / "SingletonLock"))
+
+        # 4. Playwright ERR_TIMED_OUT and timeout exceeded are recognized as transient network errors.
+        self.assertTrue(cli._transient_net_error(
+            RuntimeError("cannot open the site: Page.goto: net::ERR_TIMED_OUT at https://example.invalid/api/status")))
+        self.assertTrue(cli._transient_net_error(
+            RuntimeError("cannot open the site: Page.goto: Timeout 60000ms exceeded.")))
+        self.assertFalse(cli._transient_net_error(RuntimeError("login failed: invalid password")))
+
+    def test_browser_station_live_balance_clears_waf_error_and_respects_fresh_window(self):
+        cli.station_save("any-test", url="https://any.example.invalid", key=KEY,
+                         checkin_mode="browser", username="alice", user_id="42", access_token="tok123")
+        # Seed a stale WAF failure like [刷新失败] on an existing cached balance.
+        cli.station_record_balance("any-test", left=1500.0)
+        cli.station_record_balance("any-test", err="站点要求浏览器校验")
+        self.assertEqual(cli.station_saved_balance("any-test")["error"], "站点要求浏览器校验")
+
+        browser_opens = []
+
+        class FakeBrowser:
+            def __init__(self, url, profile, state=None):
+                browser_opens.append((url, profile))
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def fetch(self, path, method="GET", headers=None, body=None):
+                self.last_headers = headers
+                if path == "/api/user/self":
+                    return 200, json.dumps({
+                        "success": True,
+                        "data": {"id": 42, "quota": int(1625.5 * 500000), "used_quota": int(1294.5 * 500000)},
+                    })
+                return 404, "{}"
+
+        with patch.object(cli, "AgyBrowser", FakeBrowser), \
+             patch.object(cli, "agy_key_usage", side_effect=AssertionError("plain HTTP should not run")), \
+             patch.object(cli, "agy_quota_of", side_effect=AssertionError("plain HTTP should not run")):
+            res = cli.station_query_balance("any-test")
+            self.assertEqual(len(browser_opens), 1)
+            self.assertAlmostEqual(res["left"], 1625.5)
+            self.assertAlmostEqual(res["used"], 1294.5)
+            self.assertIsNone(res["error"])
+
+            # Fresh window skips reopening Chrome right after a successful check-in/query.
+            res2 = cli.station_query_balance("any-test", fresh_window=600)
+            self.assertEqual(len(browser_opens), 1)
+            self.assertAlmostEqual(res2["left"], 1625.5)
+
+        # When live browser query fails, error is recorded truthfully while preserving last known balance.
+        with patch.object(cli, "agy_browser_balance", side_effect=RuntimeError("the login has expired")), \
+             patch.object(cli, "agy_key_usage", side_effect=RuntimeError("站点要求浏览器校验")), \
+             patch.object(cli, "agy_quota_of", return_value=(None, None, "站点要求浏览器校验")):
+            res3 = cli.station_query_balance("any-test")
+            self.assertAlmostEqual(res3["left"], 1625.5)
+            self.assertIn("login has expired", res3["error"])
+
+    def test_station_secret_and_credentials_for_quick_login(self):
+        # Key-only station (mode=none) can also store & reveal website login username/password for quick login.
+        cli.station_save("quick-site", url="https://quick.example.invalid", key=KEY,
+                         checkin_mode="none", username="me@example.invalid", password="pw-secret-99")
+        info = cli.station_read("quick-site")
+        self.assertEqual(info["checkin_mode"], "none")
+        self.assertEqual(info["username"], "me@example.invalid")
+        self.assertEqual(info["password"], "pw-secret-99")
+        self.assertTrue(cli.agy_site_is_key("quick-site"))
+
+        # gui_state exposes has_password=True without leaking plaintext password or key.
+        ui_st = next(x for x in cli.gui_state()["stations"] if x["name"] == "quick-site")
+        self.assertIs(ui_st["has_password"], True)
+        self.assertNotIn("pw-secret-99", json.dumps(ui_st))
+        self.assertNotIn(KEY, json.dumps(ui_st))
+
+        # station secret <name> returns JSON with url, username, password, key on demand.
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            cli.station_main(["secret", "quick-site"])
+        sec = json.loads(buf.getvalue())
+        self.assertEqual(sec["url"], "https://quick.example.invalid")
+        self.assertEqual(sec["username"], "me@example.invalid")
+        self.assertEqual(sec["password"], "pw-secret-99")
+        self.assertEqual(sec["key"], KEY)
+
+        # Clearing password removes it cleanly while keeping url/key/username.
+        cli.station_save("quick-site", clear_password=True)
+        self.assertEqual(cli.station_read("quick-site")["password"], "")
+        self.assertEqual(cli.station_read("quick-site")["key"], KEY)
+
+    def test_upstream_channel_402_with_positive_balance_continues_probing(self):
+        def answer(path, body):
+            if body is None:
+                return 200, catalog("deepseek-exhausted", "grok-ok", "minimax-ok")
+            model = body.get("model") or ""
+            if model == "deepseek-exhausted":
+                return 402, {"error": {"message": "Payment Required: You have exhausted your budget.",
+                                       "code": "credit_balance_exhausted"}}
+            return 200, CHAT_OK
+
+        root, _ = self.relay(answer)
+        cli.station_save("multi-up", url=root, key=KEY, checkin_mode="none")
+        cli.station_record_balance("multi-up", left=341.83)
+        rows, _ = self.probe("multi-up", all_catalog=True)
+        by_m = {r["model"]: r for r in rows}
+        self.assertIs(by_m["deepseek-exhausted"]["available"], False)
+        self.assertEqual(by_m["deepseek-exhausted"]["reason"], "上游渠道额度不足")
+        self.assertIs(by_m["grok-ok"]["available"], True)
+        self.assertIs(by_m["minimax-ok"]["available"], True)
+
 
 if __name__ == "__main__":
     unittest.main()

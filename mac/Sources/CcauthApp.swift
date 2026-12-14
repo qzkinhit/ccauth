@@ -2924,6 +2924,27 @@ struct CallLogView: View {
 
 // MARK: - Tab 5: Unified Relay Station Management & Check-in (中转站管理与签到)
 
+private struct StationSecretPayload: Decodable {
+    var name: String?
+    var url: String?
+    var key: String?
+    var username: String?
+    var user_id: String?
+    var password: String?
+    var access_token: String?
+}
+
+private func openStationWebsite(_ raw: String) {
+    var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !s.isEmpty else { return }
+    if !s.hasPrefix("http://") && !s.hasPrefix("https://") {
+        s = "https://" + s
+    }
+    if let u = URL(string: s) {
+        NSWorkspace.shared.open(u)
+    }
+}
+
 struct StationEditSheet: View {
     @EnvironmentObject var store: Store
     @Environment(\.uiScale) private var uiScale
@@ -2936,11 +2957,20 @@ struct StationEditSheet: View {
     @State private var showPlainKey = false
     @State private var copiedKey = false
     @State private var clearKey = false
+    @State private var copiedURL = false
     @State private var checkinMode: String
     @State private var username: String
+    @State private var copiedUser = false
     @State private var userId: String
     @State private var accessToken = ""
+    @State private var tokenLoaded = false
+    @State private var showPlainToken = false
+    @State private var copiedToken = false
     @State private var password = ""
+    @State private var passwordLoaded = false
+    @State private var showPlainPassword = false
+    @State private var copiedPassword = false
+    @State private var clearPassword = false
 
     init(station: StationInfo) {
         self.station = station
@@ -2950,8 +2980,34 @@ struct StationEditSheet: View {
         _userId = State(initialValue: station.user_id ?? "")
     }
 
+    private func flashCopy(_ text: String, flag: Binding<Bool>) {
+        let val = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !val.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(val, forType: .string)
+        flag.wrappedValue = true
+        Task {
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            await MainActor.run { flag.wrappedValue = false }
+        }
+    }
+
+    private func fetchSecrets() async -> StationSecretPayload? {
+        let (code, text) = await Runner.exec(["station", "secret", station.name])
+        guard code == 0, let data = text.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(StationSecretPayload.self, from: data)
+    }
+
     func revealKey() {
         Task {
+            if let sec = await fetchSecrets() {
+                await MainActor.run {
+                    apiKey = sec.key ?? ""
+                    keyLoaded = true
+                    showPlainKey = true
+                }
+                return
+            }
             let (code, text) = await Runner.exec(["station", "key", station.name])
             await MainActor.run {
                 if code == 0 {
@@ -2964,53 +3020,202 @@ struct StationEditSheet: View {
     }
 
     func copyKey() {
-        let copyAndFlash: (String) -> Void = { val in
-            guard !val.isEmpty else { return }
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(val, forType: .string)
-            copiedKey = true
-            Task {
-                try? await Task.sleep(nanoseconds: 1_500_000_000)
-                await MainActor.run { copiedKey = false }
-            }
-        }
         let trimmed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {
-            copyAndFlash(trimmed)
+            flashCopy(trimmed, flag: $copiedKey)
             return
         }
         guard station.has_key else { return }
         Task {
+            if let sec = await fetchSecrets(), let k = sec.key, !k.isEmpty {
+                await MainActor.run {
+                    apiKey = k
+                    keyLoaded = true
+                    flashCopy(k, flag: $copiedKey)
+                }
+                return
+            }
             let (code, text) = await Runner.exec(["station", "key", station.name])
             await MainActor.run {
                 if code == 0 {
                     let k = text.trimmingCharacters(in: .whitespacesAndNewlines)
                     apiKey = k
                     keyLoaded = true
-                    copyAndFlash(k)
+                    flashCopy(k, flag: $copiedKey)
                 }
             }
         }
     }
 
+    func revealPassword() {
+        Task {
+            guard let sec = await fetchSecrets() else { return }
+            await MainActor.run {
+                password = sec.password ?? ""
+                passwordLoaded = true
+                showPlainPassword = true
+            }
+        }
+    }
+
+    func copyPassword() {
+        if !password.isEmpty {
+            flashCopy(password, flag: $copiedPassword)
+            return
+        }
+        guard station.has_password == true else { return }
+        Task {
+            guard let sec = await fetchSecrets(), let pw = sec.password, !pw.isEmpty else { return }
+            await MainActor.run {
+                password = pw
+                passwordLoaded = true
+                flashCopy(pw, flag: $copiedPassword)
+            }
+        }
+    }
+
+    func revealToken() {
+        Task {
+            guard let sec = await fetchSecrets() else { return }
+            await MainActor.run {
+                accessToken = sec.access_token ?? ""
+                tokenLoaded = true
+                showPlainToken = true
+            }
+        }
+    }
+
+    func copyToken() {
+        let trimmed = accessToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            flashCopy(trimmed, flag: $copiedToken)
+            return
+        }
+        guard station.has_token == true else { return }
+        Task {
+            guard let sec = await fetchSecrets(), let tok = sec.access_token, !tok.isEmpty else { return }
+            await MainActor.run {
+                accessToken = tok
+                tokenLoaded = true
+                flashCopy(tok, flag: $copiedToken)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func monoPreviewBox(_ text: String) -> some View {
+        ScrollView(.horizontal, showsIndicators: true) {
+            Text(text)
+                .appFont(.monoBody)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .textSelection(.enabled)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(Color(nsColor: .textBackgroundColor))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .stroke(Color(nsColor: .separatorColor), lineWidth: 1)
+        )
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text("查看与修改站点：\(station.name)").appFont(.sheetTitle)
+            HStack(spacing: 8) {
+                Text("站点凭据与配置：\(station.name)").appFont(.sheetTitle)
                 Spacer()
+                if station.has_password == true { Tag(text: "已存密码", color: .blue) }
                 if station.has_key { Tag(text: "当前 key …\(station.key_tail)", color: .green) }
                 else { Tag(text: "未配置 Key", color: .orange) }
             }
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    FieldRow(title: "中转站地址") {
+                    // 1. Official Website URL with one-click Open & Copy
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 8) {
+                            Text("中转站官网").appFont(.body).bold().fixedSize()
+                            Spacer()
+                            Button(copiedURL ? "已复制" : "复制网址") {
+                                flashCopy(url, flag: $copiedURL)
+                            }
+                            .disabled(url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            .fixedSize(horizontal: true, vertical: false)
+                            Button("打开官网") {
+                                openStationWebsite(url)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            .fixedSize(horizontal: true, vertical: false)
+                        }
                         TextField("https://example.com", text: $url)
                             .textFieldStyle(.roundedBorder)
-                            .scaledMaxWidth(400)
+                            .appFont(.monoBody)
+                            .frame(maxWidth: .infinity)
                     }
 
                     Divider()
+                    // 2. Quick-login Account & Password (available for all stations, with reveal + copy)
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 8) {
+                            Text("登录账号 / 邮箱").appFont(.body).bold().fixedSize()
+                            Spacer()
+                            Button(copiedUser ? "已复制" : "复制账号") {
+                                flashCopy(username, flag: $copiedUser)
+                            }
+                            .disabled(username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            .fixedSize(horizontal: true, vertical: false)
+                        }
+                        TextField("网站登录用户名或邮箱（可留空）", text: $username)
+                            .textFieldStyle(.roundedBorder)
+                            .appFont(.monoBody)
+                            .frame(maxWidth: .infinity)
+
+                        HStack(spacing: 8) {
+                            Text("登录密码").appFont(.body).bold().fixedSize()
+                            Spacer()
+                            Button(showPlainPassword ? "隐藏明文" : (passwordLoaded ? "显示明文" : "读取当前密码")) {
+                                if !passwordLoaded && station.has_password == true {
+                                    revealPassword()
+                                } else {
+                                    showPlainPassword.toggle()
+                                }
+                            }
+                            .fixedSize(horizontal: true, vertical: false)
+                            Button(copiedPassword ? "已复制" : "复制密码") {
+                                copyPassword()
+                            }
+                            .disabled(password.isEmpty && station.has_password != true)
+                            .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .padding(.top, 2)
+
+                        if showPlainPassword {
+                            TextField(station.has_password == true ? "留空保持原密码不变，或点右上角读取" : "输入网站或签到登录密码（可留空）",
+                                      text: $password)
+                                .textFieldStyle(.roundedBorder)
+                                .appFont(.monoBody)
+                                .frame(maxWidth: .infinity)
+                        } else {
+                            SecureField(station.has_password == true ? "留空保持原密码不变，或点右上角读取" : "输入网站或签到登录密码（可留空）",
+                                        text: $password)
+                                .textFieldStyle(.roundedBorder)
+                                .frame(maxWidth: .infinity)
+                        }
+                        if showPlainPassword && !password.isEmpty {
+                            monoPreviewBox(password)
+                        }
+                        if station.has_password == true {
+                            Toggle("清空已保存的登录密码", isOn: $clearPassword).appFont(.note)
+                        }
+                    }
+
+                    Divider()
+                    // 3. API Key with reveal + copy + single-line horizontal preview
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 8) {
                             Text("API Key").appFont(.body).bold().fixedSize()
@@ -3040,23 +3245,7 @@ struct StationEditSheet: View {
                                 .frame(maxWidth: .infinity)
                         }
                         if showPlainKey && !apiKey.isEmpty {
-                            ScrollView(.horizontal, showsIndicators: true) {
-                                Text(apiKey)
-                                    .appFont(.monoBody)
-                                    .lineLimit(1)
-                                    .fixedSize(horizontal: true, vertical: false)
-                                    .textSelection(.enabled)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 6)
-                            }
-                            .background(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .fill(Color(nsColor: .textBackgroundColor))
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .stroke(Color(nsColor: .separatorColor), lineWidth: 1)
-                            )
+                            monoPreviewBox(apiKey)
                         }
                         if station.has_key {
                             Toggle("清空已保存的 API Key", isOn: $clearKey).appFont(.note)
@@ -3064,6 +3253,7 @@ struct StationEditSheet: View {
                     }
 
                     Divider()
+                    // 4. Check-in Mode & Optional Session Fields
                     FieldRow(title: "每日签到方式") {
                         Picker("", selection: $checkinMode) {
                             Text("仅 API Key（不参与签到，如 Sub2API 公益站 Key）").tag("none")
@@ -3077,12 +3267,6 @@ struct StationEditSheet: View {
                     }
 
                     if checkinMode != "none" {
-                        Divider()
-                        FieldRow(title: "用户名 / 邮箱") {
-                            TextField("", text: $username)
-                                .textFieldStyle(.roundedBorder)
-                                .scaledMaxWidth(360)
-                        }
                         if checkinMode == "login" || checkinMode == "browser" || checkinMode == "newapi" {
                             FieldRow(title: "用户 ID（可空）") {
                                 TextField("自动获取", text: $userId)
@@ -3091,16 +3275,36 @@ struct StationEditSheet: View {
                             }
                         }
                         if checkinMode == "login" || checkinMode == "browser" {
-                            FieldRow(title: "系统访问令牌（可空）") {
-                                TextField("留空保持已保存令牌", text: $accessToken)
-                                    .textFieldStyle(.roundedBorder)
-                                    .scaledMaxWidth(360)
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(spacing: 8) {
+                                    Text("系统访问令牌（可空）").appFont(.body).fixedSize()
+                                    Spacer()
+                                    if station.has_token == true {
+                                        Button(showPlainToken ? "隐藏令牌" : (tokenLoaded ? "显示令牌" : "读取令牌")) {
+                                            if !tokenLoaded {
+                                                revealToken()
+                                            } else {
+                                                showPlainToken.toggle()
+                                            }
+                                        }
+                                        .fixedSize(horizontal: true, vertical: false)
+                                        Button(copiedToken ? "已复制" : "复制令牌") {
+                                            copyToken()
+                                        }
+                                        .fixedSize(horizontal: true, vertical: false)
+                                    }
+                                }
+                                if showPlainToken {
+                                    TextField("留空保持已保存令牌", text: $accessToken)
+                                        .textFieldStyle(.roundedBorder)
+                                        .appFont(.monoBody)
+                                        .frame(maxWidth: .infinity)
+                                } else {
+                                    SecureField("留空保持已保存令牌", text: $accessToken)
+                                        .textFieldStyle(.roundedBorder)
+                                        .frame(maxWidth: .infinity)
+                                }
                             }
-                        }
-                        FieldRow(title: "签到登录密码") {
-                            SecureField("留空保持已保存密码不变", text: $password)
-                                .textFieldStyle(.roundedBorder)
-                                .scaledMaxWidth(360)
                         }
                         if checkinMode == "browser" {
                             HStack(spacing: 12) {
@@ -3138,7 +3342,10 @@ struct StationEditSheet: View {
                     if !accessToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         args += ["--token", accessToken.trimmingCharacters(in: .whitespacesAndNewlines)]
                     }
-                    let pwInput = password.isEmpty ? nil : password
+                    if clearPassword {
+                        args.append("--clear-password")
+                    }
+                    let pwInput = (!clearPassword && !password.isEmpty) ? password : nil
                     dismiss()
                     store.run(args, input: pwInput)
                 }
@@ -3148,7 +3355,7 @@ struct StationEditSheet: View {
             }
         }
         .padding(22)
-        .frame(width: round(680 * min(uiScale, 1.25)), height: round((checkinMode == "none" ? 390 : 590) * min(uiScale, 1.25)))
+        .frame(width: round(700 * min(uiScale, 1.25)), height: round(640 * min(uiScale, 1.25)))
     }
 }
 
@@ -3300,6 +3507,7 @@ struct StationsView: View {
                             .disabled(store.quotaLoading)
                         Button("全部立即签到") { store.run(["agy", "checkin"]) }
                             .buttonStyle(.borderedProminent)
+                            .disabled(store.busy)
                     }
                     .fixedSize(horizontal: true, vertical: false)
                 }
@@ -3396,12 +3604,14 @@ struct StationsView: View {
                             HStack(spacing: 8) {
                                 if st.checkin_mode != "none" {
                                     Button("签到") { store.run(["agy", "checkin", st.name]) }
+                                        .disabled(store.busy)
                                 }
                                 Button("查余额") { store.refreshBalances(station: st.name) }
                                     .disabled(store.quotaLoading)
                                 Button(store.probeButtonLabel(for: st.name)) { store.toggleOrEnqueueProbe([st.name]) }
                                     .disabled(!st.has_key || store.activeProbeSites.contains(st.name))
-                                Button("查看/改Key") { editingStation = st }
+                                Button("账号/Key") { editingStation = st }
+                                    .help("查看或复制官网地址、登录账号、登录密码与 API Key")
                                 Button("删除", role: .destructive) {
                                     store.run(["station", "rm", st.name], confirm: "确定删除中转站 \(st.name) 及其保存的配置？")
                                 }
@@ -3409,19 +3619,33 @@ struct StationsView: View {
                             .fixedSize(horizontal: true, vertical: false)
                         }
 
-                        // Line 2: URL + Check-in Mode + Username + Membership Badges
+                        // Line 2: Clickable Website URL + Check-in Mode + Username/Password Badge + Membership Badges
                         HStack(spacing: 8) {
-                            Text(st.url ?? "")
+                            if let siteUrl = st.url, !siteUrl.isEmpty {
+                                Button {
+                                    openStationWebsite(siteUrl)
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "safari")
+                                        Text(siteUrl)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                    }
+                                }
+                                .buttonStyle(.link)
                                 .appFont(.callout)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
+                                .help("点击在浏览器打开官网：\(siteUrl)")
+                            }
                             Tag(text: checkinModeLabel(st.checkin_mode), color: .secondary)
                             if let u = st.username, !u.isEmpty {
                                 Text("账号：\(u)")
                                     .appFont(.note)
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
+                                    .textSelection(.enabled)
+                            }
+                            if st.has_password == true {
+                                Tag(text: "已存密码", color: .blue)
                             }
                             Spacer(minLength: 8)
                             if st.in_agy { Tag(text: "已入反重力", color: .purple) }
@@ -3439,6 +3663,7 @@ struct StationsView: View {
                                     Text("签到：").appFont(.note).foregroundStyle(.secondary)
                                     if r?.status == "error" {
                                         Text("失败（\((r?.error ?? "").prefix(42))）").appFont(.note).foregroundStyle(.red)
+                                            .help(r?.error ?? "")
                                     } else if r?.status == "wait" {
                                         Text("暂无可领").appFont(.note).foregroundStyle(.orange)
                                     } else if r?.date == today {
@@ -3479,7 +3704,7 @@ struct StationsView: View {
                                 }
                             }
                         } else if !st.has_key {
-                            Text("提示：该签到账号尚未关联 API Key，点击「查看/改Key」补充后即可实测常用模型并在反重力/Codex 中使用。")
+                            Text("提示：该签到账号尚未关联 API Key，点击「账号/Key」补充后即可实测常用模型并在反重力/Codex 中使用。")
                                 .appFont(.note).foregroundStyle(.orange)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
