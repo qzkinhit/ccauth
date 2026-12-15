@@ -40,7 +40,7 @@ if os.name == "nt":
 else:
     import fcntl
 
-VERSION = "1.9.3"
+VERSION = "1.9.4"
 NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
 RESERVED = {"save", "use", "list", "ls", "status", "current", "rm", "remove",
             "help", "version", "path", "gemini", "agy", "official", "codex", "state", "collab",
@@ -987,7 +987,9 @@ import urllib.request
 AGY_PORT = int(os.environ.get("CCAUTH_AGY_PORT", "18765"))
 AGY_LABEL = "io.github.qzkinhit.ccauth-agy"
 AGY_KC_SERVICE = "gemini"
-AGY_KC_ACCOUNT = "antigravity"
+AGY_KC_ACCOUNT = "antigravity-unified"
+AGY_KC_LEGACY_ACCOUNT = "antigravity"
+AGY_KC_ACCOUNTS = (AGY_KC_ACCOUNT, AGY_KC_LEGACY_ACCOUNT)
 AGY_LOCAL_KEY = "ccauth-local-bridge"
 AGY_GEN_OPS = ("streamGenerateContent", "generateContent", "countTokens")
 AGY_LEVELS = ["xhigh", "high", "medium", "low"]
@@ -1094,23 +1096,50 @@ def agy_provider(name):
 
 # ---- official session (macOS keychain) -----------------------------------
 
-def agy_kc_read():
+def _agy_kc_read_one(account):
     if not IS_MAC:
         return None
     p = subprocess.run(["security", "find-generic-password", "-s", AGY_KC_SERVICE,
-                        "-a", AGY_KC_ACCOUNT, "-w"], capture_output=True, text=True)
+                        "-a", account, "-w"], capture_output=True, text=True)
     blob = p.stdout.strip()
     return blob if p.returncode == 0 and blob else None
+
+
+def agy_kc_read_with_account():
+    if not IS_MAC:
+        return None, None
+    for acct in AGY_KC_ACCOUNTS:
+        blob = _agy_kc_read_one(acct)
+        if blob:
+            return blob, acct
+    return None, None
+
+
+def agy_kc_read():
+    return agy_kc_read_with_account()[0]
+
+
+def _agy_kc_write_one(account, blob):
+    cmd = (f'add-generic-password -U -A -s "{AGY_KC_SERVICE}" '
+           f'-a "{account}" -w \'{blob}\'\n')
+    subprocess.run(["security", "-i"], input=cmd, capture_output=True, text=True)
+    return _agy_kc_read_one(account) == blob
 
 
 def agy_kc_write(blob):
     if "'" in blob:
         die("kc_quote")
-    cmd = (f'add-generic-password -U -A -s "{AGY_KC_SERVICE}" '
-           f'-a "{AGY_KC_ACCOUNT}" -w \'{blob}\'\n')
-    subprocess.run(["security", "-i"], input=cmd, capture_output=True, text=True)
-    if agy_kc_read() != blob:
-        die("kc_verify")
+    has_unified = _agy_kc_read_one(AGY_KC_ACCOUNT) is not None
+    has_legacy = _agy_kc_read_one(AGY_KC_LEGACY_ACCOUNT) is not None
+    if has_unified:
+        targets = [AGY_KC_ACCOUNT] + ([AGY_KC_LEGACY_ACCOUNT] if has_legacy else [])
+    elif has_legacy:
+        targets = [AGY_KC_LEGACY_ACCOUNT]
+    else:
+        targets = [AGY_KC_ACCOUNT]
+    for acct in targets:
+        if not _agy_kc_write_one(acct, blob):
+            die("kc_verify")
 
 
 def agy_session_file():
@@ -5070,7 +5099,8 @@ def acmd_path():
     print(tt("CLI settings:  ", "CLI 设置       ") + agy_cli_settings())
     print(tt("Shell hook:    ", "shell 钩子     ") + agy_env_file())
     print(tt("Bridge:        ", "本地桥         ") + f"http://127.0.0.1:{AGY_PORT}  ({agy_plist()})")
-    print(tt("Keychain:      ", "钥匙串条目     ") + f'service "{AGY_KC_SERVICE}", account "{AGY_KC_ACCOUNT}"')
+    _, active_kc = agy_kc_read_with_account()
+    print(tt("Keychain:      ", "钥匙串条目     ") + f'service "{AGY_KC_SERVICE}", account "{active_kc or AGY_KC_ACCOUNT}"')
 
 
 AGY_USAGE = {

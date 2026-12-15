@@ -1596,6 +1596,54 @@ class ProbeTests(unittest.TestCase):
             self.assertIs(cli.gui_state()["codex"]["fast_mode"], False)
             mock_install.assert_called_with(False)
 
+    def test_agy_keychain_unified_and_legacy_accounts(self):
+        # Simulate macOS keychain containing only the new "antigravity-unified" account (legacy "antigravity" removed).
+        unified_blob = "go-keyring-base64:" + base64.b64encode(
+            json.dumps({"id_token_email": "user@example.invalid", "unified": True}).encode()
+        ).decode()
+        legacy_blob = "go-keyring-base64:" + base64.b64encode(
+            json.dumps({"id_token_email": "old@example.invalid"}).encode()
+        ).decode()
+        kc_store = {"antigravity-unified": unified_blob}
+
+        def fake_run(cmd, input=None, **kwargs):
+            class Res:
+                def __init__(self, rc, out=""):
+                    self.returncode = rc
+                    self.stdout = out
+            if cmd[0] == "security" and len(cmd) >= 6 and cmd[1] == "find-generic-password":
+                acct = cmd[cmd.index("-a") + 1]
+                val = kc_store.get(acct)
+                return Res(0, val + "\n") if val is not None else Res(44, "")
+            if cmd[0] == "security" and cmd[1] == "-i" and input:
+                import re as _re
+                m_a = _re.search(r'-a "([^"]+)"', input)
+                m_w = _re.search(r"-w '([^']+)'", input)
+                if m_a and m_w:
+                    kc_store[m_a.group(1)] = m_w.group(1)
+                    return Res(0, "")
+            return Res(1, "")
+
+        with patch.object(cli, "IS_MAC", True), patch.object(cli.subprocess, "run", side_effect=fake_run):
+            blob, acct = cli.agy_kc_read_with_account()
+            self.assertEqual(acct, "antigravity-unified")
+            self.assertEqual(cli.agy_session_email(blob), "user@example.invalid")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertTrue(cli.agy_save_session(name="acct1"))
+            self.assertEqual(cli.agy_official_read("acct1")["email"], "user@example.invalid")
+            # Switching writes back into "antigravity-unified" without creating a stray legacy item.
+            cli.agy_official_write("acct2", legacy_blob)
+            with contextlib.redirect_stdout(io.StringIO()):
+                cli.agy_switch_official_account("acct2")
+            self.assertEqual(kc_store.get("antigravity-unified"), legacy_blob)
+            self.assertNotIn("antigravity", kc_store)
+            # Legacy-only keychain still reads and writes cleanly.
+            kc_store.clear()
+            kc_store["antigravity"] = legacy_blob
+            self.assertEqual(cli.agy_kc_read_with_account(), (legacy_blob, "antigravity"))
+            cli.agy_kc_write(unified_blob)
+            self.assertEqual(kc_store.get("antigravity"), unified_blob)
+
 
 if __name__ == "__main__":
     unittest.main()
