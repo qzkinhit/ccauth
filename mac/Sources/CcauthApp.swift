@@ -93,6 +93,7 @@ struct StationInfo: Decodable, Identifiable {
     var available_native_gemini: [String]?
     var available_codex: [String]?
     var unavailable_models: [UnavailBrief]?
+    var model_fingerprints: [String: ProbeFingerprint]?
     var id: String { name }
 }
 
@@ -201,6 +202,47 @@ struct ProbeState: Decodable {
     var results: [ModelProbe]
 }
 
+struct FingerprintTopCandidate: Decodable, Hashable {
+    var rank: Int?
+    var model: String?
+    var display_name: String?
+    var family: String?
+    var score: Double?
+    var prob: Double?
+}
+
+struct FingerprintSequence: Decodable, Hashable {
+    var autocorrelation: Double?
+    var small_step_share: Double?
+    var nearby_pair_share: Double?
+    var model_like: Bool?
+}
+
+struct ProbeFingerprint: Decodable, Hashable {
+    var status: String?
+    var label: String?
+    var summary: String?
+    var samples: Int?
+    var submitted: Int?
+    var parsed_numbers: Int?
+    var total_models: Int?
+    var top1_model: String?
+    var top1_display: String?
+    var top1_family: String?
+    var top1_score: Double?
+    var top1_prob: Double?
+    var claim_rank: Int?
+    var top3: [FingerprintTopCandidate]?
+    var sequence: FingerprintSequence?
+    var response_model: String?
+    var out_tokens: Int?
+    var think_tokens: Int?
+    var decode_tps: Double?
+    var sig_kind: String?
+    var nerf_flags: [String]?
+    var nerf_label: String?
+}
+
 struct ModelProbe: Decodable, Identifiable {
     var site: String
     var model: String?
@@ -210,6 +252,7 @@ struct ModelProbe: Decodable, Identifiable {
     var http_status: Int?
     var reason: String
     var checked_at: String
+    var fingerprint: ProbeFingerprint?
     var id: String { site + "::" + (model ?? "(catalog)") }
 }
 
@@ -307,6 +350,7 @@ final class Store: ObservableObject {
     @Published var state: AppState?
     @Published var quotaLoading = false
     @Published var probing = false
+    @Published var probeCalibrate = false
     @Published var activeProbeSites: Set<String> = []
     @Published var queuedProbeSites: [String] = []
     @Published var busy = false
@@ -437,7 +481,7 @@ final class Store: ObservableObject {
         if !overLimit.isEmpty {
             let alert = NSAlert()
             alert.messageText = "防封号提示：每日建议只测 1～2 次"
-            alert.informativeText = "以下站点今天已用 Hot 100 编程题实测满 \(maxDaily) 次：\n\(overLimit.joined(separator: "、"))\n\n频繁发起模型检测容易触发公益站/中转站风控封号。"
+            alert.informativeText = "以下站点今天已用指纹盲测实测满 \(maxDaily) 次：\n\(overLimit.joined(separator: "、"))\n\n频繁发起模型检测容易触发公益站/中转站风控封号。"
             if !underLimit.isEmpty {
                 alert.addButton(withTitle: "仅测未满 \(maxDaily) 次的站点（\(underLimit.count) 个）")
                 alert.addButton(withTitle: "强制全部重测（\(targets.count) 个）")
@@ -489,6 +533,7 @@ final class Store: ObservableObject {
 
                 var cmd = ["probe", batch.joined(separator: ",")]
                 if batchForce { cmd.append("--force") }
+                if probeCalibrate { cmd.append("--calibrate") }
                 let (code, text) = await Runner.exec(cmd)
                 activeProbeSites.removeAll()
                 await refresh()
@@ -3359,6 +3404,67 @@ struct StationEditSheet: View {
     }
 }
 
+private func fpStatusColor(_ status: String?) -> Color {
+    switch status ?? "" {
+    case "match": return .green
+    case "close_sibling", "scored_unmapped": return .teal
+    case "warn_mismatch", "nerf_warn": return .orange
+    case "tier_downgrade", "cross_vendor_sub", "not_model": return .red
+    default: return .secondary
+    }
+}
+
+private func fpCompactBadge(_ fp: ProbeFingerprint) -> String {
+    let lbl = fp.label ?? ""
+    guard !lbl.isEmpty else { return "" }
+    let st = fp.status ?? ""
+    if st == "insufficient" || st == "no_bank" {
+        return "\(lbl)(\(fp.parsed_numbers ?? 0)数)"
+    }
+    var parts: [String] = [lbl]
+    if let p = fp.top1_prob {
+        parts.append(String(format: "%.1f%%", p * 100))
+    } else if let rk = fp.claim_rank, st == "match" {
+        parts.append("#\(rk)")
+    } else if let t1 = fp.top1_display, !t1.isEmpty, st != "match" {
+        parts.append("Top1:\(t1)")
+    }
+    if let nl = fp.nerf_label, !nl.isEmpty {
+        parts.append(nl)
+    }
+    return parts.joined(separator: " ")
+}
+
+private func fpHoverDetails(_ fp: ProbeFingerprint) -> String {
+    var lines: [String] = []
+    if let s = fp.summary, !s.isEmpty { lines.append(s) }
+    if let top3 = fp.top3, !top3.isEmpty {
+        let rankStr = top3.map { c -> String in
+            let rk = c.rank ?? 0
+            let name = c.display_name ?? c.model ?? "?"
+            let fam = c.family ?? ""
+            if let p = c.prob {
+                return String(format: "#%d %@ (%@) %.1f%% z=%.2f", rk, name, fam, p * 100, c.score ?? 0)
+            }
+            return String(format: "#%d %@ (%@) z=%.2f", rk, name, fam, c.score ?? 0)
+        }.joined(separator: "\n")
+        lines.append("Top 3 候选：\n" + rankStr)
+    }
+    var meta: [String] = []
+    if let n = fp.parsed_numbers, n > 0 { meta.append("有效整数 \(n)") }
+    if let smp = fp.samples, smp > 0 { meta.append("样本 \(smp)/\(fp.submitted ?? smp)") }
+    if let rm = fp.response_model, !rm.isEmpty { meta.append("回传 \(rm)") }
+    if let ot = fp.out_tokens, ot > 0 { meta.append("输出 \(ot) tok") }
+    if let tt = fp.think_tokens { meta.append("思考 \(tt) tok") }
+    if let tps = fp.decode_tps, tps > 0 { meta.append(String(format: "%.1f t/s", tps)) }
+    if let sig = fp.sig_kind, !sig.isEmpty { meta.append("签名 \(sig)") }
+    if !meta.isEmpty { lines.append(meta.joined(separator: " · ")) }
+    if let seq = fp.sequence, let ac = seq.autocorrelation, let ss = seq.small_step_share {
+        lines.append(String(format: "序列特征：自相关 %.3f · 近邻步 %.1f%%", ac, ss * 100))
+    }
+    return lines.joined(separator: "\n")
+}
+
 struct ProbeResults: View {
     @Environment(\.uiScale) private var uiScale
     let probe: ProbeState?
@@ -3374,12 +3480,12 @@ struct ProbeResults: View {
 
     var body: some View {
         let rows = filteredRows
-        let wSite = round(145 * uiScale)
-        let wModel = round(195 * uiScale)
-        let wOk = round(84 * uiScale)
-        let wEp = round(92 * uiScale)
-        let wMs = round(78 * uiScale)
-        let wAt = round(136 * uiScale)
+        let wSite = round(130 * uiScale)
+        let wModel = round(185 * uiScale)
+        let wOk = round(78 * uiScale)
+        let wEp = round(84 * uiScale)
+        let wMs = round(74 * uiScale)
+        let wAt = round(128 * uiScale)
         if !rows.isEmpty {
             LazyVStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 10) {
@@ -3388,7 +3494,7 @@ struct ProbeResults: View {
                     Text("真实可用").frame(width: wOk, alignment: .leading)
                     Text("接口").frame(width: wEp, alignment: .leading)
                     Text("耗时").frame(width: wMs, alignment: .trailing)
-                    Text("原因 / 详情").frame(maxWidth: .infinity, alignment: .leading)
+                    Text("指纹研判 / 降智与原因").frame(maxWidth: .infinity, alignment: .leading)
                     Text("检测时间").frame(width: wAt, alignment: .trailing)
                 }
                 .appFont(.note).bold().foregroundStyle(.secondary)
@@ -3425,12 +3531,46 @@ struct ProbeResults: View {
                             .appFont(.callout).monospacedDigit()
                             .frame(width: wMs, alignment: .trailing)
 
-                        Text(r.reason.isEmpty ? "—" : r.reason)
-                            .appFont(.callout)
-                            .foregroundStyle(r.reason.isEmpty ? .secondary : .primary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .textSelection(.enabled)
+                        VStack(alignment: .leading, spacing: 3) {
+                            if let fp = r.fingerprint, r.available == true {
+                                FlowRow(hSpacing: 6, vSpacing: 4) {
+                                    Tag(text: fpCompactBadge(fp), color: fpStatusColor(fp.status))
+                                    if let t1 = fp.top1_display, !t1.isEmpty {
+                                        let scoreTxt: String = {
+                                            if let p = fp.top1_prob {
+                                                return String(format: "Top1: %@ (%.1f%%, z=%.2f)", t1, p * 100, fp.top1_score ?? 0)
+                                            }
+                                            if let z = fp.top1_score {
+                                                return String(format: "Top1: %@ (z=%.2f)", t1, z)
+                                            }
+                                            return "Top1: \(t1)"
+                                        }()
+                                        Text(scoreTxt).appFont(.note).foregroundStyle(.secondary)
+                                    }
+                                    if let tps = fp.decode_tps, tps > 0 {
+                                        Text(String(format: "%.0f t/s", tps)).appFont(.note).foregroundStyle(.secondary)
+                                    }
+                                    if let tt = fp.think_tokens, tt > 0 {
+                                        Text("思考 \(tt) tok").appFont(.note).foregroundStyle(.secondary)
+                                    }
+                                }
+                                if let sum = fp.summary, !sum.isEmpty {
+                                    Text(sum)
+                                        .appFont(.note)
+                                        .foregroundStyle(fpStatusColor(fp.status) == .red || fpStatusColor(fp.status) == .orange ? fpStatusColor(fp.status) : .secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .textSelection(.enabled)
+                                }
+                            } else {
+                                Text(r.reason.isEmpty ? "—" : r.reason)
+                                    .appFont(.callout)
+                                    .foregroundStyle(r.reason.isEmpty ? .secondary : .primary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .textSelection(.enabled)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .help(r.fingerprint.map(fpHoverDetails) ?? r.reason)
 
                         Text(shortTime(r.checked_at))
                             .appFont(.note).foregroundStyle(.secondary).monospacedDigit()
@@ -3494,10 +3634,17 @@ struct StationsView: View {
                 Divider()
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("采用 LeetCode Hot 100 真实编程题测试模型代码生成能力（防封号建议每天测 1～2 次）")
+                        Text("采用开源 lm-detector 300 整数盲测请求，测活的同时识别 83 模型真身指纹、换壳、降档与降智信号（防封号建议每天测 1～2 次）")
                             .appFont(.callout)
-                        Text("支持下方多选批量实测；单点「测模型」时其余站点绝不置灰，可随时继续点击加入检测队列。")
-                            .appFont(.note).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        HStack(spacing: 12) {
+                            Toggle("3 题校准盲测（解锁 Softmax 百分比置信度，默认 1 题快速盲测）", isOn: $store.probeCalibrate)
+                                .toggleStyle(.checkbox)
+                                .appFont(.note)
+                            Button("更新指纹库") { store.run(["probe", "--update-bank"]) }
+                                .controlSize(.small)
+                                .disabled(store.busy)
+                        }
                     }
                     Spacer(minLength: 12)
                     if store.probing { ProgressView().controlSize(.small) }
@@ -3682,16 +3829,25 @@ struct StationsView: View {
                             }
                         }
 
-                        // Line 4: Real probed model availability summary (stacked cleanly with full vertical growth)
+                        // Line 4: Real probed model availability + fingerprint / nerf summary
                         let avail = st.available_models ?? []
                         let unavail = st.unavailable_models ?? []
+                        let fpMap = st.model_fingerprints ?? [:]
                         if !avail.isEmpty || !unavail.isEmpty {
                             VStack(alignment: .leading, spacing: 4) {
                                 if !avail.isEmpty {
-                                    Text("✓ 实测可用：" + avail.joined(separator: "、"))
-                                        .appFont(.note).bold().foregroundStyle(.green)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                        .textSelection(.enabled)
+                                    FlowRow(hSpacing: 6, vSpacing: 4) {
+                                        Text("✓ 实测可用：")
+                                            .appFont(.note).bold().foregroundStyle(.green)
+                                        ForEach(avail, id: \.self) { m in
+                                            if let fp = fpMap[m], let badge = Optional(fpCompactBadge(fp)), !badge.isEmpty {
+                                                Tag(text: "\(m) · \(badge)", color: fpStatusColor(fp.status))
+                                                    .help(fpHoverDetails(fp))
+                                            } else {
+                                                Tag(text: m, color: .green)
+                                            }
+                                        }
+                                    }
                                 } else {
                                     Text("✗ 本次实测无可用常用模型")
                                         .appFont(.note).foregroundStyle(.orange)

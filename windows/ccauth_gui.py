@@ -269,7 +269,7 @@ class App:
         under = [n for n in targets if (st_map.get(n) or {}).get("today_probes", 0) < max_daily]
         force = False
         if over:
-            msg = (f"防封号提示：以下站点今日已用 Hot 100 编程题测满 {max_daily} 次：\n"
+            msg = (f"防封号提示：以下站点今日已用指纹盲测测满 {max_daily} 次：\n"
                    + "、".join(over) + "\n\n建议每天测 1～2 次以防风控封号。")
             if under:
                 ans = messagebox.askyesnocancel(
@@ -310,6 +310,8 @@ class App:
 
         def work():
             cmd = ["probe", ",".join(batch)] + (["--force"] if use_force else [])
+            if getattr(self, "probe_calibrate", None) is not None and self.probe_calibrate.get():
+                cmd.append("--calibrate")
             code, text = run_cli(cmd, timeout=900)
 
             def done():
@@ -751,9 +753,13 @@ class App:
         ttk.Button(top, text="全部查余额", command=lambda: self.run(["station", "balance"])).pack(side="right", padx=3)
         ttk.Button(top, text="全部实测模型", command=lambda: self.enqueue_probe(None)).pack(side="right", padx=3)
 
-        ttk.Label(self.tab_stations, foreground="#555",
-                  text="支持按住 Ctrl / Shift 多选多个站点批量测模型（采用 LeetCode Hot 100 编程题，防封号建议每日 1～2 次；检测途中可随时继续点选其他站点排队）。"
-                  ).pack(anchor="w", pady=(0, 4))
+        self.probe_calibrate = tk.BooleanVar(value=False)
+        cal_row = ttk.Frame(self.tab_stations)
+        cal_row.pack(fill="x", pady=(0, 4))
+        ttk.Label(cal_row, foreground="#555",
+                  text="支持按住 Ctrl / Shift 多选多站批量测活（采用 lm-detector 300 整数盲测同步识别 83 模型真身指纹与降档/换壳/降智）。"
+                  ).pack(side="left")
+        ttk.Checkbutton(cal_row, text="3题校准盲测（解锁百分比置信度）", variable=self.probe_calibrate).pack(side="right")
 
         cols = ("站点", "Key", "余额", "签到状态", "今日已测", "检测队列", "实测可用模型")
         self.st_tree = ttk.Treeview(self.tab_stations, columns=cols, show="headings", height=9, selectmode="extended")
@@ -956,7 +962,19 @@ class App:
                 ck_txt = "今日未签"
             q_state = "检测中…" if n in self.active_probes else ("排队中" if n in self.probe_queue else "空闲")
             avail = st.get("available_models") or []
-            avail_txt = ("✓ " + "、".join(avail)) if avail else ("✗ 无可用模型" if st.get("probed_at") else "尚未实测")
+            fp_map = st.get("model_fingerprints") or {}
+            if avail:
+                parts = []
+                for m in avail:
+                    fp = fp_map.get(m) or {}
+                    lbl = fp.get("label") or ""
+                    if lbl:
+                        parts.append(f"{m}[{lbl}]")
+                    else:
+                        parts.append(m)
+                avail_txt = "✓ " + "、".join(parts)
+            else:
+                avail_txt = "✗ 无可用模型" if st.get("probed_at") else "尚未实测"
             iid = t.insert("", "end", values=(
                 n,
                 ("…" + st.get("key_tail", "")) if st.get("has_key") else "未配Key",

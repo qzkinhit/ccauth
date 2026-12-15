@@ -183,21 +183,21 @@ class ProbeTests(unittest.TestCase):
                 continue
             if path.endswith("/responses"):
                 prompt_txt = body["input"][0]["content"][0]["text"]
-                self.assertIn("LeetCode Hot 100", prompt_txt)
+                self.assertIn("355", prompt_txt)
                 self.assertTrue(body["stream"])
                 self.assertFalse(body["store"])
                 cap = body["max_output_tokens"]
             elif path.endswith(":generateContent"):
                 self.assertEqual(headers["x-goog-api-key"], KEY)
                 prompt_txt = body["contents"][0]["parts"][0]["text"]
-                self.assertIn("LeetCode Hot 100", prompt_txt)
+                self.assertIn("355", prompt_txt)
                 cap = body["generationConfig"]["maxOutputTokens"]
             else:
                 if path.endswith("/messages"):
                     self.assertEqual(headers["x-api-key"], KEY)
                     self.assertEqual(headers["anthropic-version"], "2023-06-01")
                 prompt_txt = body["messages"][0]["content"]
-                self.assertIn("LeetCode Hot 100", prompt_txt)
+                self.assertIn("355", prompt_txt)
                 cap = body.get("max_tokens", body.get("max_completion_tokens"))
             self.assertEqual(cap, cli.PROBE_OUTPUT_CAP)
 
@@ -1289,6 +1289,77 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(by_m["deepseek-exhausted"]["reason"], "上游渠道额度不足")
         self.assertIs(by_m["grok-ok"]["available"], True)
         self.assertIs(by_m["minimax-ok"]["available"], True)
+
+    def test_blind_fingerprint_swap_downgrade_and_nerf_detection(self):
+        # 1. Sequence shape rejects sorted / PRNG-like sequence and accepts LLM-like alternating sequence.
+        sorted_seq = list(range(1, 301))
+        self.assertFalse(cli.lmfpd_sequence_shape([sorted_seq])["model_like"])
+        llm_seq = [((i * 73) % 150 + 1) if i % 2 == 0 else (200 + (i * 59) % 150) for i in range(300)]
+        self.assertTrue(cli.lmfpd_sequence_shape([llm_seq])["model_like"])
+        self.assertEqual(len(cli.lmfpd_parse_numbers("intro text: " + ", ".join(map(str, llm_seq)))), 300)
+
+        # 2. Claim match distinguishes exact match, tier downgrade (doped flash/hydrogen), and cross-vendor swap.
+        mock_rank_match = [
+            {"rank": 1, "model": "gpt-6.3-astra", "display_name": "gpt-6.3-astra", "family": "gpt", "family_name": "GPT", "score": 3.4, "probability": 0.91},
+            {"rank": 2, "model": "gpt-6.2-astra", "display_name": "gpt-6.2-astra", "family": "gpt", "family_name": "GPT", "score": 2.8, "probability": 0.06},
+        ]
+        self.assertEqual(cli.lmfpd_evaluate_claim_match(mock_rank_match, "gpt-6.3-astra", 3)["status"], "match")
+
+        mock_rank_down = [
+            {"rank": 1, "model": "gemini-4-hydrogen", "display_name": "gemini-4-hydrogen", "family": "gemini", "family_name": "Gemini", "score": 3.5, "probability": 0.82},
+            {"rank": 12, "model": "gemini-4-neon", "display_name": "gemini-4-neon", "family": "gemini", "family_name": "Gemini", "score": 1.1, "probability": 0.01},
+        ]
+        self.assertEqual(cli.lmfpd_evaluate_claim_match(mock_rank_down, "gemini-4-neon1", 3)["status"], "tier_downgrade")
+
+        mock_rank_swap = [
+            {"rank": 1, "model": "deepseek-v4.1-flash", "display_name": "deepseek-v4.1-flash", "family": "deepseek", "family_name": "DeepSeek", "score": 3.6, "probability": 0.88},
+            {"rank": 25, "model": "gpt-6.3-astra", "display_name": "gpt-6.3-astra", "family": "gpt", "family_name": "GPT", "score": -0.2, "probability": 0.0},
+        ]
+        self.assertEqual(cli.lmfpd_evaluate_claim_match(mock_rank_swap, "gpt-6.3-astra", 3)["status"], "cross_vendor_sub")
+
+        # 3. Degradation signals flag echoed model downgrade, signature mismatch, and zero-thinking flagship.
+        flags, lbl = cli._probe_degradation_signals("gemini-4-neon", {
+            "response_model": "gemini-3.5-flash", "out_tokens": 420, "think_tokens": 0,
+            "has_usage_breakdown": True, "decode_tps": 230.0, "sig_kind": "anthropic",
+        })
+        self.assertIn("model_echo_downgrade", flags)
+        self.assertIn("sig_mismatch", flags)
+        self.assertIn("flash_speed", flags)
+        self.assertIn("回传模型降档", lbl)
+
+        # 4. End-to-end probe records fingerprint + nerf summary in probe.json and gui_state without hitting network CDN.
+        num_text = ", ".join(str(x) for x in llm_seq)
+
+        def answer(path, body):
+            if body is None:
+                return 200, catalog("gemini-4-neon")
+            return 200, {
+                "modelVersion": "gemini-3.5-flash",
+                "candidates": [{"content": {"parts": [{"text": num_text, "thoughtSignature": "sig123"}]}}],
+                "usageMetadata": {"candidatesTokenCount": 420, "thoughtsTokenCount": 0, "totalTokenCount": 520},
+            }
+
+        root, _ = self.relay(answer)
+        cli.station_save("fp-station", url=root, key=KEY, checkin_mode="none")
+        fake_fp = {
+            "status": "match", "label": "指纹吻合", "summary": "mock match",
+            "samples": 1, "submitted": 1, "parsed_numbers": 300, "total_models": 83,
+            "top1_model": "gemini-4-neon", "top1_display": "gemini-4-neon",
+            "top1_family": "Gemini", "top1_score": 3.45, "top1_prob": None, "claim_rank": 1,
+            "top3": [{"rank": 1, "model": "gemini-4-neon", "display_name": "gemini-4-neon", "family": "Gemini", "score": 3.45, "prob": None}],
+        }
+        with patch.object(cli, "lmfpd_analyze_outputs", return_value=dict(fake_fp)):
+            rows, table = self.probe("fp-station", targets=["gemini-4-neon"])
+        self.assertIn("指纹/降智", table)
+        r = rows[0]
+        self.assertIs(r["available"], True)
+        fp = r["fingerprint"]
+        self.assertEqual(fp["status"], "tier_downgrade")
+        self.assertEqual(fp["label"], "回传降档")
+        self.assertEqual(fp["sig_kind"], "tink")
+        self.assertIn("model_echo_downgrade", fp["nerf_flags"])
+        st_ui = next(x for x in cli.gui_state()["stations"] if x["name"] == "fp-station")
+        self.assertEqual(st_ui["model_fingerprints"]["gemini-4-neon"]["label"], "回传降档")
 
 
 if __name__ == "__main__":

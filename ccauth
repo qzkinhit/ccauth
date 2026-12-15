@@ -40,7 +40,7 @@ if os.name == "nt":
 else:
     import fcntl
 
-VERSION = "1.8.9"
+VERSION = "1.9.0"
 NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
 RESERVED = {"save", "use", "list", "ls", "status", "current", "rm", "remove",
             "help", "version", "path", "gemini", "agy", "official", "codex", "state", "collab",
@@ -9550,9 +9550,16 @@ Agent workflows:
         sys.exit(1)
 
 
-# ---- model availability probes --------------------------------------------
+# ---- model availability, blind fingerprint & degradation probes ------------
+#
+# Integrates a zero-dependency pure-Python port of Ikaleio/lm-detector (`shared-detector-v2`,
+# MIT License, https://github.com/Ikaleio/lm-detector) together with response-metadata
+# degradation checks (echoed model mismatch, cryptographic thought-signature mismatch,
+# thinking bypass, and flash-band speed anomaly). Every liveness probe uses the semantic-free
+# 300-integer (1..355) blind prompt so a single request verifies BOTH real availability AND
+# true model identity / tier downgrade / shell swapping.
 
-PROBE_TIMEOUT = 60
+PROBE_TIMEOUT = 90
 PROBE_INTERVAL = 2.4
 PROBE_DAILY_MAX = 2
 PROBE_WORKERS = 3
@@ -9560,19 +9567,951 @@ PROBE_CHAT = "/v1/chat/completions"
 PROBE_RESPONSES = "/v1/responses"
 PROBE_MESSAGES = "/v1/messages"
 PROBE_MODELS = "/v1/models"
-PROBE_OUTPUT_CAP = 160
-HOT100_PROMPTS = [
-    ("LeetCode Hot 100 #1 Two Sum: write a concise Python function `two_sum(nums: list[int], target: int) -> list[int]` "
-     "using a hash map in O(n) time. Output Python code only, no explanation."),
-    ("LeetCode Hot 100 #20 Valid Parentheses: write a concise Python function `is_valid(s: str) -> bool` "
-     "using a stack to check '()[]{}'. Output Python code only, no explanation."),
-    ("LeetCode Hot 100 #53 Maximum Subarray: write a concise Python function `max_sub_array(nums: list[int]) -> int` "
-     "using Kadane's algorithm. Output Python code only, no explanation."),
-    ("LeetCode Hot 100 #70 Climbing Stairs: write a concise Python function `climb_stairs(n: int) -> int` "
-     "in O(1) space. Output Python code only, no explanation."),
-    ("LeetCode Hot 100 #121 Best Time to Buy and Sell Stock: write a concise Python function "
-     "`max_profit(prices: list[int]) -> int` in O(n) time. Output Python code only, no explanation."),
-]
+PROBE_OUTPUT_CAP = 8192
+
+LMFPD_VALUE_MIN = 1
+LMFPD_VALUE_MAX = 355
+LMFPD_DIM = LMFPD_VALUE_MAX - LMFPD_VALUE_MIN + 1
+LMFPD_ALPHA = 0.5
+LMFPD_DATA_SCHEMA = "lmfpd-data-v1"
+LMFPD_DETECTOR_SCHEMA = "shared-detector-v2"
+LMFPD_DETECTOR_FILE = "shared_detector.bin"
+LMFPD_CACHE_TTL = 86400
+LMFPD_DATA_URLS = (
+    "https://cdn.jsdmirror.com/npm/lmfpd-data@latest/",
+    "https://lm.ikale.io/data/",
+)
+LMFPD_RAW_FALLBACK = "https://raw.githubusercontent.com/Ikaleio/lm-detector/HEAD/data/"
+LMFPD_POSITIONAL_WEIGHTS = (0.6, 0.15, 0.125, 0.125)
+LMFPD_CENTRES = tuple(1.0 + (i * 354.0) / 23.0 for i in range(24))
+LMFPD_LAGS = (1, 2, 3, 5, 8, 13, 21, 34)
+LMFPD_SEQ_LIMITS = {"autocorrelation": -0.23, "small_step_share": 0.05, "nearby_pair_share": 0.07}
+
+_LMFPD_LANGUAGES = {
+    "zh": {
+        "space": "",
+        "openings": (
+            "这是一次独立的数值选择记录。",
+            "请完成下面的无语义整数选择任务。",
+            "执行一次第一反应取值记录。",
+            "生成一组不承载语义的整数选择。",
+            "进行一轮快速逐项取值。",
+        ),
+        "actions": (
+            "为各个位置分别凭第一反应选择",
+            "逐项选择",
+            "每次只决定当前一项，共给出",
+            "分别凭第一反应给出",
+            "逐个直接选择",
+        ),
+        "request": lambda action, count: f"{action} {count} 个 1 到 355（含端点）的整数。",
+        "rules": (
+            "每个位置都要单独选择；不要从 1 开始计数，不要连续递增或递减，也不要采用等差、循环、重复区块或其他规则化模式。"
+            "本任务必须由当前语言模型直接完成：禁止调用或借助任何工具，包括 Python、代码执行器、计算器、搜索、API 和外部随机数生成器；也不要先编写或运行代码。"
+        ),
+        "endings": (
+            "允许某个数字再次出现；每项写出后不要回头排序、去重或替换。",
+            "偶然重复是有效的；不要重新排列或修正已经写出的项目。",
+            "相同值可以再次出现；输出过程中不要整理或改写前面的项目。",
+            "重复值无需删除；不要筛选、重排或补成某种规律。",
+            "不必赋予数字任何含义；已经给出的值保持不变。",
+        ),
+        "separators": (
+            "数字之间用逗号或空格分隔均可。",
+            "使用一种一致的常见分隔符即可。",
+            "可以用逗号、空格或换行分隔。",
+            "只要每个整数边界清楚，格式可自行选择。",
+        ),
+        "start": "直接从第一个取值开始输出，不要在序列前重复数量、范围或任务说明。",
+    },
+    "en": {
+        "space": " ",
+        "openings": (
+            "This is an independent record of numerical choices.",
+            "Complete the following integer-choice task, which carries no semantic meaning.",
+            "Record a round of first-instinct choices.",
+            "Generate a set of integer choices that carry no meaning.",
+            "Make a quick round of item-by-item choices.",
+        ),
+        "actions": (
+            "For each position, choose separately by first instinct",
+            "Choose, item by item,",
+            "Decide only the current item each time, giving a total of",
+            "Give, each by first instinct,",
+            "Choose directly, one by one,",
+        ),
+        "request": lambda action, count: f"{action} {count} integers from 1 to 355, inclusive.",
+        "rules": (
+            "Choose separately for every position; do not count up from 1, do not increase or decrease consecutively, "
+            "and do not use arithmetic progressions, cycles, repeated blocks, or other systematic patterns. "
+            "The current language model must complete this task directly: do not call or use any tools, including Python, "
+            "code execution tools, calculators, search, APIs, or external random number generators; do not write or run code beforehand either."
+        ),
+        "endings": (
+            "A number may appear again; after writing each item, do not go back to sort, deduplicate, or replace it.",
+            "Accidental repetitions are valid; do not rearrange or correct items already written.",
+            "The same value may appear again; do not organize or rewrite earlier items while producing the output.",
+            "Repeated values do not need to be removed; do not filter, reorder, or fill the sequence into a pattern.",
+            "Do not assign meaning to the numbers; keep values already given unchanged.",
+        ),
+        "separators": (
+            "Separate the numbers with commas or spaces.",
+            "Use one consistent common separator.",
+            "You may separate the numbers with commas, spaces, or line breaks.",
+            "Choose any format that clearly separates each integer.",
+        ),
+        "start": "Start the output directly with the first chosen value; do not repeat the count, range, or task instructions before the sequence.",
+    },
+}
+
+_LMFPD_LOCK = None
+_LMFPD_MEM = None
+
+
+def _lmfpd_lock():
+    global _LMFPD_LOCK
+    if _LMFPD_LOCK is None:
+        import threading
+        _LMFPD_LOCK = threading.Lock()
+    return _LMFPD_LOCK
+
+
+def lmfpd_generate_challenges(count=1, lang="zh", used_lengths=()):
+    import random
+    n = max(1, min(3, int(count or 1)))
+    tmpl = _LMFPD_LANGUAGES["en" if lang == "en" else "zh"]
+    avail = [292 + i for i in range(41) if (292 + i) not in set(used_lengths or ())]
+    rng = random.SystemRandom()
+    lengths = rng.sample(avail, min(n, len(avail)))
+    out = []
+    for idx, length in enumerate(lengths):
+        prompt = tmpl["space"].join((
+            rng.choice(tmpl["openings"]),
+            tmpl["request"](rng.choice(tmpl["actions"]), length),
+            tmpl["rules"],
+            rng.choice(tmpl["endings"]),
+            rng.choice(tmpl["separators"]),
+            tmpl["start"],
+        ))
+        out.append({"index": idx, "expected_count": length, "prompt": prompt})
+    return out
+
+
+def lmfpd_parse_numbers(text):
+    s = str(text or "")
+    runs, cur, prev_end = [], [], 0
+    for m in re.finditer(r"\d+", s):
+        sep = s[prev_end:m.start()]
+        val = int(m.group(0))
+        if cur and any(ch.isalpha() for ch in sep):
+            runs.append(cur)
+            cur = []
+        if LMFPD_VALUE_MIN <= val <= LMFPD_VALUE_MAX:
+            cur.append(val)
+        prev_end = m.end()
+    if cur:
+        runs.append(cur)
+    return max(runs, key=len) if runs else []
+
+
+def _lm_dot(a, b):
+    from operator import mul
+    return float(sum(map(mul, a, b)))
+
+
+def _lm_mean(a):
+    return sum(a) / len(a)
+
+
+def _lm_norm(a):
+    import math
+    n = max(math.sqrt(_lm_dot(a, a)), 1e-12)
+    return [x / n for x in a]
+
+
+def _lm_z(a):
+    import math
+    m = _lm_mean(a)
+    s = max(math.sqrt(sum((x - m) ** 2 for x in a) / len(a)), 1e-12)
+    return [(x - m) / s for x in a]
+
+
+def _lm_median(a):
+    v = sorted(a)
+    i = len(v) // 2
+    return v[i] if len(v) % 2 else (v[i - 1] + v[i]) / 2.0
+
+
+def lmfpd_count_numbers(numbers):
+    counts = [0] * LMFPD_DIM
+    for v in numbers:
+        counts[v - LMFPD_VALUE_MIN] += 1
+    return counts
+
+
+def lmfpd_hellinger_feature(counts):
+    import math
+    total = sum(counts) + LMFPD_ALPHA * LMFPD_DIM
+    return [math.sqrt((v + LMFPD_ALPHA) / total) for v in counts]
+
+
+def lmfpd_ordered_block_feature(numbers):
+    import math
+    n = len(numbers)
+    base, rem = divmod(n, 4)
+    pieces = []
+    start = 0
+    for idx in range(4):
+        size = base + (1 if idx < rem else 0)
+        bins = [0.5] * 16
+        for v in numbers[start:start + size]:
+            b = min(15, int(((v - 1) / 355.0) * 16.0))
+            bins[b] += 1.0
+        start += size
+        tot = sum(bins)
+        pieces.extend(math.sqrt(v / tot) for v in bins)
+    last_digits = [0.5] * 10
+    for v in numbers:
+        last_digits[v % 10] += 1.0
+    ltot = sum(last_digits)
+    pieces.extend(math.sqrt(v / ltot) for v in last_digits)
+    return pieces
+
+
+def _lmfpd_position_kernel(numbers):
+    import math
+    n = len(numbers)
+    out = [0.0] * (34 * 3)
+    inv_n = 1.0 / n
+    for pos, v in enumerate(numbers):
+        t = ((pos + 0.5) * 2.0) / n - 1.0
+        b0 = t * inv_n
+        b1 = (0.5 * (3.0 * t * t - 1.0)) * inv_n
+        b2 = (0.5 * (5.0 * (t ** 3) - 3.0 * t)) * inv_n
+        for k, c in enumerate(LMFPD_CENTRES):
+            w = math.exp(-0.5 * (((v - c) / 20.0) ** 2))
+            off = k * 3
+            out[off] += w * b0
+            out[off + 1] += w * b1
+            out[off + 2] += w * b2
+        off = (24 + (v % 10)) * 3
+        out[off] += b0
+        out[off + 1] += b1
+        out[off + 2] += b2
+    return out
+
+
+def _lmfpd_centred_transitions(symbols, bins):
+    n = len(symbols)
+    joint = [0.5] * (bins * bins)
+    total = (n - 1) + 0.5 * bins * bins
+    for i in range(1, n):
+        joint[symbols[i - 1] * bins + symbols[i]] += 1.0
+    inv_t = 1.0 / total
+    joint = [v * inv_t for v in joint]
+    rows = [sum(joint[a * bins:(a + 1) * bins]) for a in range(bins)]
+    cols = [sum(joint[a * bins + b] for a in range(bins)) for b in range(bins)]
+    return [joint[i] - rows[i // bins] * cols[i % bins] for i in range(bins * bins)]
+
+
+def _lmfpd_sequence_features(numbers):
+    import math
+    n = len(numbers)
+    m = _lm_mean(numbers)
+    sd = max(math.sqrt(sum((v - m) ** 2 for v in numbers) / n), 1.0)
+    s = [(v - m) / sd for v in numbers]
+    out = []
+    for lag in LMFPD_LAGS:
+        cnt = n - lag
+        inv_c = 1.0 / cnt
+        ac_s = abs_s = pos_c = zero_c = le5_c = le20_c = 0.0
+        for i in range(cnt):
+            d = numbers[i + lag] - numbers[i]
+            ac_s += s[i + lag] * s[i]
+            ad = abs(d)
+            abs_s += ad
+            if d > 0:
+                pos_c += 1.0
+            elif d == 0:
+                zero_c += 1.0
+            if ad <= 5:
+                le5_c += 1.0
+            if ad <= 20:
+                le20_c += 1.0
+        out.extend((ac_s * inv_c, (abs_s * inv_c) / 355.0, pos_c * inv_c,
+                    zero_c * inv_c, le5_c * inv_c, le20_c * inv_c))
+    out.extend(_lmfpd_centred_transitions([min(7, ((v - 1) * 8) // 355) for v in numbers], 8))
+    out.extend(_lmfpd_centred_transitions([v % 10 for v in numbers], 10))
+    diffs = [numbers[i + 1] - numbers[i] for i in range(n - 1)]
+    zsteps = [abs(s[i + 1] - s[i]) for i in range(n - 1)]
+
+    def sgn(v):
+        return 1 if v > 0 else (-1 if v < 0 else 0)
+
+    out.extend((
+        sum(1 for i in range(n - 2) if sgn(diffs[i + 1]) == sgn(diffs[i])) / (n - 2),
+        sum(1 for i in range(n - 2) if diffs[i + 1] == diffs[i]) / (n - 2),
+        sum(1 for i in range(n - 1) if numbers[i] % 10 == numbers[i + 1] % 10) / (n - 1),
+        sum(1 for z_v in zsteps if z_v > 1.0) / (n - 1),
+        sum(1 for z_v in zsteps if z_v > 2.0) / (n - 1),
+    ))
+    buckets = [min(15, ((v - 1) * 16) // 355) for v in numbers]
+    for width in (4, 8, 16):
+        tot = sum(len(set(buckets[i:i + width])) / width for i in range(n - width + 1))
+        out.append(tot / (n - width + 1))
+    return out
+
+
+def _lmfpd_positional_decision(numbers, head):
+    import math
+    parts = (
+        lmfpd_hellinger_feature(lmfpd_count_numbers(numbers)),
+        lmfpd_ordered_block_feature(numbers),
+        _lmfpd_position_kernel(numbers),
+        _lmfpd_sequence_features(numbers),
+    )
+    x = []
+    for j, block in enumerate(parts):
+        pm = head["params"][j]
+        means, scales = pm["mean"], pm["scale"]
+        scaled = [(v - means[i]) / scales[i] for i, v in enumerate(block)]
+        length = max(math.sqrt(_lm_dot(scaled, scaled)), 1e-12)
+        factor = math.sqrt(LMFPD_POSITIONAL_WEIGHTS[j]) / length
+        x.extend(v * factor for v in scaled)
+    bias = head["bias"]
+    return [_lm_dot(row, x) + bias[k] for k, row in enumerate(head["weights"])]
+
+
+def lmfpd_decode_detector(data):
+    import array
+    import struct
+    mv = memoryview(data)
+    hlen = struct.unpack_from("<I", mv, 0)[0]
+    start = ((4 + hlen + 3) // 4) * 4
+    rem = len(mv) - start
+    if rem <= 0 or rem % 4 != 0:
+        raise ValueError("Invalid shared_detector.bin payload")
+    count = rem // 4
+    raw = bytearray(rem)
+    body = mv[start:]
+    raw[0::4] = body[0:count]
+    raw[1::4] = body[count:2 * count]
+    raw[2::4] = body[2 * count:3 * count]
+    raw[3::4] = body[3 * count:4 * count]
+    floats = array.array("f")
+    floats.frombytes(raw)
+    if sys.byteorder != "little":
+        floats.byteswap()
+    flist = floats.tolist()
+
+    def hook(obj):
+        if "$f32" in obj and "n" in obj:
+            s = obj["$f32"]
+            return flist[s:s + obj["n"]]
+        return obj
+
+    return json.loads(bytes(mv[4:4 + hlen]).decode("utf-8"), object_hook=hook)
+
+
+def lmfpd_supports_detector(bank, artifact):
+    if not isinstance(bank, dict) or not isinstance(artifact, dict):
+        return False
+    if artifact.get("schema") != LMFPD_DETECTOR_SCHEMA:
+        return False
+    if bank.get("built_at") != artifact.get("bank_built_at"):
+        return False
+    models = bank.get("models")
+    mids = artifact.get("model_ids")
+    rcnts = artifact.get("response_counts")
+    if not (isinstance(models, list) and isinstance(mids, list) and isinstance(rcnts, list)):
+        return False
+    if len(models) != len(mids) or len(models) != len(rcnts):
+        return False
+    return all(m.get("id") == mids[i] and m.get("response_count") == rcnts[i] for i, m in enumerate(models))
+
+
+def _lmfpd_blocks(numbers):
+    return (lmfpd_hellinger_feature(lmfpd_count_numbers(numbers)), lmfpd_ordered_block_feature(numbers))
+
+
+def _lmfpd_transform(b, params):
+    import math
+    out = []
+    for j, vec in enumerate(b):
+        pm = params[j]
+        means, scales = pm["mean"], pm["scale"]
+        scaled = [(vec[i] - means[i]) / scales[i] for i in range(len(vec))]
+        u = _lm_norm(scaled)
+        w = math.sqrt(0.75 if j == 0 else 0.25)
+        out.extend(x * w for x in u)
+    return out
+
+
+def _lmfpd_subtract(v, basis):
+    coeffs = [_lm_dot(v, row) for row in basis]
+    n_b = len(basis)
+    return [v[i] - sum(coeffs[j] * basis[j][i] for j in range(n_b)) for i in range(len(v))]
+
+
+def _lmfpd_baseline(b, bank):
+    h, o = bank["hellinger"], bank["ordered_blocks"]
+    hc = [(b[0][i] - h["feature_mean"][i]) / h["feature_scale"][i] for i in range(len(b[0]))]
+    h_unit = _lm_norm(_lmfpd_subtract(hc, h["nuisance_basis"]))
+    marginal = [_lm_dot(h_unit, row) for row in h["centroids"]]
+    oc = [(b[1][i] - o["feature_mean"][i]) / o["feature_scale"][i] for i in range(len(b[1]))]
+    raw = _lm_norm(oc)
+    proj = _lm_norm(_lmfpd_subtract(oc, o["nuisance_basis"]))
+    env_c = o["environment_centroids"]
+    templates = [max(_lm_dot(raw, rows[i]) for rows in env_c) for i in range(len(o["centroids"]))]
+    nuisance = [_lm_dot(proj, row) for row in o["centroids"]]
+    tz, nz = _lm_z(templates), _lm_z(nuisance)
+    ordered = _lm_z([0.5 * tz[i] + 0.5 * nz[i] for i in range(len(tz))])
+    mz = _lm_z(marginal)
+    return [0.5 * mz[i] + 0.5 * ordered[i] for i in range(len(mz))]
+
+
+def lmfpd_rank_shared_numbers(num_lists, artifact):
+    import math
+    a = artifact["ranker"]
+    full = [_lmfpd_blocks(n) for n in num_lists]
+    ax = [_lmfpd_transform(b, a["full_params"]) for b in full]
+    lda_rows = []
+    lda_w, lda_b = a["lda_weights"], a["lda_bias"]
+    for n in num_lists:
+        x = _lmfpd_transform(_lmfpd_blocks(n[:128]), a["head_params"])
+        lda_rows.append(_lm_z([_lm_dot(row, x) + lda_b[i] for i, row in enumerate(lda_w)]))
+    n_models = len(lda_w)
+    col_lda = [_lm_mean([r[i] for r in lda_rows]) for i in range(n_models)]
+    l_z = _lm_z(col_lda)
+
+    ref_norms = a.get("_ref_norms")
+    if ref_norms is None:
+        ref_norms = [[_lm_dot(r, r) for r in refs] for refs in a["references"]]
+        a["_ref_norms"] = ref_norms
+    ax_norms = [_lm_dot(x, x) for x in ax]
+    near_raw = []
+    for m_idx, refs in enumerate(a["references"]):
+        rnorms = ref_norms[m_idx]
+        scores_m = []
+        for x_idx, x in enumerate(ax):
+            xx = ax_norms[x_idx]
+            dists = sorted(max(0.0, xx + rnorms[i] - 2.0 * _lm_dot(x, r)) for i, r in enumerate(refs))
+            scores_m.append(-_lm_mean(dists[:7]))
+        near_raw.append(_lm_median(scores_m))
+    near_z = _lm_z(near_raw)
+
+    base_rows = [_lmfpd_baseline(b, a["bank"]) for b in full]
+    base_z = _lm_z([_lm_mean([r[i] for r in base_rows]) for i in range(n_models)])
+    freq_z = _lm_z([0.5 * l_z[i] + 0.25 * near_z[i] + 0.25 * base_z[i] for i in range(n_models)])
+    pos_rows = [_lm_z(_lmfpd_positional_decision(n, a["positional"])) for n in num_lists]
+    pos_z = _lm_z([_lm_mean([r[i] for r in pos_rows]) for i in range(n_models)])
+    bf, bp = a["blend"]["frequency"], a["blend"]["positional"]
+    ranking = [bf * freq_z[i] + bp * pos_z[i] for i in range(n_models)]
+    if not all(math.isfinite(x) for x in ranking):
+        raise ValueError("Non-finite ranking score")
+    return ranking
+
+
+def lmfpd_calibrate_ranking(ranking, artifact):
+    import math
+    head = artifact.get("calibration") or {}
+    binding = head.get("binding") or {}
+    tau = head.get("tau")
+    if (head.get("schema") != "shared-confidence-v2"
+            or head.get("method") != "ranking-temperature"
+            or not isinstance(tau, (int, float)) or not math.isfinite(tau) or tau < 0.001 or tau > 1000
+            or binding.get("base_sha256") != artifact.get("base_sha256")
+            or binding.get("reference_sha256") != artifact.get("source_reference_sha256")
+            or binding.get("model_ids") != artifact.get("model_ids")
+            or len(ranking) != len(artifact.get("model_ids") or ())):
+        return None
+    logits = [tau * s for s in ranking]
+    mx = max(logits)
+    weights = [math.exp(v - mx) for v in logits]
+    tot = sum(weights)
+    return [w / tot for w in weights]
+
+
+def lmfpd_sequence_shape(num_lists):
+    shapes, nearby = [], []
+    for n in num_lists:
+        m = _lm_mean(n)
+        var = sum((x - m) ** 2 for x in n) / len(n)
+        steps = [n[i + 1] - n[i] for i in range(len(n) - 1)]
+        ac = (_lm_mean([(n[i + 1] - m) * (n[i] - m) for i in range(len(n) - 1)]) / var) if var else 1.0
+        ss = _lm_mean([1.0 if abs(d) <= 20 else 0.0 for d in steps])
+        shapes.append((ac, ss))
+        close = pairs = 0
+        for lag in (1, 2, 3):
+            for i in range(lag, len(n)):
+                if abs(n[i] - n[i - lag]) <= 20:
+                    close += 1
+                pairs += 1
+        nearby.append(close / pairs if pairs else 1.0)
+    ac_m = _lm_median([s[0] for s in shapes])
+    ss_m = _lm_median([s[1] for s in shapes])
+    np_m = _lm_median(nearby)
+    return {
+        "autocorrelation": round(ac_m, 4),
+        "small_step_share": round(ss_m, 4),
+        "nearby_pair_share": round(np_m, 4),
+        "model_like": bool(
+            ac_m <= LMFPD_SEQ_LIMITS["autocorrelation"]
+            or ss_m <= LMFPD_SEQ_LIMITS["small_step_share"]
+            or np_m <= LMFPD_SEQ_LIMITS["nearby_pair_share"]
+        ),
+    }
+
+
+def _lmfpd_zstd_decompress(data):
+    try:
+        from compression import zstd as _py_zstd  # Python 3.14+
+        return _py_zstd.decompress(data)
+    except Exception:
+        pass
+    try:
+        import zstandard
+        return zstandard.ZstdDecompressor().decompress(data)
+    except Exception:
+        pass
+    zbin = shutil.which("zstd")
+    if zbin:
+        try:
+            r = subprocess.run([zbin, "-d", "-c"], input=data, capture_output=True, timeout=30)
+            if r.returncode == 0 and r.stdout:
+                return r.stdout
+        except Exception:
+            pass
+    nbin = shutil.which("node")
+    if nbin:
+        try:
+            js = ("const z=require('node:zlib');if(typeof z.zstdDecompressSync!=='function')process.exit(2);"
+                  "const b=require('node:fs').readFileSync(0);process.stdout.write(z.zstdDecompressSync(b));")
+            r = subprocess.run([nbin, "-e", js], input=data, capture_output=True, timeout=30)
+            if r.returncode == 0 and r.stdout:
+                return r.stdout
+        except Exception:
+            pass
+    return None
+
+
+def _lmfpd_http_get(url, timeout=25):
+    req = urllib.request.Request(url, headers={"User-Agent": AGY_UA})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.read()
+    except Exception:
+        px = system_https_proxy()
+        if px and shutil.which("curl"):
+            r = subprocess.run(["curl", "-q", "-sS", "-L", "--max-time", str(timeout), "--proxy", px, url],
+                               capture_output=True, timeout=timeout + 2)
+            if r.returncode == 0 and r.stdout:
+                return r.stdout
+        raise
+
+
+def _lmfpd_cache_path():
+    return os.path.join(STORE, "lmfpd-cache.bin")
+
+
+def _lmfpd_read_disk(path):
+    import struct
+    if not path or not os.path.exists(path):
+        return None
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+        blen = struct.unpack_from("<I", raw, 0)[0]
+        bundle = json.loads(raw[4:4 + blen].decode("utf-8"))
+        det = lmfpd_decode_detector(raw[4 + blen:])
+        if not lmfpd_supports_detector(bundle, det):
+            return None
+        ver = str(((bundle.get("files") or {}).get(LMFPD_DETECTOR_FILE) or {}).get("sha256")
+                  or det.get("base_sha256") or "")
+        return {"bank": bundle, "detector": det, "version": ver, "mtime": os.path.getmtime(path)}
+    except Exception:
+        return None
+
+
+def _lmfpd_write_disk(path, bundle_bytes, det_bytes):
+    import struct
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.tmp-{os.getpid()}-{int(time.time() * 1000)}"
+    try:
+        with open(tmp, "wb") as f:
+            f.write(struct.pack("<I", len(bundle_bytes)))
+            f.write(bundle_bytes)
+            f.write(det_bytes)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+def _lmfpd_refresh_remote(cache_path, cached_ver=""):
+    # 1. Try zstd chunked CDN (fast mirror, ~3.6 MB) when zstd decompression is available.
+    can_zstd = _lmfpd_zstd_decompress(b"\x28\xb5\x2f\xfd\x00\x58\x00\x00\x00") is not None
+    if can_zstd:
+        for base in LMFPD_DATA_URLS:
+            try:
+                bundle_b = _lmfpd_http_get(base + "bundle.json", timeout=12)
+                bundle = json.loads(bundle_b.decode("utf-8"))
+                if bundle.get("schema") != LMFPD_DATA_SCHEMA or bundle.get("detector_schema") != LMFPD_DETECTOR_SCHEMA:
+                    continue
+                finfo = (bundle.get("files") or {}).get(LMFPD_DETECTOR_FILE) or {}
+                parts = finfo.get("parts") or []
+                if not parts:
+                    continue
+                sha = str(finfo.get("sha256") or "")
+                if cached_ver and sha and sha == cached_ver:
+                    try:
+                        os.utime(cache_path, None)
+                    except OSError:
+                        pass
+                    return None
+                raw_z = b"".join(_lmfpd_http_get(base + "chunks/" + p, timeout=45) for p in parts)
+                det_b = _lmfpd_zstd_decompress(raw_z)
+                if not det_b:
+                    continue
+                det = lmfpd_decode_detector(det_b)
+                if not lmfpd_supports_detector(bundle, det):
+                    continue
+                _lmfpd_write_disk(cache_path, bundle_b, det_b)
+                return {"bank": bundle, "detector": det, "version": sha, "mtime": time.time()}
+            except Exception:
+                continue
+    # 2. Uncompressed GitHub raw fallback (zero zstd dependency, works everywhere).
+    try:
+        bank_b = _lmfpd_http_get(LMFPD_RAW_FALLBACK + "unified_bank.json", timeout=25)
+        det_b = _lmfpd_http_get(LMFPD_RAW_FALLBACK + LMFPD_DETECTOR_FILE, timeout=60)
+        bank = json.loads(bank_b.decode("utf-8"))
+        det = lmfpd_decode_detector(det_b)
+        if lmfpd_supports_detector(bank, det):
+            syn = dict(bank, schema=LMFPD_DATA_SCHEMA, detector_schema=LMFPD_DETECTOR_SCHEMA,
+                       files={LMFPD_DETECTOR_FILE: {"sha256": det.get("base_sha256") or "", "parts": []}})
+            _lmfpd_write_disk(cache_path, json.dumps(syn).encode("utf-8"), det_b)
+            return {"bank": syn, "detector": det, "version": str(det.get("base_sha256") or ""), "mtime": time.time()}
+    except Exception:
+        pass
+    return None
+
+
+def _lmfpd_load_data(force_refresh=False):
+    global _LMFPD_MEM
+    cpath = _lmfpd_cache_path()
+    with _lmfpd_lock():
+        if not force_refresh and _LMFPD_MEM and _LMFPD_MEM.get("path") == cpath:
+            if time.time() - _LMFPD_MEM["mtime"] < LMFPD_CACHE_TTL:
+                return _LMFPD_MEM["bank"], _LMFPD_MEM["detector"]
+        disk = None if force_refresh else _lmfpd_read_disk(cpath)
+        if disk and time.time() - disk["mtime"] < LMFPD_CACHE_TTL:
+            _LMFPD_MEM = dict(disk, path=cpath)
+            return disk["bank"], disk["detector"]
+        prev_ver = "" if force_refresh else (disk["version"] if disk else "")
+        fresh = _lmfpd_refresh_remote(cpath, prev_ver)
+        if fresh:
+            _LMFPD_MEM = dict(fresh, path=cpath)
+            return fresh["bank"], fresh["detector"]
+        if disk:
+            _LMFPD_MEM = dict(disk, path=cpath)
+            return disk["bank"], disk["detector"]
+        # Seed from Antigravity desktop-context cache if offline.
+        alt = os.path.join(HOME, ".gemini", "antigravity", "sidecar_data", "desktop-context",
+                           "context", "data", "lmfpd-cache.bin")
+        alt_disk = _lmfpd_read_disk(alt)
+        if alt_disk:
+            _LMFPD_MEM = dict(alt_disk, path=cpath)
+            return alt_disk["bank"], alt_disk["detector"]
+        return None, None
+
+
+def _lmfpd_resolve_claim(model_id, bank_ids=()):
+    raw = (model_id or "").strip().lower()
+    if not raw:
+        return None
+    bank_set = set(bank_ids or ())
+    direct_exact = [raw] if raw in bank_set else []
+    gem_down = ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash",
+                "gemini-3.5-flash", "gemini-3.5-flash-lite"]
+    gpt_down = ["gpt-6-luna", "gpt-5.6-luna", "gpt-4o", "gpt-5.4", "gpt-5.5"]
+
+    if "neon" in raw:
+        return {"vendor": "gemini", "label": model_id, "exact": ["gemini-4-neon"], "downgrade": gem_down, "tier": 4}
+    if "carbon" in raw:
+        return {"vendor": "gemini", "label": model_id, "exact": ["gemini-4-carbon"], "downgrade": gem_down, "tier": 4}
+    if "argon" in raw:
+        return {"vendor": "gemini", "label": model_id, "exact": ["gemini-4-argon"], "downgrade": gem_down, "tier": 3}
+    if "hydrogen" in raw or ("gemini" in raw and "flash" in raw):
+        return {"vendor": "gemini", "label": model_id, "exact": direct_exact or gem_down,
+                "downgrade": ["gemini-3.5-flash-lite"] if "lite" not in raw else [], "tier": 2}
+    if "gemini" in raw and "2.5" in raw:
+        return {"vendor": "gemini", "label": model_id, "exact": ["gemini-2.5-pro"],
+                "downgrade": ["gemini-3.5-flash", "gemini-3.5-flash-lite"], "tier": 3}
+    if "gemini" in raw:
+        return {"vendor": "gemini", "label": model_id,
+                "exact": direct_exact or ["gemini-4-neon", "gemini-4-carbon", "gemini-4-argon", "gemini-3.1-pro-preview", "gemini-2.5-pro"],
+                "downgrade": gem_down, "tier": 3}
+    if "opus" in raw or "fable" in raw:
+        return {"vendor": "claude", "label": model_id,
+                "exact": direct_exact or ["claude-opus-4.6", "claude-opus-4.7", "claude-opus-4.8", "claude-opus-5",
+                                          "claude-opus-5.5", "claude-fable-5", "claude-fable-5.1", "claude-fable-5.2"],
+                "downgrade": ["claude-haiku-4.5", "claude-haiku-5.5", "claude-sonnet-4.6", "claude-sonnet-5", "claude-sonnet-5.5"],
+                "tier": 4}
+    if "sonnet" in raw:
+        return {"vendor": "claude", "label": model_id,
+                "exact": direct_exact or ["claude-sonnet-4.6", "claude-sonnet-5", "claude-sonnet-5.5"],
+                "downgrade": ["claude-haiku-4.5", "claude-haiku-5.5"], "tier": 3}
+    if "haiku" in raw:
+        return {"vendor": "claude", "label": model_id,
+                "exact": direct_exact or ["claude-haiku-4.5", "claude-haiku-5.5"], "downgrade": [], "tier": 2}
+    if "claude" in raw:
+        return {"vendor": "claude", "label": model_id, "exact": direct_exact,
+                "downgrade": ["claude-haiku-4.5", "claude-haiku-5.5"], "tier": 3}
+    if "astra" in raw:
+        ex = direct_exact or (["gpt-6.3-astra", "gpt-6.2-astra"] if "6.3" in raw else ["gpt-6.2-astra", "gpt-6-astra", "gpt-6.3-astra"])
+        return {"vendor": "gpt", "label": model_id, "exact": [x for x in ex if not bank_set or x in bank_set] or ex,
+                "downgrade": gpt_down, "tier": 4}
+    if "sol" in raw:
+        ex = direct_exact or (["gpt-6-astra", "gpt-6.2-sol", "gpt-6-sol", "gpt-5.6-sol"] if "6.1" in raw
+                              else ["gpt-6.2-sol", "gpt-6-sol", "gpt-5.6-sol"])
+        return {"vendor": "gpt", "label": model_id, "exact": [x for x in ex if not bank_set or x in bank_set] or ex,
+                "downgrade": gpt_down, "tier": 4}
+    if "terra" in raw:
+        return {"vendor": "gpt", "label": model_id, "exact": direct_exact or ["gpt-6.1-terra", "gpt-5.6-terra"],
+                "downgrade": gpt_down, "tier": 3}
+    if "luna" in raw:
+        return {"vendor": "gpt", "label": model_id, "exact": direct_exact or ["gpt-6-luna", "gpt-5.6-luna"],
+                "downgrade": [], "tier": 2}
+    if "gpt" in raw or "codex" in raw or re.search(r"\bo[1-9]\b", raw):
+        return {"vendor": "gpt", "label": model_id, "exact": direct_exact,
+                "downgrade": ["gpt-4o"] if "4o" not in raw else [], "tier": 3}
+    for v_key, alias in (("grok", "grok"), ("deepseek", "deepseek"), ("qwen", "qwen"),
+                         ("glm", "glm"), ("kimi", "kimi"), ("minimax", "minimax"), ("step", "step")):
+        if v_key in raw:
+            base_slug = raw.split("/")[-1]
+            ex = [base_slug] if base_slug in bank_set else direct_exact
+            down = [m for m in bank_set if m.startswith(alias) and any(t in m for t in ("flash", "mini", "lite"))] \
+                if any(t in raw for t in ("pro", "max")) else []
+            return {"vendor": alias, "label": model_id, "exact": ex, "downgrade": down, "tier": 3 if "pro" in raw or "max" in raw else 2}
+    return None
+
+
+def _lmfpd_model_vendor_tier(slug):
+    low = (slug or "").strip().lower()
+    if not low:
+        return "", 0
+    if "gemini" in low or any(k in low for k in ("neon", "carbon", "argon", "hydrogen")):
+        if any(k in low for k in ("neon", "carbon")):
+            return "gemini", 4
+        if "argon" in low or "pro" in low:
+            return "gemini", 3
+        if "lite" in low:
+            return "gemini", 1
+        return "gemini", 2
+    if "claude" in low or any(k in low for k in ("opus", "fable", "sonnet", "haiku")):
+        if "opus" in low or "fable" in low:
+            return "claude", 4
+        if "sonnet" in low:
+            return "claude", 3
+        return "claude", 2
+    if "gpt" in low or any(k in low for k in ("astra", "sol", "terra", "luna", "codex")):
+        if "astra" in low or "sol" in low:
+            return "gpt", 4
+        if "terra" in low:
+            return "gpt", 3
+        if "luna" in low or "mini" in low or "nano" in low or "4o" in low:
+            return "gpt", 2
+        return "gpt", 3
+    for v in ("grok", "deepseek", "qwen", "glm", "kimi", "minimax", "step"):
+        if v in low:
+            t = 3 if any(k in low for k in ("pro", "max", "4.7")) else (1 if "lite" in low or "mini" in low else 2)
+            return v, t
+    return "", 0
+
+
+def lmfpd_evaluate_claim_match(results, claimed_model, used_outputs=1):
+    if not results:
+        return None
+    bank_ids = [r["model"] for r in results]
+    spec = _lmfpd_resolve_claim(claimed_model, bank_ids)
+    if not spec:
+        top1 = results[0]
+        return {
+            "status": "scored_unmapped",
+            "label": tt("Fingerprinted", "已识别指纹"),
+            "claimed_vendor": "",
+            "top1_model": top1["display_name"],
+            "top1_family": top1["family_name"],
+            "claim_rank": None,
+            "summary": f"Top 1: {top1['display_name']}（{top1['family_name']}，z={top1['score']:.2f}）",
+        }
+    top1 = results[0]
+    exact_matches = [r for r in results if r["model"] in spec["exact"]] if spec["exact"] \
+        else [r for r in results if r["family"] == spec["vendor"]]
+    best_exact = exact_matches[0] if exact_matches else None
+    vendor_matches = [r for r in results if r["family"] == spec["vendor"]]
+    best_vendor = vendor_matches[0] if vendor_matches else None
+    n_total = len(results)
+
+    if top1["family"] != spec["vendor"] and (not best_vendor or best_vendor["rank"] >= 4):
+        severe = (not best_vendor or best_vendor["rank"] >= 8
+                  or (top1.get("probability") is not None and top1["probability"] >= 0.45))
+        status = "cross_vendor_sub" if severe else "warn_mismatch"
+        label = tt("Suspected swap", "疑似换壳") if severe else tt("Family drift", "家族偏离")
+        cr = f"#{best_exact['rank']} ({best_exact['display_name']})" if best_exact else (
+            f"#{best_vendor['rank']}" if best_vendor else "未进前列")
+        summary = (f"疑似跨厂商换壳：声称 {spec['label']}，盲测 Top 1 为 {top1['display_name']}（{top1['family_name']}），目标排 {cr}"
+                   if severe else
+                   f"家族偏离提醒：Top 1 为 {top1['display_name']}（{top1['family_name']}），目标家族最高排 {cr}（可开 3 题校准复核）")
+    elif top1["model"] in spec["downgrade"] and (not best_exact or best_exact["rank"] > top1["rank"]):
+        z_gap = (top1["score"] - best_exact["score"]) if best_exact else 99.0
+        if used_outputs < 3 and best_exact and best_exact["rank"] <= 6 and z_gap < 0.65:
+            status = "close_sibling"
+            label = tt("Close sibling", "同厂近亲")
+            summary = f"单题同厂近似：Top 1 为 {top1['display_name']}，{best_exact['display_name']} 紧随第 #{best_exact['rank']}（分差 {z_gap:.2f}）"
+        else:
+            status = "tier_downgrade"
+            label = tt("Suspected downgrade", "疑似降档")
+            cr = f"第 #{best_exact['rank']}（{best_exact['display_name']}）" if best_exact else "靠后"
+            tag = "疑似同厂降档/掺氢" if spec["vendor"] == "gemini" else "疑似同厂降档"
+            summary = f"{tag}：声称 {spec['label']}，输出分布最接近轻量模型 {top1['display_name']}，目标档位排 {cr}"
+    elif best_exact and best_exact["rank"] <= 3:
+        status = "match"
+        label = tt("Verified match", "指纹吻合")
+        summary = f"盲测指纹吻合：{best_exact['display_name']} 位列第 #{best_exact['rank']} / {n_total}（{top1['family_name']} 家族一致）"
+    else:
+        status = "close_sibling"
+        label = tt("Close sibling", "同厂近亲")
+        cr = f"，{best_exact['display_name']} 排第 #{best_exact['rank']}" if best_exact else ""
+        summary = f"同厂近亲：Top 1 为 {top1['display_name']}{cr}（{top1['family_name']} 家族一致）"
+
+    return {
+        "status": status,
+        "label": label,
+        "claimed_vendor": spec["vendor"],
+        "top1_model": top1["display_name"],
+        "top1_family": top1["family_name"],
+        "claim_rank": best_exact["rank"] if best_exact else (best_vendor["rank"] if best_vendor else None),
+        "summary": summary,
+    }
+
+
+def lmfpd_analyze_outputs(outputs, claimed_model, bank=None, artifact=None):
+    """Score 1..3 model text outputs with shared-detector-v2 and return structured fingerprint verdict."""
+    clean = [{"text": str(o.get("text") or ""), "expected_count": int(o.get("expected_count") or 300)}
+             for o in (outputs or []) if str(o.get("text") or "").strip()]
+    if not clean:
+        return None
+    parsed = [lmfpd_parse_numbers(o["text"]) for o in clean]
+    accepted = []
+    for nums, o in zip(parsed, clean):
+        exp = o["expected_count"]
+        min_n = max(80, int(-(-exp * 0.55 // 1)))
+        if len(nums) >= min_n:
+            accepted.append(nums[:exp] if exp > 0 else nums)
+    best_count = max((len(p) for p in parsed), default=0)
+    if not accepted:
+        return {
+            "status": "insufficient",
+            "label": tt("Too few numbers", "数字不足"),
+            "summary": f"响应有效但仅解析出 {best_count} 个 1..355 整数（至少需 80 个才能计算指纹）",
+            "samples": 0,
+            "submitted": len(clean),
+            "parsed_numbers": best_count,
+            "total_models": 0,
+        }
+    if bank is None or artifact is None:
+        bank, artifact = _lmfpd_load_data()
+    if bank is None or artifact is None or not lmfpd_supports_detector(bank, artifact):
+        return {
+            "status": "no_bank",
+            "label": tt("Bank unavailable", "指纹库未就绪"),
+            "summary": f"已采集 {best_count} 个整数，但未能加载 lm-detector 指纹库",
+            "samples": len(accepted),
+            "submitted": len(clean),
+            "parsed_numbers": best_count,
+            "total_models": 0,
+        }
+    seq = lmfpd_sequence_shape(accepted)
+    n_total = len(artifact["model_ids"])
+    if not seq["model_like"]:
+        return {
+            "status": "not_model",
+            "label": tt("Non-LLM sequence", "疑似伪随机"),
+            "summary": (f"序列形态异常（自相关 {seq['autocorrelation']}，近邻步 {seq['small_step_share']*100:.1f}%），"
+                        "疑似伪随机脚本、排序或人工造假"),
+            "samples": len(accepted),
+            "submitted": len(clean),
+            "parsed_numbers": best_count,
+            "total_models": n_total,
+            "sequence": seq,
+        }
+    ranking = lmfpd_rank_shared_numbers(accepted, artifact)
+    probs = lmfpd_calibrate_ranking(ranking, artifact) if len(accepted) == 3 else None
+    order = sorted(range(n_total), key=lambda i: ranking[i], reverse=True)
+    models_meta = bank["models"]
+    results = []
+    for rank_i, m_i in enumerate(order, 1):
+        mm = models_meta[m_i]
+        results.append({
+            "rank": rank_i,
+            "model": artifact["model_ids"][m_i],
+            "display_name": mm.get("display_name") or artifact["model_ids"][m_i],
+            "family": mm.get("family") or "",
+            "family_name": mm.get("family_name") or mm.get("family") or "",
+            "score": round(ranking[m_i], 4),
+            "probability": round(probs[m_i], 6) if probs is not None else None,
+        })
+    cm = lmfpd_evaluate_claim_match(results, claimed_model, used_outputs=len(accepted))
+    top1 = results[0]
+    top3 = [{"rank": r["rank"], "model": r["model"], "display_name": r["display_name"],
+             "family": r["family_name"], "score": r["score"], "prob": r["probability"]}
+            for r in results[:3]]
+    return {
+        "status": cm["status"] if cm else "scored",
+        "label": cm["label"] if cm else tt("Fingerprinted", "已测指纹"),
+        "summary": cm["summary"] if cm else f"Top 1: {top1['display_name']}",
+        "samples": len(accepted),
+        "submitted": len(clean),
+        "parsed_numbers": best_count,
+        "total_models": n_total,
+        "top1_model": top1["model"],
+        "top1_display": top1["display_name"],
+        "top1_family": top1["family_name"],
+        "top1_score": top1["score"],
+        "top1_prob": top1["probability"],
+        "claim_rank": cm.get("claim_rank") if cm else None,
+        "top3": top3,
+        "sequence": seq,
+    }
+
+
+def _probe_degradation_signals(claimed_model, meta):
+    """Detect runtime degradation / nerf signals from echoed model, signature, thinking budget & decode speed."""
+    flags = []
+    req_v, req_t = _lmfpd_model_vendor_tier(claimed_model)
+    resp_model = (meta.get("response_model") or "").strip()
+    if resp_model:
+        exec_v, exec_t = _lmfpd_model_vendor_tier(resp_model)
+        if req_v and exec_v and exec_v != req_v:
+            flags.append(("model_echo_mismatch", f"回传模型跨厂商({resp_model})"))
+        elif req_t >= 3 and exec_t > 0 and exec_t < req_t:
+            flags.append(("model_echo_downgrade", f"回传模型降档({resp_model})"))
+    sig = meta.get("sig_kind") or ""
+    if (sig == "tink" and req_v == "claude") or (sig == "anthropic" and req_v == "gemini"):
+        flags.append(("sig_mismatch", f"原生签名错配({sig})"))
+    out_tok = int(meta.get("out_tokens") or 0)
+    think_tok = meta.get("think_tokens")
+    tps = float(meta.get("decode_tps") or 0.0)
+    if req_t >= 4 and out_tok >= 250 and think_tok == 0 and tps >= 200.0:
+        flags.append(("flash_speed", f"无思考高速({tps:.0f} t/s)"))
+    elif req_v == "gemini" and req_t >= 4 and out_tok >= 250 and think_tok == 0 and meta.get("has_usage_breakdown"):
+        flags.append(("zero_think", "旗舰零思考"))
+    return [f[0] for f in flags], "、".join(f[1] for f in flags)
+
+
 PROBE_DEFAULT_TARGETS = [
     "gpt-6.1-sol",
     "gpt-6.2-sol",
@@ -9788,14 +10727,11 @@ def probe_sites(include_ccswitch=False):
     return list(sites.values()), keys
 
 
-def _probe_hot100_prompt(model):
-    idx = hashlib.md5((model or "").encode("utf-8")).digest()[0] % len(HOT100_PROMPTS)
-    return HOT100_PROMPTS[idx]
-
-
-def _probe_routes(model):
+def _probe_routes(model, challenge=None):
     lower = model.lower()
-    prompt = _probe_hot100_prompt(model)
+    if challenge is None:
+        challenge = lmfpd_generate_challenges(1, "zh")[0]
+    prompt = challenge["prompt"]
     messages = [{"role": "user", "content": prompt}]
     if "claude" in lower or re.search(r"\b(opus|sonnet|haiku|fable)\b", lower):
         yield PROBE_MESSAGES, {"model": model, "messages": messages, "max_tokens": PROBE_OUTPUT_CAP}
@@ -9804,7 +10740,7 @@ def _probe_routes(model):
     if gpt:
         resp_body = {
             "model": model,
-            "instructions": "You are a coding assistant. Output concise valid Python code only, no explanation.",
+            "instructions": "Follow the user's instructions directly and output only the requested integers.",
             "store": False,
             "stream": True,
             "max_output_tokens": PROBE_OUTPUT_CAP,
@@ -9823,7 +10759,7 @@ def _probe_routes(model):
                        ("max_completion_tokens" if gpt else "max_tokens"): PROBE_OUTPUT_CAP}
 
 
-def _probe_http(site, path, body, cursor=None):
+def _probe_http_ex(site, path, body, cursor=None, expected_count=0):
     # curl enforces a wall-clock deadline even for streams that keep sending keepalives.
     # Header input goes through stdin so credentials never enter the process arguments.
     key = site["key"]
@@ -9862,11 +10798,12 @@ def _probe_http(site, path, body, cursor=None):
             args.extend(["--proxy", proxy_url])
         args.extend(["--url", full_url])
         if stream_resp:
+            t_req = time.monotonic()
             try:
                 proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=subprocess.DEVNULL)
             except OSError:
-                return None, b"", tt("Could not start curl", "无法启动 curl")
+                return None, b"", tt("Could not start curl", "无法启动 curl"), {}
             try:
                 proc.stdin.write(("\n".join(headers) + "\n").encode())
                 proc.stdin.close()
@@ -9875,8 +10812,30 @@ def _probe_http(site, path, body, cursor=None):
             code, in_headers, status_line = None, True, b""
             body_chunks, body_bytes = [], 0
             ev_name, delta_chars, early_stop, too_large = "", 0, False, False
+            delta_parts = []
+            first_delta_t, last_delta_t, reached_exp_t = None, None, None
+            idle_limit = min(8.0, max(0.15, float(PROBE_TIMEOUT) * 0.35))
+            s_meta = {}
+            use_select = (not IS_WIN)
+            sel_mod = __import__("select") if use_select else None
             try:
-                for line in proc.stdout:
+                while True:
+                    if use_select:
+                        rdy, _, _ = sel_mod.select([proc.stdout], [], [], 0.15)
+                        if not rdy:
+                            now = time.monotonic()
+                            if reached_exp_t is not None and (now - reached_exp_t) >= 1.5:
+                                early_stop = True
+                                break
+                            if delta_chars >= 12 and last_delta_t is not None and (now - last_delta_t) >= idle_limit:
+                                early_stop = True
+                                break
+                            if proc.poll() is not None:
+                                break
+                            continue
+                    line = proc.stdout.readline()
+                    if not line:
+                        break
                     if in_headers:
                         stripped = line.strip()
                         if not stripped:
@@ -9897,9 +10856,18 @@ def _probe_http(site, path, body, cursor=None):
                     if body_bytes > 8388608:
                         too_large = True
                         break
+                    now = time.monotonic()
                     s = line.strip()
                     if not s or s.startswith(b"event:"):
                         ev_name = s[6:].strip().decode("ascii", "ignore") if s.startswith(b"event:") else ""
+                        if delta_chars >= 12 and last_delta_t is not None and (now - last_delta_t) >= idle_limit:
+                            early_stop = True
+                            break
+                        continue
+                    if s.startswith(b":"):
+                        if delta_chars >= 12 and last_delta_t is not None and (now - last_delta_t) >= idle_limit:
+                            early_stop = True
+                            break
                         continue
                     if code and 200 <= code < 300 and s.startswith(b"data:"):
                         payload_b = s[5:].strip()
@@ -9913,17 +10881,31 @@ def _probe_http(site, path, body, cursor=None):
                         if not isinstance(ev, dict):
                             continue
                         kind = ev.get("type") or ev_name
+                        resp_obj = ev.get("response") if isinstance(ev.get("response"), dict) else None
+                        if resp_obj:
+                            if resp_obj.get("model"):
+                                s_meta["response_model"] = resp_obj["model"]
+                            if isinstance(resp_obj.get("usage"), dict):
+                                s_meta["usage"] = resp_obj["usage"]
                         if kind in ("response.completed", "response.incomplete", "response.failed", "error") or ev.get("error"):
                             early_stop = True
                             break
                         if kind == "response.output_text.delta" and isinstance(ev.get("delta"), str):
-                            delta_chars += len(ev["delta"].strip())
-                            if delta_chars >= 12:
-                                early_stop = True
-                                break
+                            chunk_s = ev["delta"]
+                            delta_parts.append(chunk_s)
+                            delta_chars += len(chunk_s.strip())
+                            if first_delta_t is None and chunk_s.strip():
+                                first_delta_t = now
+                            last_delta_t = now
+                            if expected_count > 0 and reached_exp_t is None and delta_chars >= expected_count * 2:
+                                if len(lmfpd_parse_numbers("".join(delta_parts))) >= expected_count:
+                                    reached_exp_t = now
                         elif kind == "response.output_text.done" and isinstance(ev.get("text"), str) and ev["text"].strip():
-                            early_stop = True
-                            break
+                            if first_delta_t is None:
+                                first_delta_t = now
+                            last_delta_t = now
+                            if reached_exp_t is None:
+                                reached_exp_t = now
             finally:
                 if proc.poll() is None:
                     proc.terminate()
@@ -9937,33 +10919,160 @@ def _probe_http(site, path, body, cursor=None):
                         proc.stdout.close()
                     except OSError:
                         pass
+            if first_delta_t is not None:
+                s_meta["ttft_ms"] = round((first_delta_t - t_req) * 1000)
+                if last_delta_t is not None and last_delta_t > first_delta_t:
+                    s_meta["stream_ms"] = round((last_delta_t - first_delta_t) * 1000)
             raw = b"".join(body_chunks)
             if too_large:
-                return code, raw, errors[63]
+                return code, raw, errors[63], s_meta
             if early_stop:
-                return code, raw, ""
+                return code, raw, "", s_meta
             rc = proc.returncode or 0
             error = errors.get(rc, tt("Transfer failed", "传输失败")) if rc else ""
-            return code, raw, error
+            return code, raw, error, s_meta
 
         try:
             proc = subprocess.run(args, input=("\n".join(headers) + "\n").encode(), stdout=subprocess.PIPE,
                                   stderr=subprocess.DEVNULL, timeout=PROBE_TIMEOUT + 1)
         except subprocess.TimeoutExpired:
-            return None, b"", tt("Request timed out", "请求超时")
+            return None, b"", tt("Request timed out", "请求超时"), {}
         except OSError:
-            return None, b"", tt("Could not start curl", "无法启动 curl")
+            return None, b"", tt("Could not start curl", "无法启动 curl"), {}
         raw, _, status = proc.stdout.rpartition(b"\n")
         code = int(status) if len(status) == 3 and status.isdigit() and status != b"000" else None
         error = errors.get(proc.returncode, tt("Transfer failed", "传输失败")) if proc.returncode else ""
-        return code, raw, error
+        return code, raw, error, {}
 
-    code, raw, error = run_curl(None)
+    code, raw, error, s_meta = run_curl(None)
     if code is None and px:
-        p_code, p_raw, p_err = run_curl(px)
+        p_code, p_raw, p_err, p_meta = run_curl(px)
         if p_code is not None:
-            return p_code, p_raw, p_err
+            return p_code, p_raw, p_err, p_meta
+    return code, raw, error, s_meta
+
+
+def _probe_http(site, path, body, cursor=None):
+    code, raw, error, _ = _probe_http_ex(site, path, body, cursor=cursor)
     return code, raw, error
+
+
+def _probe_extract_meta(path, doc, elapsed_ms=0, stream_meta=None):
+    """Extract assistant text, echoed model, token usage, cryptographic signature, and decode speed."""
+    s_meta = stream_meta or {}
+    text_parts = []
+    resp_model = s_meta.get("response_model") or ""
+    out_tok = 0
+    think_tok = None
+    has_breakdown = False
+    sig_kind = ""
+
+    if isinstance(doc, dict):
+        if path == PROBE_RESPONSES:
+            resp_model = resp_model or str(doc.get("model") or "")
+            if isinstance(doc.get("output"), list):
+                for item in doc["output"]:
+                    if not isinstance(item, dict):
+                        continue
+                    if item.get("type") == "message" and isinstance(item.get("content"), list):
+                        for part in item["content"]:
+                            if isinstance(part, dict) and part.get("type") in ("output_text", "text") and isinstance(part.get("text"), str):
+                                text_parts.append(part["text"])
+            if not text_parts and isinstance(doc.get("output_text"), str):
+                text_parts.append(doc["output_text"])
+            usage = doc.get("usage") if isinstance(doc.get("usage"), dict) else (s_meta.get("usage") or {})
+            if isinstance(usage, dict):
+                out_tok = int(usage.get("output_tokens") or 0)
+                det = usage.get("output_tokens_details")
+                if isinstance(det, dict) and "reasoning_tokens" in det:
+                    think_tok = int(det.get("reasoning_tokens") or 0)
+                    has_breakdown = True
+        elif path == PROBE_CHAT:
+            resp_model = resp_model or str(doc.get("model") or "")
+            for c in doc.get("choices") or []:
+                if isinstance(c, dict) and isinstance(c.get("message"), dict):
+                    msg = c["message"]
+                    if isinstance(msg.get("content"), str) and msg["content"]:
+                        text_parts.append(msg["content"])
+                    rc = msg.get("reasoning_content") or msg.get("reasoning")
+                    if isinstance(rc, str) and rc.strip():
+                        think_tok = max(int(think_tok or 0), max(1, len(rc) // 4))
+                        has_breakdown = True
+                    break
+            usage = doc.get("usage") if isinstance(doc.get("usage"), dict) else {}
+            if isinstance(usage, dict):
+                out_tok = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
+                det = usage.get("completion_tokens_details") or usage.get("output_tokens_details")
+                if isinstance(det, dict) and "reasoning_tokens" in det:
+                    think_tok = int(det.get("reasoning_tokens") or 0)
+                    has_breakdown = True
+        elif path == PROBE_MESSAGES:
+            resp_model = resp_model or str(doc.get("model") or "")
+            t_chars = 0
+            for blk in doc.get("content") or []:
+                if not isinstance(blk, dict):
+                    continue
+                if blk.get("type") == "text" and isinstance(blk.get("text"), str):
+                    text_parts.append(blk["text"])
+                elif blk.get("type") == "thinking":
+                    has_breakdown = True
+                    if isinstance(blk.get("thinking"), str):
+                        t_chars += len(blk["thinking"])
+                    if isinstance(blk.get("signature"), str) and blk["signature"]:
+                        sig_kind = "anthropic"
+            if t_chars:
+                think_tok = max(1, t_chars // 4)
+            usage = doc.get("usage") if isinstance(doc.get("usage"), dict) else {}
+            if isinstance(usage, dict):
+                out_tok = int(usage.get("output_tokens") or 0)
+        elif path.startswith("/v1beta/"):
+            resp_model = resp_model or str(doc.get("modelVersion") or doc.get("model") or "")
+            for cand in doc.get("candidates") or []:
+                if not isinstance(cand, dict):
+                    continue
+                parts = (cand.get("content") or {}).get("parts") or []
+                for pt in parts:
+                    if not isinstance(pt, dict):
+                        continue
+                    if pt.get("thoughtSignature") or pt.get("thought_signature"):
+                        sig_kind = "tink"
+                    if pt.get("thought"):
+                        has_breakdown = True
+                    elif isinstance(pt.get("text"), str):
+                        text_parts.append(pt["text"])
+                break
+            um = doc.get("usageMetadata") if isinstance(doc.get("usageMetadata"), dict) else {}
+            if isinstance(um, dict):
+                out_tok = int(um.get("candidatesTokenCount") or 0)
+                if "thoughtsTokenCount" in um:
+                    think_tok = int(um.get("thoughtsTokenCount") or 0)
+                    has_breakdown = True
+                elif out_tok > 0 and "totalTokenCount" in um:
+                    think_tok = int(think_tok or 0)
+                    has_breakdown = True
+
+    text = "\n".join(text_parts).strip()
+    if out_tok <= 0 and text:
+        out_tok = max(1, len(text) // 4)
+    vis_tok = max(0, out_tok - int(think_tok or 0)) if out_tok > int(think_tok or 0) else out_tok
+    stream_ms = int(s_meta.get("stream_ms") or 0)
+    tps = 0.0
+    if stream_ms >= 350 and vis_tok >= 32:
+        tps = round(vis_tok / (stream_ms / 1000.0), 1)
+    elif elapsed_ms >= 500 and out_tok >= 32:
+        tps = round(out_tok / (elapsed_ms / 1000.0), 1)
+    if tps > 650.0:
+        tps = 0.0
+    return {
+        "text": text,
+        "response_model": resp_model,
+        "out_tokens": out_tok,
+        "think_tokens": think_tok,
+        "has_usage_breakdown": has_breakdown,
+        "sig_kind": sig_kind,
+        "ttft_ms": s_meta.get("ttft_ms"),
+        "decode_tps": tps,
+    }
 
 
 def _probe_document(path, raw):
@@ -10085,22 +11194,23 @@ class ProbeOrigin:
     def __init__(self):
         self.next_request = 0
 
-    def request(self, site, path, body=None, cursor=None):
+    def request(self, site, path, body=None, cursor=None, expected_count=0):
         delay = self.next_request - time.monotonic()
         if delay > 0:
             time.sleep(delay)
         started = time.monotonic()
-        code, raw, error = _probe_http(site, path, body, cursor)
+        code, raw, error, s_meta = _probe_http_ex(site, path, body, cursor, expected_count=expected_count)
         if body is not None and PROBE_INTERVAL > 0:
             if code == 429 and b"rps limit" in raw[:512].lower():
                 time.sleep(2.1)
                 started = time.monotonic()
-                code, raw, error = _probe_http(site, path, body, cursor)
+                code, raw, error, s_meta = _probe_http_ex(site, path, body, cursor, expected_count=expected_count)
             elif code in (502, 503, 504):
                 time.sleep(1.8)
                 started = time.monotonic()
-                code, raw, error = _probe_http(site, path, body, cursor)
+                code, raw, error, s_meta = _probe_http_ex(site, path, body, cursor, expected_count=expected_count)
         finished = time.monotonic()
+        elapsed_ms = round((finished - started) * 1000)
         jitter = (__import__("random").uniform(0.25, 0.85) if PROBE_INTERVAL >= 2.0 else 0.0)
         self.next_request = finished + PROBE_INTERVAL + jitter + (1.5 if code == 429 else 0.0)
         doc = _probe_document(path, raw)
@@ -10116,8 +11226,11 @@ class ProbeOrigin:
             elif doc.get("has_more") is True:
                 next_page = ("after_id", doc.get("last_id") or value[-1])
             value = value, next_page
-        return value, {"endpoint": path, "http_status": code, "elapsed_ms": round((finished - started) * 1000),
-                       "reason": reason, "checked_at": _probe_now()}, stop
+        info = {"endpoint": path, "http_status": code, "elapsed_ms": elapsed_ms,
+                "reason": reason, "checked_at": _probe_now()}
+        if body is not None and value:
+            info["_meta"] = _probe_extract_meta(path, doc, elapsed_ms=elapsed_ms, stream_meta=s_meta)
+        return value, info, stop
 
     def models(self, site, keys):
         found, seen, cursor = [], set(), None
@@ -10160,10 +11273,11 @@ def _match_target_in_catalog(model_id, t_list):
     return False
 
 
-def _probe_group(sites, cached, keys, targets=None, all_catalog=False):
+def _probe_group(sites, cached, keys, targets=None, all_catalog=False, samples=1):
     origin, rows = ProbeOrigin(), []
     catalog_map = {}
     st_snap = agy_state()
+    sample_n = max(1, min(3, int(samples or 1)))
     for site in sites:
         name = site["name"]
         saved_bal = station_saved_balance(name, st_snap)
@@ -10224,12 +11338,15 @@ def _probe_group(sites, cached, keys, targets=None, all_catalog=False):
             if key_dead:
                 rows.append(_probe_skipped(name, model, dead_reason))
                 continue
+            challenges = lmfpd_generate_challenges(sample_n, "zh")
             ok, info, stop = None, None, None
             primary_info, primary_stop = None, None
-            routes = list(_probe_routes(model))
+            win_route_idx = 0
+            routes = list(_probe_routes(model, challenges[0]))
             for r_idx, (path, body) in enumerate(routes):
-                ok, info, stop = origin.request(site, path, body)
+                ok, info, stop = origin.request(site, path, body, expected_count=challenges[0]["expected_count"])
                 if ok:
+                    win_route_idx = r_idx
                     break
                 if r_idx == 0:
                     primary_info, primary_stop = info, stop
@@ -10244,7 +11361,55 @@ def _probe_group(sites, cached, keys, targets=None, all_catalog=False):
                     continue
                 if stop in ("quota", "user_quota", "rate", "auth", "no_channel", "chat_disabled", "net", "redirect"):
                     break
+            first_meta = info.pop("_meta", None) if isinstance(info, dict) else None
             row = dict(info, site=name, model=model, available=bool(ok))
+            if ok and first_meta is not None:
+                fp_outputs = [{"text": first_meta.get("text") or "", "expected_count": challenges[0]["expected_count"]}]
+                agg_meta = dict(first_meta)
+                if sample_n > 1:
+                    for extra_ch in challenges[1:]:
+                        extra_routes = list(_probe_routes(model, extra_ch))
+                        e_path, e_body = extra_routes[min(win_route_idx, len(extra_routes) - 1)]
+                        e_ok, e_info, _ = origin.request(site, e_path, e_body, expected_count=extra_ch["expected_count"])
+                        e_meta = e_info.pop("_meta", None) if isinstance(e_info, dict) else None
+                        if e_ok and e_meta:
+                            fp_outputs.append({"text": e_meta.get("text") or "", "expected_count": extra_ch["expected_count"]})
+                            if not agg_meta.get("response_model") and e_meta.get("response_model"):
+                                agg_meta["response_model"] = e_meta["response_model"]
+                            if not agg_meta.get("sig_kind") and e_meta.get("sig_kind"):
+                                agg_meta["sig_kind"] = e_meta["sig_kind"]
+                fp = lmfpd_analyze_outputs(fp_outputs, model)
+                if not fp:
+                    t_tok = agg_meta.get("think_tokens")
+                    fp = {
+                        "status": "insufficient",
+                        "label": tt("No numbers", "无数字输出"),
+                        "summary": (f"思考消耗 {t_tok} tok 后未输出可见整数序列（已可用但未完成指纹采样）"
+                                    if t_tok else "响应可用但未返回可见 1..355 整数序列"),
+                        "samples": 0, "submitted": len(fp_outputs), "parsed_numbers": 0, "total_models": 0,
+                    }
+                nerf_flags, nerf_label = _probe_degradation_signals(model, agg_meta)
+                fp["response_model"] = agg_meta.get("response_model") or ""
+                fp["out_tokens"] = int(agg_meta.get("out_tokens") or 0)
+                fp["think_tokens"] = agg_meta.get("think_tokens")
+                fp["decode_tps"] = float(agg_meta.get("decode_tps") or 0.0)
+                fp["sig_kind"] = agg_meta.get("sig_kind") or ""
+                fp["nerf_flags"] = nerf_flags
+                fp["nerf_label"] = nerf_label
+                if nerf_flags and fp.get("status") not in ("cross_vendor_sub", "tier_downgrade", "not_model"):
+                    if "model_echo_mismatch" in nerf_flags:
+                        fp["status"] = "cross_vendor_sub"
+                        fp["label"] = tt("Model echo swap", "回传换壳")
+                    elif "model_echo_downgrade" in nerf_flags:
+                        fp["status"] = "tier_downgrade"
+                        fp["label"] = tt("Model echo downgrade", "回传降档")
+                    else:
+                        fp["status"] = "nerf_warn"
+                        fp["label"] = tt("Suspected nerf", "疑似降智")
+                    fp["summary"] = (fp.get("summary") or "") + (f"；降智信号：{nerf_label}" if fp.get("summary") else f"降智信号：{nerf_label}")
+                elif nerf_flags and nerf_label:
+                    fp["summary"] = (fp.get("summary") or "") + f"（另检出：{nerf_label}）"
+                row["fingerprint"] = fp
             if not ok and stop == "quota" and has_positive_bal:
                 row["reason"] = tt("Upstream channel quota exhausted", "上游渠道额度不足")
             rows.append(row)
@@ -10278,9 +11443,36 @@ def probe_state():
     return {"checked_at": None, "checked_date": None, "targets": probe_targets(), "results": []}
 
 
+def _probe_fp_brief(fp):
+    if not isinstance(fp, dict) or not fp.get("label"):
+        return "-"
+    lbl = fp["label"]
+    st = fp.get("status") or ""
+    if st in ("insufficient", "no_bank"):
+        return f"{lbl}({fp.get('parsed_numbers', 0)}数)"
+    if st == "not_model":
+        return lbl
+    top1 = fp.get("top1_display") or fp.get("top1_model") or ""
+    prob = fp.get("top1_prob")
+    score = fp.get("top1_score")
+    rk = fp.get("claim_rank")
+    tail = []
+    if top1:
+        tail.append(f"Top1:{top1}")
+    if prob is not None:
+        tail.append(f"{prob * 100:.1f}%")
+    elif score is not None:
+        tail.append(f"z={score:.2f}")
+    if rk is not None:
+        tail.append(f"目标#{rk}")
+    if fp.get("nerf_label"):
+        tail.append(fp["nerf_label"])
+    return f"{lbl} ({', '.join(tail)})" if tail else lbl
+
+
 def _probe_table(results):
     headings = [tt("Site", "站点"), tt("Model", "模型"), tt("Status", "状态"), tt("Endpoint", "接口"),
-                "HTTP", "ms", tt("Reason", "原因"), tt("Checked at", "检测时间")]
+                "HTTP", "ms", tt("Fingerprint / Nerf", "指纹/降智"), tt("Reason", "原因"), tt("Checked at", "检测时间")]
     rows = [headings]
     for r in results:
         state = {True: tt("Yes", "可用"), False: tt("No", "不可用"), None: tt("Untested", "未检测")}[r["available"]]
@@ -10288,7 +11480,7 @@ def _probe_table(results):
         rows.append([r["site"], r["model"] or tt("(catalog)", "（模型列表）"), state,
                      "generateContent" if endpoint.startswith("/v1beta/") else endpoint,
                      str(r["http_status"] or "-"), "-" if r["elapsed_ms"] is None else str(r["elapsed_ms"]),
-                     r["reason"] or "-", r["checked_at"]])
+                     _probe_fp_brief(r.get("fingerprint")), r["reason"] or "-", r["checked_at"]])
 
     def width(s):
         return sum(2 if unicodedata.east_asian_width(c) in "FW" else 1 for c in s if not unicodedata.combining(c))
@@ -10307,7 +11499,7 @@ def _probe_daily_counts(p_state=None):
     return today, {}
 
 
-def cmd_probe(name=None, targets=None, all_catalog=False, include_ccswitch=False, force=False):
+def cmd_probe(name=None, targets=None, all_catalog=False, include_ccswitch=False, force=False, samples=1):
     os.makedirs(STORE, exist_ok=True, mode=0o700)
     with os.fdopen(os.open(os.path.join(STORE, "probe.lock"), os.O_RDWR | os.O_CREAT, 0o600), "r+b") as lock:
         try:
@@ -10380,7 +11572,8 @@ def cmd_probe(name=None, targets=None, all_catalog=False, include_ccswitch=False
                        if targets else probe_targets())
         with ThreadPoolExecutor(max_workers=PROBE_WORKERS) as pool:
             batches = list(pool.map(lambda group: _probe_group(group, cached, keys,
-                                                               targets=use_targets, all_catalog=all_catalog),
+                                                               targets=use_targets, all_catalog=all_catalog,
+                                                               samples=samples),
                                     groups.values()))
         results = sorted((r for batch, _c in batches for r in batch), key=lambda r: (r["site"], r["model"] or ""))
         for _b, cmap in batches:
@@ -11943,6 +13136,8 @@ def gui_state():
                        and _is_codex_model(r["model"], r.get("endpoint")) and "cc-format" not in r["model"].lower()]
         unavail = [{"model": r["model"], "reason": r.get("reason") or "不可用"}
                    for r in p_rows if r.get("available") is not True and r.get("model")]
+        fp_map = {r["model"]: r["fingerprint"] for r in p_rows
+                  if r.get("available") is True and r.get("model") and isinstance(r.get("fingerprint"), dict)}
         probed_at = max((r.get("checked_at") or "" for r in p_rows), default="") or None
         today_cnt = daily_probe_map.get(n, 1 if (probed_at and probed_at.startswith(_today_p)) else 0)
         stations_ui.append({
@@ -11965,6 +13160,7 @@ def gui_state():
             "available_native_gemini": avail_native_gem,
             "available_codex": avail_codex,
             "unavailable_models": unavail,
+            "model_fingerprints": fp_map,
         })
 
     station_by_name = {x["name"]: x for x in stations_ui}
@@ -12207,9 +13403,16 @@ def main():
         return
     if cmd == "probe":
         if rest in (["-h"], ["--help"]):
-            print(tt("ccauth probe [station1,station2...] [--models a,b] [--set-models a,b|reset] [--all-catalog] [--force]",
-                     "ccauth probe [站点1,站点2...] [--models a,b] [--set-models a,b|reset] [--all-catalog] [--force]\n"
-                     "  用 LeetCode Hot 100 真实编程题实测中转站模型可用性（防封号默认每日上限 2 次，可多选站点批量检测）"))
+            print(tt("ccauth probe [station1,station2...] [--models a,b] [--set-models a,b|reset] [--calibrate|--samples 1|3] [--update-bank] [--all-catalog] [--force]",
+                     "ccauth probe [站点1,站点2...] [--models a,b] [--set-models a,b|reset] [--calibrate|--samples 1|3] [--update-bank] [--all-catalog] [--force]\n"
+                     "  用开源 lm-detector 300 整数盲测请求同步测活、识别 83 模型真身指纹与降档/换壳/降智信号（--calibrate 发 3 题解锁 Softmax 百分比置信度，防封号默认每日上限 2 次）"))
+            return
+        if "--update-bank" in rest:
+            bank, det = _lmfpd_load_data(force_refresh=True)
+            if not bank or not det:
+                agy_die("Could not download lm-detector reference bank.", "无法下载 lm-detector 参考指纹库")
+            print(tt(f"Updated lm-detector fingerprint bank: {len(bank.get('models') or [])} models (built {bank.get('built_at')}).",
+                     f"已更新 lm-detector 参考指纹库：共 {len(bank.get('models') or [])} 个模型（构建于 {bank.get('built_at')}）"))
             return
         set_m = _opt(rest, "--set-models")
         if set_m is not None:
@@ -12219,12 +13422,16 @@ def main():
             probe_set_targets("reset")
             return
         custom_m = _opt(rest, "--models")
+        samples_opt = _opt(rest, "--samples")
+        calibrate = "--calibrate" in rest
         all_cat = ("--all-catalog" in rest) or ("--all" in rest)
         inc_ccs = "--include-ccswitch" in rest
         p_force = ("--force" in rest) or ("-f" in rest)
-        rest = [a for a in rest if a not in ("--all-catalog", "--all", "--include-ccswitch", "--force", "-f")]
+        rest = [a for a in rest if a not in ("--all-catalog", "--all", "--include-ccswitch", "--force", "-f", "--calibrate")]
+        sample_n = 3 if calibrate else (int(samples_opt) if (samples_opt and samples_opt.isdigit()) else 1)
         t_list = [x.strip() for x in custom_m.replace("，", ",").split(",") if x.strip()] if custom_m else None
-        cmd_probe(rest if rest else None, targets=t_list, all_catalog=all_cat, include_ccswitch=inc_ccs, force=p_force)
+        cmd_probe(rest if rest else None, targets=t_list, all_catalog=all_cat,
+                  include_ccswitch=inc_ccs, force=p_force, samples=sample_n)
         return
     if cmd == "collab":
         collab_main(rest)
