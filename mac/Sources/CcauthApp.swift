@@ -218,6 +218,18 @@ struct FingerprintSequence: Decodable, Hashable {
     var model_like: Bool?
 }
 
+struct ProbeFastMode: Decodable, Hashable {
+    var status: String?
+    var label: String?
+    var summary: String?
+    var method: String?
+    var response_service_tier: String?
+    var cost_ratio: Double?
+    var fast_tps: Double?
+    var std_tps: Double?
+    var speed_ratio: Double?
+}
+
 struct ProbeFingerprint: Decodable, Hashable {
     var status: String?
     var label: String?
@@ -241,6 +253,7 @@ struct ProbeFingerprint: Decodable, Hashable {
     var sig_kind: String?
     var nerf_flags: [String]?
     var nerf_label: String?
+    var fast_mode: ProbeFastMode?
 }
 
 struct ModelProbe: Decodable, Identifiable {
@@ -287,6 +300,7 @@ struct CodexState: Decodable {
     var fallback_models: [String]?
     var routes_ui: [RouteTierUI]?
     var model_options: [String]?
+    var fast_mode: Bool?
     var router: Bool
 }
 
@@ -1728,10 +1742,26 @@ struct CodexView: View {
                     if mode == "routing" {
                         Tag(text: "多站分流与故障转移 (127.0.0.1:18766)", color: .purple)
                     } else if isDirectActive {
-                        Tag(text: "纯第三方中转直连（不开分流）：\(s.codex.direct_station ?? "custom")", color: .green)
+                        Tag(text: (s.codex.fast_mode == true
+                                   ? "纯第三方中转 + Fast 透明转发：\(s.codex.direct_station ?? "custom")"
+                                   : "纯第三方中转直连（不开分流）：\(s.codex.direct_station ?? "custom")"),
+                            color: .green)
                     } else {
                         Tag(text: "官方 OpenAI 登录直连", color: .blue)
                     }
+                    if s.codex.fast_mode == true {
+                        Tag(text: "⚡ Fast 已开启", color: .mint)
+                    }
+                }
+                Divider()
+                FieldRow(title: "⚡ Codex Fast 模式（强制 priority 加速）",
+                         subtitle: "第三方 API Key 模式下 Codex 桌面端会隐藏界面小闪电并下发 default 档位。开启后由 ccauth 本地透明转发自动注入 service_tier=priority，桌面端与 CLI 同时生效（按中转站 Fast 倍率计费，如千刀/轻享约 2x），若站点拒收会自动回退普通档。") {
+                    Toggle("", isOn: Binding(
+                        get: { s.codex.fast_mode == true },
+                        set: { store.run(["codex", "fast", $0 ? "on" : "off"]) }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
                 }
                 if isDirectActive {
                     Divider()
@@ -1776,7 +1806,9 @@ struct CodexView: View {
                         Button("关闭分流并恢复直连") { store.run(["codex", "off"]) }
                     }
                     Spacer()
-                    StatusDot(on: s.codex.router, onText: "分流服务运行中 (:18766)", offText: "分流未开启（纯直连）")
+                    StatusDot(on: s.codex.router,
+                              onText: s.codex.enabled ? "分流服务运行中 (:18766)" : "Fast 透明转发运行中 (:18766)",
+                              offText: "本地转发未开启（纯直连）")
                 }
                 .fixedSize(horizontal: true, vertical: false)
             }
@@ -1895,8 +1927,17 @@ struct CodexView: View {
 
                                 let okCdx = info?.available_codex ?? []
                                 let bad = info?.unavailable_models ?? []
+                                let fpMapCdx = info?.model_fingerprints ?? [:]
                                 if !okCdx.isEmpty {
-                                    Text("✓ 实测可用 Codex 模型：\(okCdx.joined(separator: "、"))").appFont(.note).bold().foregroundStyle(.green)
+                                    let decorated = okCdx.map { m -> String in
+                                        let fst = fpMapCdx[m]?.fast_mode?.status ?? ""
+                                        if fst == "supported" { return "\(m)(⚡Fast)" }
+                                        if fst == "likely" { return "\(m)(Fast疑似)" }
+                                        if fst == "downgraded" { return "\(m)(无Fast)" }
+                                        if fst == "unsupported" { return "\(m)(不支持Fast)" }
+                                        return m
+                                    }
+                                    Text("✓ 实测可用 Codex 模型：\(decorated.joined(separator: "、"))").appFont(.note).bold().foregroundStyle(.green)
                                 } else if info?.probed_at != nil {
                                     Text("⚠️ 最近实测无可用 Codex 模型").appFont(.note).foregroundStyle(.orange)
                                 } else {
@@ -2829,6 +2870,7 @@ struct LogRec: Decodable, Identifiable {
     var error: String?
     var tries: [Attempt]?
     var path: String?
+    var service_tier: String?
     var id: String { "\(seq ?? 0)-\(source ?? "")-\(ts ?? "")-\(model ?? "")" }
     var time: String { ts.map { String($0.dropFirst(11).prefix(8)) } ?? "" }
     var sourceLabel: String {
@@ -2839,7 +2881,13 @@ struct LogRec: Decodable, Identifiable {
         default: return source ?? "-"
         }
     }
-    var modelText: String { (asked == model || model == nil || (asked ?? "").isEmpty) ? (model ?? asked ?? "-") : "\(asked ?? "-") → \(model ?? "-")" }
+    var modelText: String {
+        let base = (asked == model || model == nil || (asked ?? "").isEmpty) ? (model ?? asked ?? "-") : "\(asked ?? "-") → \(model ?? "-")"
+        if service_tier == "priority" || service_tier == "fast" {
+            return "\(base) · ⚡Fast"
+        }
+        return base
+    }
     var seconds: String { String(format: "%.1fs", Double(ms ?? 0) / 1000) }
     var tokens: String { in_tokens.map { "\($0) / \(out_tokens ?? 0)" } ?? "" }
 }
@@ -3414,6 +3462,30 @@ private func fpStatusColor(_ status: String?) -> Color {
     }
 }
 
+private func fastModeColor(_ status: String?) -> Color {
+    switch status ?? "" {
+    case "supported": return .mint
+    case "likely": return .teal
+    case "downgraded": return .orange
+    case "unsupported": return .red
+    default: return .secondary
+    }
+}
+
+private func fastModeCompact(_ fm: ProbeFastMode) -> String {
+    switch fm.status ?? "" {
+    case "supported":
+        if let cr = fm.cost_ratio {
+            return String(format: "⚡Fast %.1fx", cr)
+        }
+        return "⚡Fast"
+    case "likely": return "Fast疑似"
+    case "downgraded": return "无Fast"
+    case "unsupported": return "不支持Fast"
+    default: return fm.label ?? ""
+    }
+}
+
 private func fpCompactBadge(_ fp: ProbeFingerprint) -> String {
     let lbl = fp.label ?? ""
     guard !lbl.isEmpty else { return "" }
@@ -3438,6 +3510,15 @@ private func fpCompactBadge(_ fp: ProbeFingerprint) -> String {
 private func fpHoverDetails(_ fp: ProbeFingerprint) -> String {
     var lines: [String] = []
     if let s = fp.summary, !s.isEmpty { lines.append(s) }
+    if let fm = fp.fast_mode {
+        let flbl = fm.label ?? ""
+        let fsum = fm.summary ?? ""
+        if !fsum.isEmpty {
+            lines.append("Codex Fast：\(flbl)，\(fsum)")
+        } else if !flbl.isEmpty {
+            lines.append("Codex Fast：\(flbl)")
+        }
+    }
     if let top3 = fp.top3, !top3.isEmpty {
         let rankStr = top3.map { c -> String in
             let rk = c.rank ?? 0
@@ -3535,6 +3616,9 @@ struct ProbeResults: View {
                             if let fp = r.fingerprint, r.available == true {
                                 FlowRow(hSpacing: 6, vSpacing: 4) {
                                     Tag(text: fpCompactBadge(fp), color: fpStatusColor(fp.status))
+                                    if let fm = fp.fast_mode, !fastModeCompact(fm).isEmpty {
+                                        Tag(text: fastModeCompact(fm), color: fastModeColor(fm.status))
+                                    }
                                     if let t1 = fp.top1_display, !t1.isEmpty {
                                         let scoreTxt: String = {
                                             if let p = fp.top1_prob {
@@ -3558,6 +3642,13 @@ struct ProbeResults: View {
                                     Text(sum)
                                         .appFont(.note)
                                         .foregroundStyle(fpStatusColor(fp.status) == .red || fpStatusColor(fp.status) == .orange ? fpStatusColor(fp.status) : .secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .textSelection(.enabled)
+                                }
+                                if let fm = fp.fast_mode, let fsum = fm.summary, !fsum.isEmpty {
+                                    Text("Fast：\(fsum)")
+                                        .appFont(.note)
+                                        .foregroundStyle(fm.status == "supported" ? .mint : .secondary)
                                         .fixedSize(horizontal: false, vertical: true)
                                         .textSelection(.enabled)
                                 }
@@ -3841,7 +3932,13 @@ struct StationsView: View {
                                             .appFont(.note).bold().foregroundStyle(.green)
                                         ForEach(avail, id: \.self) { m in
                                             if let fp = fpMap[m], let badge = Optional(fpCompactBadge(fp)), !badge.isEmpty {
-                                                Tag(text: "\(m) · \(badge)", color: fpStatusColor(fp.status))
+                                                let fmTail: String = {
+                                                    if let fm = fp.fast_mode, !fastModeCompact(fm).isEmpty {
+                                                        return " · \(fastModeCompact(fm))"
+                                                    }
+                                                    return ""
+                                                }()
+                                                Tag(text: "\(m) · \(badge)\(fmTail)", color: fpStatusColor(fp.status))
                                                     .help(fpHoverDetails(fp))
                                             } else {
                                                 Tag(text: m, color: .green)

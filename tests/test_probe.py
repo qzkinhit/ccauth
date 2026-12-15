@@ -1458,6 +1458,144 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(rows[0]["fingerprint"]["sig_kind"], "tink")
         self.assertEqual(rows[0]["fingerprint"]["think_tokens"], 1200)
 
+    def test_codex_fast_mode_probe_echo_billing_ratio_and_rejection(self):
+        llm_seq = [((i * 73) % 150 + 1) if i % 2 == 0 else (200 + (i * 59) % 150) for i in range(300)]
+        num_text = ", ".join(str(x) for x in llm_seq)
+        fake_fp = {
+            "status": "match", "label": "指纹吻合", "summary": "mock match",
+            "samples": 1, "submitted": 1, "parsed_numbers": 300, "total_models": 83,
+            "top1_model": "gpt-6.3-astra", "top1_display": "gpt-6.3-astra",
+            "top1_family": "GPT", "top1_score": 3.5, "top1_prob": None, "claim_rank": 1, "top3": [],
+        }
+
+        def make_sse(tier, text=num_text, in_tok=42, out_tok=320):
+            ev = {
+                "type": "response.completed",
+                "response": {
+                    "id": "r1", "status": "completed", "model": "gpt-6.3-astra", "service_tier": tier,
+                    "output": [{"type": "message", "content": [{"type": "output_text", "text": text}]}],
+                    "usage": {"input_tokens": in_tok, "output_tokens": out_tok},
+                },
+            }
+            return b"event: response.completed\ndata: " + json.dumps(ev).encode() + b"\n\ndata: [DONE]\n\n"
+
+        # Case A: Explicit service_tier=priority echo -> supported with zero extra standard control call.
+        seen_a = []
+        def ans_echo(path, body):
+            if path == "/v1/models":
+                return 200, catalog("gpt-6.3-astra")
+            if path == "/v1/responses":
+                seen_a.append(body.get("service_tier"))
+                tier = "priority" if body.get("service_tier") == "priority" else "default"
+                return 200, make_sse(tier)
+            return 404, {}
+        root_a, _ = self.relay(ans_echo)
+        cli.station_save("fast-echo", url=root_a, key=KEY, checkin_mode="none")
+        with patch.object(cli, "lmfpd_analyze_outputs", return_value=dict(fake_fp)):
+            rows_a, tbl_a = self.probe("fast-echo", targets=["gpt-6.3-astra"])
+        row_a = next(r for r in rows_a if r["site"] == "fast-echo")
+        self.assertEqual(seen_a, [None, "priority"])
+        self.assertEqual(row_a["fingerprint"]["fast_mode"]["status"], "supported")
+        self.assertEqual(row_a["fingerprint"]["fast_mode"]["method"], "service_tier_echo")
+        self.assertIn("⚡Fast", tbl_a)
+
+        # Case B: Sub2API OAuth contract (always echoes default, but bills 2.0x for priority vs 1.0x for standard).
+        cost_b = [1.0]
+        def ans_oauth(path, body):
+            if path == "/v1/models":
+                return 200, catalog("gpt-6.3-astra")
+            if path == "/v1/usage":
+                return 200, {"usage": {"total": {"cost": round(cost_b[0], 6)}}}
+            if path == "/v1/responses":
+                is_fast = body.get("service_tier") == "priority"
+                cost_b[0] += 0.026512 if is_fast else 0.013256
+                return 200, make_sse("default", in_tok=42, out_tok=320)
+            return 404, {}
+        root_b, _ = self.relay(ans_oauth)
+        cli.station_save("fast-oauth", url=root_b, key=KEY + "-b", checkin_mode="none")
+        with patch.object(cli, "lmfpd_analyze_outputs", return_value=dict(fake_fp)):
+            rows_b, _ = self.probe("fast-oauth", targets=["gpt-6.3-astra"])
+        row_b = next(r for r in rows_b if r["site"] == "fast-oauth")
+        fm_b = row_b["fingerprint"]["fast_mode"]
+        self.assertEqual(fm_b["status"], "supported")
+        self.assertEqual(fm_b["method"], "billing_ratio")
+        self.assertAlmostEqual(fm_b["cost_ratio"], 2.0, delta=0.05)
+
+        # Case C: Relay accepts priority but ignores it (echoes default & NewAPI bills 1.0x standard).
+        usage_c = [10.0]
+        def ans_ignored(path, body):
+            if path == "/v1/models":
+                return 200, catalog("gpt-6.1-sol")
+            if path == "/v1/dashboard/billing/usage":
+                return 200, {"total_usage": round(usage_c[0], 4)}
+            if path == "/v1/responses":
+                usage_c[0] += 0.1658
+                return 200, make_sse("default", in_tok=42, out_tok=320)
+            return 404, {}
+        root_c, _ = self.relay(ans_ignored)
+        cli.station_save("fast-ignored", url=root_c, key=KEY + "-c", checkin_mode="none")
+        with patch.object(cli, "lmfpd_analyze_outputs", return_value=dict(fake_fp)):
+            rows_c, _ = self.probe("fast-ignored", targets=["gpt-6.1-sol"])
+        row_c = next(r for r in rows_c if r["site"] == "fast-ignored")
+        fm_c = row_c["fingerprint"]["fast_mode"]
+        self.assertEqual(fm_c["status"], "downgraded")
+        self.assertAlmostEqual(fm_c["cost_ratio"], 1.0, delta=0.05)
+
+        # Case D: Relay explicitly rejects service_tier=priority with HTTP 400 -> model still available, Fast unsupported.
+        def ans_reject(path, body):
+            if path == "/v1/models":
+                return 200, catalog("gpt-6.2-sol")
+            if path == "/v1/responses":
+                if body.get("service_tier") == "priority":
+                    return 400, {"error": {"message": "fast mode is not allowed on this channel"}}
+                return 200, make_sse("default", in_tok=42, out_tok=320)
+            return 404, {}
+        root_d, _ = self.relay(ans_reject)
+        cli.station_save("fast-reject", url=root_d, key=KEY + "-d", checkin_mode="none")
+        with patch.object(cli, "lmfpd_analyze_outputs", return_value=dict(fake_fp)):
+            rows_d, _ = self.probe("fast-reject", targets=["gpt-6.2-sol"])
+        row_d = next(r for r in rows_d if r["site"] == "fast-reject")
+        self.assertIs(row_d["available"], True)
+        self.assertEqual(row_d["fingerprint"]["fast_mode"]["status"], "unsupported")
+        self.assertEqual(row_d["fingerprint"]["fast_mode"]["method"], "rejected")
+
+        # Verify model-catalog.json advertises Fast tiers for supported station and hides them for rejected station.
+        cat_ok = json.loads(Path(cli.codex_write_direct_catalog("fast-oauth", "gpt-6.3-astra")).read_text())
+        self.assertEqual(cat_ok["models"][0]["additional_speed_tiers"], ["fast"])
+        self.assertEqual(cat_ok["models"][0]["service_tiers"][0]["id"], "priority")
+        cat_no = json.loads(Path(cli.codex_write_direct_catalog("fast-reject", "gpt-6.2-sol")).read_text())
+        self.assertEqual(cat_no["models"][0]["additional_speed_tiers"], [])
+        self.assertEqual(cat_no["models"][0]["service_tiers"], [])
+
+    def test_codex_fast_toggle_config_and_direct_passthrough(self):
+        root, _ = self.relay(lambda p, b: (200, catalog("gpt-6.3-astra")) if b is None else (200, RESP_OK))
+        cli.station_save("fast-relay", url=root, key=KEY, checkin_mode="none")
+        with patch.object(cli, "codex_install") as mock_install, \
+             patch.object(cli, "codex_router_alive", return_value=False):
+            with contextlib.redirect_stdout(io.StringIO()):
+                cli.ccmd_use_direct("fast-relay", model="gpt-6.3-astra")
+            cfg_off = Path(cli.codex_config_path()).read_text()
+            self.assertIn(root + "/v1", cfg_off)
+            self.assertNotIn('service_tier = "priority"', cfg_off)
+            self.assertIs(cli.gui_state()["codex"]["fast_mode"], False)
+
+            with patch.object(cli, "codex_router_alive", return_value=True):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    cli.ccmd_fast("on")
+            cfg_on = Path(cli.codex_config_path()).read_text()
+            self.assertIn(cli.CODEX_ROUTER_URL, cfg_on)
+            self.assertIn('service_tier = "priority"', cfg_on)
+            self.assertIs(cli.gui_state()["codex"]["fast_mode"], True)
+            mock_install.assert_called_with(True)
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                cli.ccmd_fast("off")
+            cfg_restored = Path(cli.codex_config_path()).read_text()
+            self.assertIn(root + "/v1", cfg_restored)
+            self.assertNotIn('service_tier = "priority"', cfg_restored)
+            self.assertIs(cli.gui_state()["codex"]["fast_mode"], False)
+            mock_install.assert_called_with(False)
+
 
 if __name__ == "__main__":
     unittest.main()

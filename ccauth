@@ -40,7 +40,7 @@ if os.name == "nt":
 else:
     import fcntl
 
-VERSION = "1.9.2"
+VERSION = "1.9.3"
 NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
 RESERVED = {"save", "use", "list", "ls", "status", "current", "rm", "remove",
             "help", "version", "path", "gemini", "agy", "official", "codex", "state", "collab",
@@ -5632,8 +5632,10 @@ def codex_backup_official_auth():
 
 def ccmd_use_official(name=None):
     st = codex_state()
-    if st.get("enabled"):
+    was_enabled = bool(st.get("enabled"))
+    if was_enabled or codex_router_alive():
         codex_install(False)
+    if was_enabled:
         codex_restore()
         st = codex_state()
         st["enabled"] = False
@@ -5879,7 +5881,34 @@ def _codex_catalog_sources(orig_path=None):
     return template, known_rich, ccs, orig, cache
 
 
-def _codex_enrich_catalog_entry(base_entry, slug, priority, description=None, keep_display_name=False):
+CODEX_DEFAULT_SERVICE_TIERS = [
+    {
+        "id": "priority",
+        "name": "Fast",
+        "description": "1.5x speed, increased usage",
+    }
+]
+
+
+def _is_codex_fast_model(model):
+    low = (model or "").lower()
+    if not low or any(x in low for x in ("gemini", "claude", "deepseek", "grok", "qwen", "llama", "kimi", "minimax")):
+        return False
+    return bool(re.search(r"(?:sol|astra|gpt-[456]|codex-(?:mini|max|spark|\d))", low))
+
+
+def _probe_model_fast_status(station_name, model):
+    if not station_name or not model:
+        return None
+    for r in probe_state().get("results") or []:
+        if r.get("site") == station_name and r.get("model") == model and r.get("available") is True:
+            fm = (r.get("fingerprint") or {}).get("fast_mode")
+            if isinstance(fm, dict) and fm.get("status"):
+                return str(fm["status"])
+    return None
+
+
+def _codex_enrich_catalog_entry(base_entry, slug, priority, description=None, keep_display_name=False, enable_fast=None):
     e = copy.deepcopy(base_entry)
     e["slug"] = slug
     e["visibility"] = "list"
@@ -5895,6 +5924,14 @@ def _codex_enrich_catalog_entry(base_entry, slug, priority, description=None, ke
         e["default_reasoning_level"] = "medium"
     e["supports_reasoning_effort_updates"] = True
     e["supports_reasoning_summaries"] = True
+    want_fast = _is_codex_fast_model(slug) if enable_fast is None else bool(enable_fast)
+    if want_fast:
+        e["additional_speed_tiers"] = ["fast"]
+        e["service_tiers"] = copy.deepcopy(CODEX_DEFAULT_SERVICE_TIERS)
+    else:
+        e["additional_speed_tiers"] = []
+        e["service_tiers"] = []
+    e.setdefault("default_service_tier", None)
     mods = list(e.get("input_modalities") or ["text"])
     if "image" not in mods:
         mods.append("image")
@@ -5905,7 +5942,7 @@ def _codex_enrich_catalog_entry(base_entry, slug, priority, description=None, ke
 
 def codex_write_direct_catalog(station_name, active_model, st=None):
     """Build ~/.ccauth/codex/model-catalog.json for pure third-party direct mode so Codex App
-    exposes configurable reasoning effort (low..ultra) even when the relay's /v1/models omits metadata."""
+    exposes configurable reasoning effort (low..ultra) and Fast speed tiers even when the relay's /v1/models omits metadata."""
     st = st if st is not None else codex_state()
     template, known_rich, _, _, _ = _codex_catalog_sources(st.get("orig_catalog"))
     models = []
@@ -5926,9 +5963,12 @@ def codex_write_direct_catalog(station_name, active_model, st=None):
                     if station_name else tt("Direct relay model (ccauth)", "中转直连模型（ccauth）"))
     for i, slug in enumerate(models):
         rich = known_rich.get(slug)
+        fm_st = _probe_model_fast_status(station_name, slug)
+        en_fast = False if fm_st in ("unsupported", "downgraded") else _is_codex_fast_model(slug)
         e = _codex_enrich_catalog_entry(rich or template, slug, i,
                                         description=None if rich else desc_default,
-                                        keep_display_name=bool(rich))
+                                        keep_display_name=bool(rich),
+                                        enable_fast=en_fast)
         out.append(e)
     path = codex_catalog_path()
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -6045,6 +6085,10 @@ def codex_sync(quiet=False, force=False):
         changed_state = True
     if changed_state:
         codex_state_save(st)
+    if st.get("fast_mode"):
+        lines = _toml_set(lines, None, "service_tier", "priority")
+    elif _toml_get(lines, None, "service_tier") in ("priority", "fast"):
+        lines = _toml_del(lines, None, "service_tier")
     cat = codex_write_catalog(st)
     if cat and cat_now != cat:
         lines = _toml_set(lines, None, "model_catalog_json", cat)
@@ -6267,6 +6311,7 @@ def codex_router():
     cooled = {}
     unsupported = {}
     effort_cap = {}   # (upstream, model) -> (strongest effort it accepted, until)
+    fast_refused = {}  # (target, model) -> until timestamp when service_tier=priority was rejected
     route_cool = {}   # (route name, model) -> time until which to_routes tries it only as a last resort
     rr = [0]          # round-robin counter for requests that carry no session id
     inflight = {}     # route name -> replies of this router now streaming through that key
@@ -6378,7 +6423,10 @@ def codex_router():
             if t == "response.output_text.delta" and sum(len(x) for x in reply) < 300:
                 reply.append(ev.get("delta") or "")
             elif t in ("response.completed", "response.done", "response.incomplete"):
-                self.note_usage((ev.get("response") or {}).get("usage"), rec)
+                resp_o = ev.get("response") or {}
+                self.note_usage(resp_o.get("usage"), rec)
+                if resp_o.get("service_tier"):
+                    rec["resp_service_tier"] = str(resp_o["service_tier"]).strip().lower()
             elif t in ("response.failed", "error"):
                 err = (ev.get("response") or {}).get("error") or ev.get("error") or ev
                 rec["error"] = json.dumps(err, ensure_ascii=False)[:300]
@@ -6398,6 +6446,15 @@ def codex_router():
                 return opener.open(req, timeout=1800)
             except urllib.error.HTTPError as e:
                 return e
+            except urllib.error.URLError:
+                spx = None if px else system_https_proxy()
+                if spx:
+                    op2 = urllib.request.build_opener(urllib.request.ProxyHandler({"http": spx, "https": spx}))
+                    try:
+                        return op2.open(req, timeout=1800)
+                    except urllib.error.HTTPError as e2:
+                        return e2
+                raise
 
         def route(self, body):
             st = codex_state()
@@ -6410,10 +6467,14 @@ def codex_router():
                    "path": self.path.split("?")[0], "asked": model, "model": model, "route": "", "tries": [],
                    "ok": None, "status": None, "user": codex_user_text(j)[:200] if j else "",
                    "agent": self.headers.get(CODEX_SPAWN_HEADER[0]) or ""}
+            if isinstance(j, dict) and j.get("service_tier"):
+                rec["service_tier"] = str(j["service_tier"]).strip().lower()
             hdr = {k: v for k, v in self.headers.items()
                    if k.lower() not in ("host", "content-length", "accept-encoding", "connection")}
             try:
-                if model.lower().startswith("gemini"):
+                if not st.get("enabled") and st.get("active_mode") == "direct":
+                    self.to_upstream(st, j, body, hdr, rec)
+                elif model.lower().startswith("gemini"):
                     self.to_relay(st, j, hdr, rec)
                 elif st.get("routes"):
                     self.to_routes(st, j, body, hdr, rec)
@@ -6430,35 +6491,40 @@ def codex_router():
                     record(rec)
 
         def to_upstream(self, st, j, body, hdr, rec):
-            up = (st.get("upstream") or "").rstrip("/")
-            rec["route"] = "upstream"
+            direct_only = (not st.get("enabled") and st.get("active_mode") == "direct")
+            up = ((st.get("direct_url") if direct_only else None) or st.get("upstream") or "").rstrip("/")
+            rec["route"] = ("direct-fast" if direct_only and st.get("fast_mode") else "upstream")
             if not up:
                 rec["status"] = 502
                 return self.send_json(502, {"error": {"message": "ccauth codex: no upstream recorded yet"}})
             path = self.path[3:] if self.path.startswith("/v1") and up.endswith("/v1") else self.path
             model = j.get("model") or ""
-            alias = CODEX_ALIASES.get(model)
-            if alias:
-                model = sub_model(st) if alias == "@subagent" else alias
-            sub = sub_model(st)
-            # The asked model and its sibling first, then the subagent model and its sibling.
-            tries = []
-            for t in ([model, sub] if sub and model and sub != model else [model or ""]):
-                for c in (t,) + CODEX_MODEL_SIBLINGS.get(t, ()):
-                    if c not in tries:
-                        tries.append(c)
-            now = time.time()
-            tries = [m for m in tries if unsupported.get((up, m), 0) <= now] or tries[-1:]
-            if model and tries[0] != model:
-                rec["note"] = tt(f"{model} is not offered by this provider; using {tries[0]}",
-                                 f"当前服务商不支持 {model}，改用 {tries[0]}")
-            # Spawned subagents run at the configured effort, whatever the spawning agent asked for.
-            # A model picked in Codex itself carries no subagent header and keeps its own effort.
-            spawned = (self.headers.get(CODEX_SPAWN_HEADER[0]) or "") == CODEX_SPAWN_HEADER[1]
-            want = codex_effort(st) if (spawned and j and self.command == "POST" and "/responses" in path and
-                                        not any(b in (j.get("model") or "").lower() for b in CODEX_BACKGROUND)) else None
-            if want:
-                rec["effort_asked"] = (j.get("reasoning") or {}).get("effort")
+            if direct_only:
+                tries = [model or ""]
+                want = None
+            else:
+                alias = CODEX_ALIASES.get(model)
+                if alias:
+                    model = sub_model(st) if alias == "@subagent" else alias
+                sub = sub_model(st)
+                # The asked model and its sibling first, then the subagent model and its sibling.
+                tries = []
+                for t in ([model, sub] if sub and model and sub != model else [model or ""]):
+                    for c in (t,) + CODEX_MODEL_SIBLINGS.get(t, ()):
+                        if c not in tries:
+                            tries.append(c)
+                now = time.time()
+                tries = [m for m in tries if unsupported.get((up, m), 0) <= now] or tries[-1:]
+                if model and tries[0] != model:
+                    rec["note"] = tt(f"{model} is not offered by this provider; using {tries[0]}",
+                                     f"当前服务商不支持 {model}，改用 {tries[0]}")
+                # Spawned subagents run at the configured effort, whatever the spawning agent asked for.
+                # A model picked in Codex itself carries no subagent header and keeps its own effort.
+                spawned = (self.headers.get(CODEX_SPAWN_HEADER[0]) or "") == CODEX_SPAWN_HEADER[1]
+                want = codex_effort(st) if (spawned and j and self.command == "POST" and "/responses" in path and
+                                            not any(b in (j.get("model") or "").lower() for b in CODEX_BACKGROUND)) else None
+                if want:
+                    rec["effort_asked"] = (j.get("reasoning") or {}).get("effort")
             dirty, i = False, 0
             while i < len(tries):
                 m = tries[i]
@@ -6474,6 +6540,15 @@ def codex_router():
                         j["reasoning"] = dict(j.get("reasoning") or {}, effort=eff)
                         dirty = True
                     rec["effort"] = eff
+                injected_fast = False
+                if (st.get("fast_mode") and self.command == "POST" and "/responses" in path
+                        and isinstance(j, dict) and _is_codex_fast_model(m)
+                        and fast_refused.get((up, m), 0) <= time.time()):
+                    if j.get("service_tier") not in ("priority", "fast"):
+                        j["service_tier"] = "priority"
+                        dirty = True
+                        injected_fast = True
+                    rec["service_tier"] = "priority"
                 if dirty:
                     body = json.dumps(j).encode()
                     dirty = False
@@ -6481,6 +6556,19 @@ def codex_router():
                 code = code_of(r)
                 rec["tries"].append([m or "-", code])
                 rec["model"], rec["status"] = m, code
+                if injected_fast and code in (400, 403, 422):
+                    raw = r.read()
+                    if _probe_is_service_tier_rejection(code, raw, None):
+                        fast_refused[(up, m)] = time.time() + CODEX_UNSUPPORTED_SECONDS
+                        j.pop("service_tier", None)
+                        rec.pop("service_tier", None)
+                        rec["note"] = tt("Fast tier rejected, retried standard", "Fast 档被拒，已自动回退普通档")
+                        dirty = True
+                        log("upstream", m, "fast tier rejected -> retry standard")
+                        continue
+                    rec["error"] = raw[:300].decode("utf-8", "replace")
+                    log("upstream", self.command, rec["path"], m or "-", code)
+                    return self.send_raw(code, raw, r.headers.get("Content-Type"))
                 # NewAPI relays answer 503 "no available channel for model X" when the group has no channel
                 # for that model (AgentRouter for gpt-6.1-sol in Dec 2026). Such a 503 moves on to the next
                 # model in the same way as a 404.
@@ -6585,9 +6673,11 @@ def codex_router():
         def route_once(self, e, path, j, body, base_hdr, want, rewrite, rec):
             """One route, with effort steps when the site refuses the effort. None when the reply went
             to Codex, else (status, body, content type, busy) for the caller to try the next route."""
+            st_now = codex_state()
             url, key = e["ep"]
             m, tag = e["model"], f"{e['name']}:{e['model']}"
             while True:
+                injected_fast = False
                 if rewrite:
                     j["model"] = m
                     if want:
@@ -6597,6 +6687,12 @@ def codex_router():
                             eff = cap[0]
                         j["reasoning"] = dict(j.get("reasoning") or {}, effort=eff)
                         rec["effort"] = eff
+                    if (st_now.get("fast_mode") and "/responses" in path and _is_codex_fast_model(m)
+                            and fast_refused.get((e["name"], m), 0) <= time.time()):
+                        if j.get("service_tier") not in ("priority", "fast"):
+                            j["service_tier"] = "priority"
+                            injected_fast = True
+                        rec["service_tier"] = "priority"
                     body = json.dumps(j).encode()
                 r, raw, ctype = None, b"", None
                 try:
@@ -6606,6 +6702,16 @@ def codex_router():
                     code, raw = None, repr(ex)[:300].encode()
                 rec["tries"].append([tag, code or "net"])
                 rec["model"], rec["status"] = m, code
+                if injected_fast and code in (400, 403, 422) and r is not None:
+                    raw = r.read()
+                    if _probe_is_service_tier_rejection(code, raw, None):
+                        fast_refused[(e["name"], m)] = time.time() + CODEX_UNSUPPORTED_SECONDS
+                        j.pop("service_tier", None)
+                        rec.pop("service_tier", None)
+                        log("route", tag, "fast tier rejected -> retry standard")
+                        continue
+                    ctype = r.headers.get("Content-Type")
+                    r = None
                 if code == 200:
                     ctype = r.headers.get("Content-Type")
                     head, err = (codex_peek_stream(r, CODEX_PEEK_FIRST_EVENT) if "event-stream" in (ctype or "")
@@ -6961,21 +7067,32 @@ def ccmd_on(main_model=None, relay=None):
 
 def ccmd_off():
     st = codex_state()
-    codex_install(False)
-    if st.get("enabled"):
+    was_enabled = bool(st.get("enabled"))
+    if was_enabled:
+        codex_install(False)
         codex_restore()
     st["enabled"] = False
     direct_name = st.get("direct_station")
     if direct_name and codex_route_endpoint(direct_name):
         base_url, api_key = codex_route_endpoint(direct_name)
         chosen = st.get("direct_model") or st.get("ccswitch_model") or "gpt-6.1-sol"
-        _codex_write_direct_files(base_url, api_key, chosen, st, station_name=direct_name)
         st["active_mode"] = "direct"
         st["direct_url"] = base_url
+        st["upstream"] = base_url
         codex_state_save(st)
+        _codex_write_direct_files(base_url, api_key, chosen, st, station_name=direct_name)
+        if st.get("fast_mode"):
+            codex_install(True)
+            for _ in range(20):
+                if codex_router_alive():
+                    break
+                time.sleep(0.25)
+        else:
+            codex_install(False)
         print(tt(f"Codex split routing turned off; restored direct third-party relay {direct_name} ({chosen}).",
                  f"Codex 分流已关闭，已恢复纯第三方中转直连：{direct_name}（{chosen}）"))
         return
+    codex_install(False)
     cpath = codex_config_path()
     has_provider = False
     if os.path.exists(cpath):
@@ -7055,7 +7172,13 @@ def ccmd_status(header=True):
     if mode == "direct":
         print(tt("  Direct station: ", "  直连站点   ") + f"{st.get('direct_station') or '?'} ({st.get('direct_url') or st.get('upstream') or '?'})")
         print(tt("  Direct model:   ", "  直连模型   ") + str(st.get("direct_model") or st.get("ccswitch_model") or "?"))
-        print(tt("  Local router:   ", "  本地分流   ") + tt("off (direct connection)", "未运行（纯直连模式）"))
+        print(tt("  Fast mode:      ", "  Fast 模式  ") + (tt("on (service_tier=priority)", "已开启（自动注入 service_tier=priority）")
+              if st.get("fast_mode") else tt("off", "未开启")))
+        if st.get("fast_mode"):
+            print(tt("  Local proxy:    ", "  本地转发   ") + (tt("running (:18766, Fast passthrough)", "运行中 (127.0.0.1:18766，Fast 透明转发)")
+                  if codex_router_alive() else tt("stopped", "未运行")))
+        else:
+            print(tt("  Local router:   ", "  本地分流   ") + tt("off (direct connection)", "未运行（纯直连模式）"))
         return
     sub = st["subagent"]
     if sub == "follow":
@@ -7150,7 +7273,9 @@ def ccmd_rm_station(name):
 
 
 def _codex_write_direct_files(base_url, api_key, model, st, station_name=None):
-    """Write ~/.codex/auth.json + ~/.codex/config.toml directly for pure third-party relay (CC Switch style, no local router)."""
+    """Write ~/.codex/auth.json + ~/.codex/config.toml directly for pure third-party relay (CC Switch style).
+    When fast_mode is enabled, routes through the local ccauth Fast passthrough proxy so Codex Desktop App
+    (which hides the lightning button and sends serviceTier=null for API-key auth) still sends service_tier=priority."""
     codex_dir = os.path.dirname(codex_config_path())
     os.makedirs(codex_dir, exist_ok=True)
     _write_private(codex_auth_path(), json.dumps({"OPENAI_API_KEY": api_key}, indent=2, ensure_ascii=False) + "\n")
@@ -7164,6 +7289,10 @@ def _codex_write_direct_files(base_url, api_key, model, st, station_name=None):
 
     lines = _toml_set(lines, None, "model_provider", "custom")
     lines = _toml_set(lines, None, "model", model)
+    if st.get("fast_mode"):
+        lines = _toml_set(lines, None, "service_tier", "priority")
+    elif _toml_get(lines, None, "service_tier") in ("priority", "fast"):
+        lines = _toml_del(lines, None, "service_tier")
     cat_now = _toml_get(lines, None, "model_catalog_json")
     if cat_now and cat_now != codex_catalog_path() and not st.get("orig_catalog"):
         st["orig_catalog"] = cat_now
@@ -7172,11 +7301,12 @@ def _codex_write_direct_files(base_url, api_key, model, st, station_name=None):
         lines = _toml_set(lines, None, "model_catalog_json", cat)
     lines = _toml_del(lines, "[agents]", "default_subagent_model")
 
+    eff_base = CODEX_ROUTER_URL if st.get("fast_mode") else base_url
     header = "[model_providers.custom]"
     lines = _toml_set(lines, header, "name", "custom")
     lines = _toml_set(lines, header, "wire_api", "responses")
     lines = _toml_set_raw(lines, header, "requires_openai_auth", "true")
-    lines = _toml_set(lines, header, "base_url", base_url)
+    lines = _toml_set(lines, header, "base_url", eff_base)
     lines = _toml_set_raw(lines, header, "supports_websockets", "false")
     lines = _toml_del(lines, header, "experimental_bearer_token")
 
@@ -7184,6 +7314,80 @@ def _codex_write_direct_files(base_url, api_key, model, st, station_name=None):
     with open(tmp, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
     os.replace(tmp, cpath)
+
+
+def ccmd_fast(val):
+    """Enable or disable Codex Fast Mode (service_tier=priority) for CLI and Codex Desktop App."""
+    low = (val or "").strip().lower()
+    if low in ("on", "true", "1", "yes", "fast", "priority"):
+        on = True
+    elif low in ("off", "false", "0", "no", "default", "standard"):
+        on = False
+    else:
+        agy_die("Use 'ccauth codex fast on' or 'ccauth codex fast off'.",
+                "请使用 ccauth codex fast on 或 ccauth codex fast off")
+    st = codex_state()
+    st["fast_mode"] = on
+    codex_state_save(st)
+
+    if st.get("enabled"):
+        codex_sync(quiet=True, force=True)
+        if not codex_router_alive():
+            codex_install(True)
+    elif st.get("active_mode") == "direct" and st.get("direct_station"):
+        # Honor whichever station ~/.codex/config.toml is currently pointing to (e.g. switched via CC Switch).
+        cur_cfg_url = ""
+        if os.path.exists(codex_config_path()):
+            try:
+                clines = _read_text(codex_config_path()).split("\n")
+                mp = _toml_get(clines, None, "model_provider") or "custom"
+                cur_cfg_url = (_toml_get(clines, f"[model_providers.{mp}]", "base_url") or "").rstrip("/")
+            except OSError:
+                cur_cfg_url = ""
+        if cur_cfg_url and cur_cfg_url != CODEX_ROUTER_URL:
+            for sn in station_names():
+                ep_s = codex_route_endpoint(sn)
+                if ep_s and ep_s[0].rstrip("/") == cur_cfg_url:
+                    st["direct_station"] = sn
+                    st["direct_url"] = ep_s[0]
+                    st["upstream"] = ep_s[0]
+                    break
+        ep = codex_route_endpoint(st["direct_station"])
+        if ep:
+            base_url, api_key = ep
+            chosen = st.get("direct_model") or st.get("ccswitch_model") or "gpt-6.3-astra"
+            st["direct_url"] = base_url
+            st["upstream"] = base_url
+            codex_state_save(st)
+            _codex_write_direct_files(base_url, api_key, chosen, st, station_name=st["direct_station"])
+            if on:
+                codex_install(True)
+                for _ in range(20):
+                    if codex_router_alive():
+                        break
+                    time.sleep(0.25)
+            else:
+                codex_install(False)
+    else:
+        cpath = codex_config_path()
+        if os.path.exists(cpath):
+            with open(cpath, encoding="utf-8") as f:
+                lines = f.read().split("\n")
+            if on:
+                lines = _toml_set(lines, None, "service_tier", "priority")
+            elif _toml_get(lines, None, "service_tier") in ("priority", "fast"):
+                lines = _toml_del(lines, None, "service_tier")
+            tmp = cpath + ".ccauth-tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write("\n".join(lines))
+            os.replace(tmp, cpath)
+
+    if on:
+        print(tt("Codex Fast Mode enabled (service_tier=priority for CLI and Codex Desktop App).",
+                 "已开启 Codex Fast 模式（桌面端经本地透明转发自动注入 service_tier=priority，CLI 同步生效，新开会话即可体验）"))
+    else:
+        print(tt("Codex Fast Mode disabled (restored standard service tier).",
+                 "已关闭 Codex Fast 模式，已恢复普通档位"))
 
 
 def ccmd_use_direct(name, model=None):
@@ -7196,7 +7400,7 @@ def ccmd_use_direct(name, model=None):
     gpt_probed = [m for m in probed if not m.lower().startswith("gemini")]
     chosen = (model or "").strip()
     if not chosen:
-        for pref in ("gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6-astra"):
+        for pref in ("gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6-astra"):
             if pref in gpt_probed:
                 chosen = pref
                 break
@@ -7204,11 +7408,9 @@ def ccmd_use_direct(name, model=None):
             chosen = (gpt_probed or probed or ["gpt-6.1-sol"])[0]
 
     st = codex_state()
-    if st.get("enabled") or codex_router_alive():
+    if st.get("enabled") or (codex_router_alive() and not st.get("fast_mode")):
         codex_install(False)
     codex_backup_official_auth()
-
-    _codex_write_direct_files(base_url, api_key, chosen, st, station_name=name)
 
     cur = codex_enabled_stations(st)
     if name not in cur:
@@ -7224,6 +7426,14 @@ def ccmd_use_direct(name, model=None):
     st["had_no_model_provider"] = False
     st.pop("saved_thirdparty_provider", None)
     codex_state_save(st)
+
+    _codex_write_direct_files(base_url, api_key, chosen, st, station_name=name)
+    if st.get("fast_mode"):
+        codex_install(True)
+        for _ in range(20):
+            if codex_router_alive():
+                break
+            time.sleep(0.25)
 
     print(tt(f"Switched Codex to pure third-party direct relay (routing OFF): {name} ({base_url}), model={chosen}.",
              f"Codex 已切换为纯第三方中转直连（不开分流）：{name}（{base_url}），模型：{chosen}"))
@@ -7473,6 +7683,8 @@ def codex_main(argv):
             die("needs_arg", cmd="codex direct <station> [--model MODEL]")
     elif cmd == "direct-model" and len(rest) == 1:
         ccmd_direct_model(rest[0])
+    elif cmd == "fast" and len(rest) == 1:
+        ccmd_fast(rest[0])
     elif cmd == "route-top":
         model = _opt(rest, "--model")
         if len(rest) == 1:
@@ -10786,7 +10998,7 @@ def _probe_routes(model, challenge=None):
                        ("max_completion_tokens" if gpt else "max_tokens"): PROBE_OUTPUT_CAP}
 
 
-def _probe_http_ex(site, path, body, cursor=None, expected_count=0):
+def _probe_http_ex(site, path, body, cursor=None, expected_count=0, timeout=None):
     # curl enforces a wall-clock deadline even for streams that keep sending keepalives.
     # Header input goes through stdin so credentials never enter the process arguments.
     key = site["key"]
@@ -10803,7 +11015,8 @@ def _probe_http_ex(site, path, body, cursor=None, expected_count=0):
     headers.append("User-Agent: " + ua)
     stream_gem = path.startswith("/v1beta/") and ":streamGenerateContent" in path
     stream_resp = stream_gem or (path == PROBE_RESPONSES and isinstance(body, dict) and bool(body.get("stream")))
-    base_args = ["curl", "-q", "--silent", "--globoff", "--max-time", str(PROBE_TIMEOUT),
+    req_timeout = PROBE_TIMEOUT if timeout is None else timeout
+    base_args = ["curl", "-q", "--silent", "--globoff", "--max-time", str(req_timeout),
                  "--max-filesize", "8388608", "--header", "@-"]
     if stream_resp:
         base_args.extend(["--no-buffer", "--include"])
@@ -10937,6 +11150,8 @@ def _probe_http_ex(site, path, body, cursor=None, expected_count=0):
                                 s_meta["response_model"] = resp_obj["model"]
                             if isinstance(resp_obj.get("usage"), dict):
                                 s_meta["usage"] = resp_obj["usage"]
+                            if kind in ("response.completed", "response.incomplete") and resp_obj.get("service_tier"):
+                                s_meta["response_service_tier"] = str(resp_obj["service_tier"]).strip().lower()
                         if kind in ("response.completed", "response.incomplete", "response.failed", "error") or ev.get("error"):
                             early_stop = True
                             break
@@ -10984,7 +11199,7 @@ def _probe_http_ex(site, path, body, cursor=None, expected_count=0):
 
         try:
             proc = subprocess.run(args, input=("\n".join(headers) + "\n").encode(), stdout=subprocess.PIPE,
-                                  stderr=subprocess.DEVNULL, timeout=PROBE_TIMEOUT + 1)
+                                  stderr=subprocess.DEVNULL, timeout=req_timeout + 1)
         except subprocess.TimeoutExpired:
             return None, b"", tt("Request timed out", "请求超时"), {}
         except OSError:
@@ -11008,10 +11223,13 @@ def _probe_http(site, path, body, cursor=None):
 
 
 def _probe_extract_meta(path, doc, elapsed_ms=0, stream_meta=None):
-    """Extract assistant text, echoed model, token usage, cryptographic signature, and decode speed."""
+    """Extract assistant text, echoed model, token usage, cryptographic signature, service_tier, and decode speed."""
     s_meta = stream_meta or {}
     text_parts = []
     resp_model = s_meta.get("response_model") or ""
+    resp_service_tier = str(s_meta.get("response_service_tier") or "").strip().lower()
+    in_tok = 0
+    cached_tok = 0
     out_tok = 0
     think_tok = None
     has_breakdown = False
@@ -11020,6 +11238,8 @@ def _probe_extract_meta(path, doc, elapsed_ms=0, stream_meta=None):
     if isinstance(doc, dict):
         if path == PROBE_RESPONSES:
             resp_model = resp_model or str(doc.get("model") or "")
+            if not resp_service_tier and doc.get("service_tier"):
+                resp_service_tier = str(doc.get("service_tier")).strip().lower()
             if isinstance(doc.get("output"), list):
                 for item in doc["output"]:
                     if not isinstance(item, dict):
@@ -11032,6 +11252,10 @@ def _probe_extract_meta(path, doc, elapsed_ms=0, stream_meta=None):
                 text_parts.append(doc["output_text"])
             usage = doc.get("usage") if isinstance(doc.get("usage"), dict) else (s_meta.get("usage") or {})
             if isinstance(usage, dict):
+                in_tok = int(usage.get("input_tokens") or 0)
+                in_det = usage.get("input_tokens_details")
+                if isinstance(in_det, dict):
+                    cached_tok = int(in_det.get("cached_tokens") or 0)
                 out_tok = int(usage.get("output_tokens") or 0)
                 det = usage.get("output_tokens_details")
                 if isinstance(det, dict) and "reasoning_tokens" in det:
@@ -11116,6 +11340,9 @@ def _probe_extract_meta(path, doc, elapsed_ms=0, stream_meta=None):
     return {
         "text": text,
         "response_model": resp_model,
+        "response_service_tier": resp_service_tier,
+        "in_tokens": in_tok,
+        "cached_tokens": cached_tok,
         "out_tokens": out_tok,
         "think_tokens": think_tok,
         "has_usage_breakdown": has_breakdown,
@@ -11261,10 +11488,12 @@ def _probe_problem(code, raw, doc, transport_error, path):
         return tt("Rate limited", "请求限流"), "rate"
     if transport_error:
         return transport_error, "net"
+    if any(s in text for s in (
+            "only allows codex", "codex official client", "client not allowed",
+            "官方交互式编程客户端", "仅支持最新官方", "仅支持官方")) and (code in (200, 400, 403) or code is None):
+        return tt("Requires official Codex client", "仅允许官方 Codex 客户端"), "codex_cli_required"
     if code in (401, 403):
-        if code == 403 and any(s in text for s in (
-                "only allows codex", "codex official client", "client not allowed",
-                "官方交互式编程客户端", "仅支持最新官方", "仅支持官方", "codex client")):
+        if code == 403 and "codex client" in text:
             return tt("Requires official Codex client", "仅允许官方 Codex 客户端"), "codex_cli_required"
         return (tt("Invalid credentials", "凭据未通过验证") if code == 401 else tt("Access denied", "访问被拒")), "auth"
     if code == 404:
@@ -11297,12 +11526,12 @@ class ProbeOrigin:
             time.sleep(delay)
         started = time.monotonic()
         code, raw, error, s_meta = _probe_http_ex(site, path, body, cursor, expected_count=expected_count)
-        if body is not None and PROBE_INTERVAL > 0:
-            if code == 429 and b"rps limit" in raw[:512].lower():
+        if PROBE_INTERVAL > 0:
+            if body is not None and code == 429 and b"rps limit" in raw[:512].lower():
                 time.sleep(2.1)
                 started = time.monotonic()
                 code, raw, error, s_meta = _probe_http_ex(site, path, body, cursor, expected_count=expected_count)
-            elif code in (502, 503, 504):
+            elif body is not None and code in (502, 503, 504):
                 time.sleep(1.8)
                 started = time.monotonic()
                 code, raw, error, s_meta = _probe_http_ex(site, path, body, cursor, expected_count=expected_count)
@@ -11351,100 +11580,556 @@ class ProbeOrigin:
             seen.add(cursor)
 
 
-def _probe_via_codex_cli(site, model, challenge):
+def _probe_is_service_tier_rejection(code, raw, doc=None, err_text=""):
+    """Return True if an upstream explicitly rejected the service_tier=priority/fast request parameter."""
+    parts = []
+    if raw:
+        parts.append(raw[:4096].decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)[:4096])
+    if doc:
+        parts.append(json.dumps(doc, ensure_ascii=False))
+    if err_text:
+        parts.append(str(err_text))
+    text = re.sub(r"[_-]", " ", " ".join(parts).lower())
+    if not text:
+        return False
+    if any(s in text for s in ("only allows codex", "codex official client", "client not allowed",
+                                "官方交互式编程客户端", "仅支持最新官方", "仅支持官方")):
+        return False
+    if any(s in text for s in ("service tier", "fast mode", "fast tier", "priority tier", "priority processing")):
+        return True
+    if code in (400, 422) and any(s in text for s in ("unsupported parameter", "unknown parameter", "invalid parameter")):
+        return True
+    return False
+
+
+def _probe_usage_snapshot(site, usage_cache):
+    """Read cumulative API key spend for Fast Mode billing-ratio check (Sub2API /v1/usage or NewAPI billing/usage)."""
+    ckey = (site["root"], site["key"])
+    kind = usage_cache.get(ckey, "probe")
+    if kind is None:
+        return None
+
+    def try_sub2api():
+        code, raw, err, _ = _probe_http_ex(site, "/v1/usage", None, timeout=8)
+        if code == 200 and raw:
+            try:
+                d = json.loads(raw)
+            except (ValueError, RecursionError):
+                return None, False
+            if isinstance(d, dict):
+                tot = (d.get("usage") or {}).get("total") or {}
+                for k in ("cost", "actual_cost"):
+                    if isinstance(tot.get(k), (int, float)):
+                        return float(tot[k]), True
+                for k in ("remaining", "balance"):
+                    if isinstance(d.get(k), (int, float)):
+                        return -float(d[k]), True
+        return None, code in (404, 405, 501)
+
+    def try_newapi():
+        code, raw, err, _ = _probe_http_ex(site, "/v1/dashboard/billing/usage", None, timeout=8)
+        if code == 200 and raw:
+            try:
+                d = json.loads(raw)
+            except (ValueError, RecursionError):
+                return None, False
+            if isinstance(d, dict) and isinstance(d.get("total_usage"), (int, float)):
+                return float(d["total_usage"]), True
+        return None, code in (404, 405, 501)
+
+    if kind == "sub2api":
+        val, _ = try_sub2api()
+        return val
+    if kind == "newapi":
+        val, _ = try_newapi()
+        return val
+
+    val, ok_or_miss = try_sub2api()
+    if val is not None:
+        usage_cache[ckey] = "sub2api"
+        return val
+    val2, _ = try_newapi()
+    if val2 is not None:
+        usage_cache[ckey] = "newapi"
+        return val2
+    if ok_or_miss:
+        usage_cache[ckey] = None
+    return None
+
+
+def _probe_weighted_units(meta):
+    in_tok = int((meta or {}).get("in_tokens") or 0)
+    cached_tok = int((meta or {}).get("cached_tokens") or 0)
+    out_tok = int((meta or {}).get("out_tokens") or 0)
+    uncached = max(0, in_tok - cached_tok)
+    return max(1.0, uncached + 0.06 * cached_tok + 5.2 * out_tok)
+
+
+def _probe_via_codex_cli(site, model, challenge, service_tier=None):
     """Fallback probe using the genuine locally installed official `codex exec` CLI (zero spoofing)
-    for relays that reject direct HTTP clients and only allow official Codex CLI/App."""
+    for relays that reject direct HTTP clients and only allow official Codex CLI/App.
+    Uses a read-only ephemeral localhost pass-through observer (zero header/body mutation) so we
+    capture exact response service_tier, response model, usage breakdown, TTFT, and decode speed."""
     cbin = _find_codex_binary()
     if not cbin:
         return False, {"endpoint": PROBE_RESPONSES, "http_status": 403, "elapsed_ms": 0,
                        "reason": tt("Requires official Codex client", "仅允许官方 Codex 客户端"),
                        "checked_at": _probe_now()}, "codex_cli_required"
-    base_v1 = site["root"].rstrip("/")
-    if not base_v1.endswith("/v1"):
-        base_v1 += "/v1"
-    started = time.monotonic()
-    with tempfile.TemporaryDirectory(prefix="ccauth_probe_codex_") as td:
-        chome = os.path.join(td, "codex_home")
-        os.makedirs(chome, mode=0o700)
-        _write_private(os.path.join(chome, "auth.json"),
-                       json.dumps({"OPENAI_API_KEY": site["key"]}))
-        _write_private(os.path.join(chome, "config.toml"), (
-            'model_provider = "custom"\n'
-            f'model = {json.dumps(model)}\n'
-            'model_reasoning_effort = "low"\n\n'
-            '[model_providers.custom]\n'
-            'name = "custom"\n'
-            f'base_url = {json.dumps(base_v1)}\n'
-            'wire_api = "responses"\n'
-            'requires_openai_auth = true\n'
-            'supports_websockets = false\n'
-            'stream_max_retries = 1\n'
-        ))
-        out_file = os.path.join(td, "reply.txt")
-        cmd = [cbin, "exec", "--skip-git-repo-check", "-s", "read-only", "--json", "-o", out_file, challenge["prompt"]]
-        env = dict(os.environ, CODEX_HOME=chome)
-        flags = 0x08000000 if IS_WIN else 0
-        try:
-            r = subprocess.run(cmd, env=env, cwd=td, capture_output=True, text=True,
-                               encoding="utf-8", errors="replace", timeout=PROBE_TIMEOUT, creationflags=flags)
-        except subprocess.TimeoutExpired:
-            elapsed_ms = round((time.monotonic() - started) * 1000)
-            return False, {"endpoint": "codex exec", "http_status": None, "elapsed_ms": elapsed_ms,
-                           "reason": tt("Request timed out", "请求超时"), "checked_at": _probe_now()}, "net"
-        except OSError as e:
-            elapsed_ms = round((time.monotonic() - started) * 1000)
-            return False, {"endpoint": "codex exec", "http_status": None, "elapsed_ms": elapsed_ms,
-                           "reason": str(e)[:120], "checked_at": _probe_now()}, "net"
-        elapsed_ms = round((time.monotonic() - started) * 1000)
-        reply_text = _read_text(out_file) if os.path.exists(out_file) else ""
-        out_tok = 0
-        think_tok = None
-        has_breakdown = False
-        err_msg = ""
-        for ln in (r.stdout or "").splitlines():
-            ln = ln.strip()
-            if not ln.startswith("{"):
-                continue
+
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+    import zlib
+
+    root = site["root"].rstrip("/")
+    obs = {
+        "http_status": None, "req_service_tier": "", "response_service_tier": "",
+        "response_model": "", "in_tokens": 0, "cached_tokens": 0, "out_tokens": 0,
+        "think_tokens": None, "has_breakdown": False,
+        "req_t0": None, "first_delta_t": None, "last_delta_t": None, "error_raw": b"",
+    }
+    direct_op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    class ObserverHandler(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _forward(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(n) if n > 0 else b""
+            if body and self.command == "POST":
+                try:
+                    jb = json.loads(body)
+                    if isinstance(jb, dict) and jb.get("service_tier"):
+                        obs["req_service_tier"] = str(jb["service_tier"]).strip().lower()
+                except ValueError:
+                    pass
+            fwd_hdrs = {k: v for k, v in self.headers.items()
+                        if k.lower() not in ("host", "content-length", "connection")}
+            target = root + self.path
+            obs["req_t0"] = time.monotonic()
+            req = urllib.request.Request(target, data=body if self.command == "POST" else None,
+                                         headers=fwd_hdrs, method=self.command)
+            resp = None
             try:
-                ev = json.loads(ln)
-            except ValueError:
+                resp = direct_op.open(req, timeout=PROBE_TIMEOUT)
+                code = resp.status
+                hdrs = list(resp.headers.items())
+            except urllib.error.HTTPError as e:
+                code = e.code
+                hdrs = list(e.headers.items())
+                resp = e
+            except Exception:
+                host = urllib.parse.urlsplit(root).hostname or ""
+                spx = "" if host in ("127.0.0.1", "localhost", "::1") else system_https_proxy()
+                if spx:
+                    op_px = urllib.request.build_opener(urllib.request.ProxyHandler({"http": spx, "https": spx}))
+                    try:
+                        resp = op_px.open(req, timeout=PROBE_TIMEOUT)
+                        code = resp.status
+                        hdrs = list(resp.headers.items())
+                    except urllib.error.HTTPError as e2:
+                        code = e2.code
+                        hdrs = list(e2.headers.items())
+                        resp = e2
+                    except Exception:
+                        self.send_response(502)
+                        self.end_headers()
+                        return
+                else:
+                    self.send_response(502)
+                    self.end_headers()
+                    return
+            obs["http_status"] = code
+            self.send_response(code)
+            is_gzip = False
+            for k, v in hdrs:
+                kl = k.lower()
+                if kl == "content-encoding" and "gzip" in v.lower():
+                    is_gzip = True
+                if kl not in ("transfer-encoding", "connection", "content-length"):
+                    self.send_header(k, v)
+            self.end_headers()
+            buf = b""
+            err_buf = []
+            decomp = zlib.decompressobj(16 + zlib.MAX_WBITS) if is_gzip else None
+            try:
+                while True:
+                    chunk = resp.read(4096)
+                    if not chunk:
+                        break
+                    try:
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+                    except OSError:
+                        break
+                    plain = chunk
+                    if decomp is not None:
+                        try:
+                            plain = decomp.decompress(chunk)
+                        except zlib.error:
+                            plain = b""
+                    if code >= 400 and len(obs["error_raw"]) < 4096:
+                        err_buf.append(plain[:4096])
+                    buf += plain
+                    while b"\n" in buf:
+                        ln, buf = buf.split(b"\n", 1)
+                        ls = ln.strip()
+                        if not ls.startswith(b"data:"):
+                            continue
+                        raw_ev = ls[5:].strip()
+                        if not raw_ev or raw_ev == b"[DONE]":
+                            continue
+                        try:
+                            ev = json.loads(raw_ev)
+                        except (ValueError, RecursionError):
+                            continue
+                        if not isinstance(ev, dict):
+                            continue
+                        et = ev.get("type") or ""
+                        if et in ("response.output_text.delta", "response.reasoning_summary_text.delta"):
+                            now = time.monotonic()
+                            if obs["first_delta_t"] is None:
+                                obs["first_delta_t"] = now
+                            obs["last_delta_t"] = now
+                        elif et in ("response.completed", "response.incomplete"):
+                            robj = ev.get("response") if isinstance(ev.get("response"), dict) else {}
+                            if robj.get("model"):
+                                obs["response_model"] = str(robj["model"])
+                            if robj.get("service_tier"):
+                                obs["response_service_tier"] = str(robj["service_tier"]).strip().lower()
+                            u = robj.get("usage") if isinstance(robj.get("usage"), dict) else {}
+                            if u:
+                                obs["in_tokens"] = int(u.get("input_tokens") or 0)
+                                ind = u.get("input_tokens_details")
+                                if isinstance(ind, dict):
+                                    obs["cached_tokens"] = int(ind.get("cached_tokens") or 0)
+                                obs["out_tokens"] = int(u.get("output_tokens") or 0)
+                                outd = u.get("output_tokens_details")
+                                if isinstance(outd, dict) and "reasoning_tokens" in outd:
+                                    obs["think_tokens"] = int(outd.get("reasoning_tokens") or 0)
+                                    obs["has_breakdown"] = True
+                        elif et in ("response.failed", "error") and len(obs["error_raw"]) < 4096:
+                            err_buf.append(raw_ev[:4096])
+                if err_buf:
+                    obs["error_raw"] = b"".join(err_buf)[:4096]
+            finally:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+
+        do_POST = _forward
+        do_GET = _forward
+
+    obs_srv = ThreadingHTTPServer(("127.0.0.1", 0), ObserverHandler)
+    obs_port = obs_srv.server_address[1]
+    obs_thread = threading.Thread(target=obs_srv.serve_forever, args=(0.05,), daemon=True)
+    obs_thread.start()
+
+    base_v1 = f"http://127.0.0.1:{obs_port}/v1"
+    started = time.monotonic()
+    try:
+        with tempfile.TemporaryDirectory(prefix="ccauth_probe_codex_") as td:
+            chome = os.path.join(td, "codex_home")
+            os.makedirs(chome, mode=0o700)
+            _write_private(os.path.join(chome, "auth.json"),
+                           json.dumps({"OPENAI_API_KEY": site["key"]}))
+            tier_line = f'service_tier = {json.dumps(service_tier)}\n' if service_tier else ""
+            _write_private(os.path.join(chome, "config.toml"), (
+                'model_provider = "custom"\n'
+                f'model = {json.dumps(model)}\n'
+                'model_reasoning_effort = "low"\n'
+                + tier_line + '\n'
+                '[model_providers.custom]\n'
+                'name = "custom"\n'
+                f'base_url = {json.dumps(base_v1)}\n'
+                'wire_api = "responses"\n'
+                'requires_openai_auth = true\n'
+                'supports_websockets = false\n'
+                'stream_max_retries = 1\n'
+            ))
+            out_file = os.path.join(td, "reply.txt")
+            cmd = [cbin, "exec", "--skip-git-repo-check", "-s", "read-only", "--json", "-o", out_file, challenge["prompt"]]
+            env = dict(os.environ, CODEX_HOME=chome, NO_PROXY="127.0.0.1,localhost", no_proxy="127.0.0.1,localhost")
+            flags = 0x08000000 if IS_WIN else 0
+            try:
+                r = subprocess.run(cmd, env=env, cwd=td, capture_output=True, text=True,
+                                   encoding="utf-8", errors="replace", timeout=PROBE_TIMEOUT, creationflags=flags)
+            except subprocess.TimeoutExpired:
+                elapsed_ms = round((time.monotonic() - started) * 1000)
+                return False, {"endpoint": "codex exec", "http_status": None, "elapsed_ms": elapsed_ms,
+                               "reason": tt("Request timed out", "请求超时"), "checked_at": _probe_now()}, "net"
+            except OSError as e:
+                elapsed_ms = round((time.monotonic() - started) * 1000)
+                return False, {"endpoint": "codex exec", "http_status": None, "elapsed_ms": elapsed_ms,
+                               "reason": str(e)[:120], "checked_at": _probe_now()}, "net"
+            elapsed_ms = round((time.monotonic() - started) * 1000)
+            reply_text = _read_text(out_file) if os.path.exists(out_file) else ""
+            out_tok = obs["out_tokens"]
+            in_tok = obs["in_tokens"]
+            cached_tok = obs["cached_tokens"]
+            think_tok = obs["think_tokens"]
+            has_breakdown = obs["has_breakdown"]
+            err_msg = ""
+            for ln in (r.stdout or "").splitlines():
+                ln = ln.strip()
+                if not ln.startswith("{"):
+                    continue
+                try:
+                    ev = json.loads(ln)
+                except ValueError:
+                    continue
+                if not isinstance(ev, dict):
+                    continue
+                if ev.get("type") == "item.completed" and isinstance(ev.get("item"), dict):
+                    it = ev["item"]
+                    if not reply_text and it.get("type") == "agent_message" and isinstance(it.get("text"), str):
+                        reply_text = it["text"]
+                elif ev.get("type") == "turn.completed" and isinstance(ev.get("usage"), dict):
+                    u = ev["usage"]
+                    if out_tok <= 0:
+                        out_tok = int(u.get("output_tokens") or 0)
+                    if in_tok <= 0:
+                        in_tok = int(u.get("input_tokens") or 0)
+                    if cached_tok <= 0:
+                        cached_tok = int(u.get("cached_input_tokens") or 0)
+                    if think_tok is None and "reasoning_tokens" in u:
+                        think_tok = int(u.get("reasoning_tokens") or 0)
+                        has_breakdown = True
+                elif ev.get("type") in ("error", "turn.failed"):
+                    err_msg = str(ev.get("message") or (ev.get("error") or {}).get("message") or "")
+            if r.returncode == 0 and reply_text.strip():
+                if out_tok <= 0:
+                    out_tok = max(1, len(reply_text) // 4)
+                ttft_ms = (round((obs["first_delta_t"] - obs["req_t0"]) * 1000)
+                           if (obs["first_delta_t"] is not None and obs["req_t0"] is not None) else None)
+                stream_ms = (round((obs["last_delta_t"] - obs["first_delta_t"]) * 1000)
+                             if (obs["first_delta_t"] is not None and obs["last_delta_t"] is not None
+                                 and obs["last_delta_t"] > obs["first_delta_t"]) else 0)
+                vis_tok = max(0, out_tok - int(think_tok or 0)) if out_tok > int(think_tok or 0) else out_tok
+                if stream_ms >= 350 and vis_tok >= 32:
+                    tps = round(vis_tok / (stream_ms / 1000.0), 1)
+                elif elapsed_ms >= 500 and out_tok >= 32:
+                    tps = round(out_tok / (elapsed_ms / 1000.0), 1)
+                else:
+                    tps = 0.0
+                meta = {
+                    "text": reply_text.strip(),
+                    "response_model": obs["response_model"],
+                    "response_service_tier": obs["response_service_tier"],
+                    "req_service_tier": obs["req_service_tier"],
+                    "observer_http": obs["http_status"],
+                    "in_tokens": in_tok,
+                    "cached_tokens": cached_tok,
+                    "out_tokens": out_tok,
+                    "think_tokens": think_tok,
+                    "has_usage_breakdown": has_breakdown,
+                    "sig_kind": "",
+                    "ttft_ms": ttft_ms,
+                    "decode_tps": tps if tps <= 650.0 else 0.0,
+                }
+                return True, {"endpoint": "codex exec", "http_status": 200, "elapsed_ms": elapsed_ms,
+                              "reason": "", "checked_at": _probe_now(), "_meta": meta}, None
+            raw_err = obs["error_raw"] or (err_msg or r.stderr or r.stdout or "").encode("utf-8", "replace")
+            hcode = obs["http_status"]
+            if hcode is None:
+                code_m = re.search(r"\b(400|401|402|403|404|422|429|500|502|503|504)\b", raw_err.decode("utf-8", "replace"))
+                hcode = int(code_m.group(1)) if code_m else None
+            reason, stop = _probe_problem(hcode, raw_err, None, "", PROBE_RESPONSES)
+            return False, {"endpoint": "codex exec", "http_status": hcode, "elapsed_ms": elapsed_ms,
+                           "reason": reason, "checked_at": _probe_now(), "_raw_err": raw_err}, stop
+    finally:
+        obs_srv.shutdown()
+        obs_srv.server_close()
+
+
+def _probe_codex_fast_mode(site, model, origin, used_codex_cli, usage_cache, baseline_meta,
+                           pre_std_usage=None):
+    """Verify whether a working Codex/GPT model genuinely supports Fast Mode (service_tier=priority).
+    Handles three real relay contracts:
+      1. Explicit OpenAI API echo: terminal response.service_tier in ('priority', 'fast') -> supported.
+      2. Private ChatGPT/Codex OAuth contract (Sub2API): terminal service_tier is fixed at 'default',
+         verified via A/B billing ratio (~2x vs 1x) & decode speed.
+      3. Explicit parameter rejection (HTTP 400/403/422) -> unsupported."""
+    ctrl_prompt = "Output 80 integers from 1 to 80 separated by spaces on one line. No extra text."
+
+    def run_ctrl(tier):
+        if used_codex_cli:
+            if PROBE_INTERVAL > 0:
+                time.sleep(1.5)
+            ok_c, info_c, stop_c = _probe_via_codex_cli(
+                site, model, {"prompt": ctrl_prompt, "expected_count": 80},
+                service_tier=("fast" if tier else None))
+            if not ok_c and PROBE_INTERVAL > 0 and not _probe_is_service_tier_rejection(
+                    info_c.get("http_status"), info_c.get("_raw_err")):
+                if info_c.get("http_status") in (429, 502, 503, 504) or stop_c in ("rate", "net"):
+                    time.sleep(2.5)
+                    ok_c, info_c, stop_c = _probe_via_codex_cli(
+                        site, model, {"prompt": ctrl_prompt, "expected_count": 80},
+                        service_tier=("fast" if tier else None))
+            return ok_c, info_c, stop_c
+        body = {
+            "model": model,
+            "instructions": "Follow the user's instructions directly and output only the requested integers.",
+            "store": False,
+            "stream": True,
+            "max_output_tokens": 2048,
+            "reasoning": {"effort": "low"},
+            "input": [{"role": "user", "content": [{"type": "input_text", "text": ctrl_prompt}]}],
+        }
+        if tier:
+            body["service_tier"] = tier
+        for attempt in range(2):
+            delay = origin.next_request - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+            started = time.monotonic()
+            code, raw, err, s_meta = _probe_http_ex(site, PROBE_RESPONSES, body, expected_count=80)
+            finished = time.monotonic()
+            elapsed_ms = round((finished - started) * 1000)
+            origin.next_request = finished + (PROBE_INTERVAL if PROBE_INTERVAL > 0 else 0)
+            doc = _probe_document(PROBE_RESPONSES, raw)
+            val = _probe_value(PROBE_RESPONSES, doc) if (code and 200 <= code < 300) else None
+            if val:
+                meta = _probe_extract_meta(PROBE_RESPONSES, doc, elapsed_ms=elapsed_ms, stream_meta=s_meta)
+                return True, {"http_status": code, "elapsed_ms": elapsed_ms, "_meta": meta}, None
+            if attempt == 0 and PROBE_INTERVAL > 0 and code in (429, 502, 503, 504) and not _probe_is_service_tier_rejection(code, raw, doc):
+                time.sleep(2.5)
                 continue
-            if not isinstance(ev, dict):
-                continue
-            if ev.get("type") == "item.completed" and isinstance(ev.get("item"), dict):
-                it = ev["item"]
-                if not reply_text and it.get("type") == "agent_message" and isinstance(it.get("text"), str):
-                    reply_text = it["text"]
-            elif ev.get("type") == "turn.completed" and isinstance(ev.get("usage"), dict):
-                u = ev["usage"]
-                out_tok = int(u.get("output_tokens") or 0)
-                if "reasoning_tokens" in u:
-                    think_tok = int(u.get("reasoning_tokens") or 0)
-                    has_breakdown = True
-            elif ev.get("type") in ("error", "turn.failed"):
-                err_msg = str(ev.get("message") or (ev.get("error") or {}).get("message") or "")
-        if r.returncode == 0 and reply_text.strip():
-            if out_tok <= 0:
-                out_tok = max(1, len(reply_text) // 4)
-            tps = round(out_tok / (elapsed_ms / 1000.0), 1) if elapsed_ms >= 500 and out_tok >= 32 else 0.0
-            meta = {
-                "text": reply_text.strip(),
-                "response_model": "",
-                "out_tokens": out_tok,
-                "think_tokens": think_tok,
-                "has_usage_breakdown": has_breakdown,
-                "sig_kind": "",
-                "ttft_ms": None,
-                "decode_tps": tps if tps <= 650.0 else 0.0,
+            return False, {"http_status": code, "elapsed_ms": elapsed_ms, "_raw_err": raw, "_doc": doc}, None
+        return False, {"http_status": None, "elapsed_ms": 0}, None
+
+    def read_delta(u_prev):
+        if u_prev is None:
+            return None, None
+        if PROBE_INTERVAL > 0:
+            time.sleep(1.0)
+        u_now = _probe_usage_snapshot(site, usage_cache)
+        if u_now is not None and abs(u_now - u_prev) < 1e-9 and PROBE_INTERVAL > 0:
+            time.sleep(1.2)
+            u_now = _probe_usage_snapshot(site, usage_cache)
+        if u_now is not None and u_now > u_prev:
+            return u_now, u_now - u_prev
+        return u_now, None
+
+    pre_std_delta = None
+    if pre_std_usage is not None:
+        u0, pre_std_delta = read_delta(pre_std_usage)
+    else:
+        u0 = _probe_usage_snapshot(site, usage_cache)
+    f_ok, f_info, _ = run_ctrl("priority")
+    if not f_ok:
+        if _probe_is_service_tier_rejection(f_info.get("http_status"), f_info.get("_raw_err"), f_info.get("_doc")):
+            return {
+                "status": "unsupported",
+                "label": tt("No Fast", "不支持 Fast"),
+                "method": "rejected",
+                "response_service_tier": "",
+                "summary": tt("Server rejected service_tier=priority", "服务端明确拒绝 service_tier=priority 参数"),
             }
-            return True, {"endpoint": "codex exec", "http_status": 200, "elapsed_ms": elapsed_ms,
-                          "reason": "", "checked_at": _probe_now(), "_meta": meta}, None
-        raw_err = (err_msg or r.stderr or r.stdout or "").encode("utf-8", "replace")
-        code_m = re.search(r"\b(401|402|403|404|429|500|502|503|504)\b", raw_err.decode("utf-8", "replace"))
-        hcode = int(code_m.group(1)) if code_m else None
-        reason, stop = _probe_problem(hcode, raw_err, None, "", PROBE_RESPONSES)
-        return False, {"endpoint": "codex exec", "http_status": hcode, "elapsed_ms": elapsed_ms,
-                       "reason": reason, "checked_at": _probe_now()}, stop
+        return None
+
+    f_meta = f_info.get("_meta") or {}
+    resp_tier = (f_meta.get("response_service_tier") or "").strip().lower()
+    fast_tps = round(float(f_meta.get("decode_tps") or 0.0), 1)
+    if resp_tier in ("priority", "fast"):
+        spd = f"，实测 {fast_tps:.0f} t/s" if fast_tps > 0 else ""
+        return {
+            "status": "supported",
+            "label": tt("Fast OK", "支持 Fast"),
+            "method": "service_tier_echo",
+            "response_service_tier": resp_tier,
+            "fast_tps": fast_tps or None,
+            "summary": tt(f"Upstream echoed service_tier={resp_tier}", f"上游回传 service_tier={resp_tier}{spd}"),
+        }
+
+    u1, fast_delta = read_delta(u0)
+    if pre_std_delta is not None and pre_std_delta > 0 and fast_delta is not None and fast_delta > 0:
+        # Reuse Stage 1's real standard-tier billing delta (saves an entire slow codex exec call!).
+        s_meta = baseline_meta or {}
+        std_delta = pre_std_delta
+        std_tps = round(float(s_meta.get("decode_tps") or 0.0), 1)
+    else:
+        s_ok, s_info, _ = run_ctrl(None)
+        s_meta = (s_info.get("_meta") or {}) if s_ok else {}
+        std_tps = round(float((s_meta.get("decode_tps") if s_ok else baseline_meta.get("decode_tps")) or 0.0), 1)
+        _, std_delta = read_delta(u1) if (s_ok and u1 is not None) else (None, None)
+
+    cost_ratio = None
+    if fast_delta and std_delta and fast_delta > 0 and std_delta > 0:
+        f_rate = fast_delta / _probe_weighted_units(f_meta)
+        s_rate = std_delta / _probe_weighted_units(s_meta)
+        if s_rate > 0:
+            raw_cr = f_rate / s_rate
+            if 0.5 <= raw_cr <= 4.0:
+                cost_ratio = round(raw_cr, 2)
+
+    speed_ratio = round(fast_tps / std_tps, 2) if (fast_tps > 0 and std_tps > 0) else None
+    spd_txt = (f"实测 {fast_tps:.0f} vs {std_tps:.0f} t/s，{speed_ratio:.2f}x"
+               if speed_ratio is not None else (f"实测 {fast_tps:.0f} t/s" if fast_tps > 0 else ""))
+
+    if cost_ratio is not None and 1.45 <= cost_ratio <= 3.6:
+        tail = (f"，{spd_txt}" if spd_txt else "")
+        return {
+            "status": "supported",
+            "label": tt("Fast OK", "支持 Fast"),
+            "method": "billing_ratio",
+            "response_service_tier": resp_tier,
+            "cost_ratio": cost_ratio,
+            "fast_tps": fast_tps or None,
+            "std_tps": std_tps or None,
+            "speed_ratio": speed_ratio,
+            "summary": tt(
+                f"Fast priority accepted at {cost_ratio:.2f}x billing",
+                f"放行 priority 并按 {cost_ratio:.2f}x Fast 计费（Codex OAuth 接口固定回传 default）{tail}",
+            ),
+        }
+    if cost_ratio is not None and cost_ratio < 1.25:
+        tail = (f"，{spd_txt}" if spd_txt else "")
+        return {
+            "status": "downgraded",
+            "label": tt("Fast ignored", "未生效(普通档)"),
+            "method": "billing_ratio",
+            "response_service_tier": resp_tier,
+            "cost_ratio": cost_ratio,
+            "fast_tps": fast_tps or None,
+            "std_tps": std_tps or None,
+            "speed_ratio": speed_ratio,
+            "summary": tt(
+                f"Priority accepted at {cost_ratio:.2f}x standard billing (echoed {resp_tier or 'default'})",
+                f"接受 priority 但回传 {resp_tier or 'default'} 且按 {cost_ratio:.2f}x 普通档计费{tail}，中转站未开启或已过滤 Fast",
+            ),
+        }
+    if cost_ratio is None and speed_ratio is not None and speed_ratio >= 1.5 and fast_tps >= 60.0:
+        return {
+            "status": "likely",
+            "label": tt("Fast likely", "Fast 疑似生效"),
+            "method": "speed_ratio",
+            "response_service_tier": resp_tier,
+            "cost_ratio": None,
+            "fast_tps": fast_tps,
+            "std_tps": std_tps,
+            "speed_ratio": speed_ratio,
+            "summary": tt(
+                f"Priority ran {speed_ratio:.2f}x faster ({fast_tps:.0f} vs {std_tps:.0f} t/s)",
+                f"回传 {resp_tier or '无档位'}，未提供计费接口但 priority 相对普通档明显提速（{spd_txt}）",
+            ),
+        }
+    tail = (f"（{spd_txt}）" if spd_txt else "")
+    return {
+        "status": "downgraded",
+        "label": tt("Fast unverified", "Fast 未确认"),
+        "method": "default_echo",
+        "response_service_tier": resp_tier,
+        "cost_ratio": cost_ratio,
+        "fast_tps": fast_tps or None,
+        "std_tps": std_tps or None,
+        "speed_ratio": speed_ratio,
+        "summary": tt(
+            f"Priority accepted but echoed {resp_tier or 'default'} without speedup",
+            f"接受 priority 但回传 {resp_tier or 'default'}，未观察到倍价计费或明显提速{tail}",
+        ),
+    }
 
 
 def _probe_skipped(site, model, reason):
@@ -11475,6 +12160,7 @@ def _match_target_in_catalog(model_id, t_list):
 def _probe_group(sites, cached, keys, targets=None, all_catalog=False, samples=1):
     origin, rows = ProbeOrigin(), []
     catalog_map = {}
+    usage_cache = {}
     st_snap = agy_state()
     sample_n = max(1, min(3, int(samples or 1)))
     for site in sites:
@@ -11543,13 +12229,16 @@ def _probe_group(sites, cached, keys, targets=None, all_catalog=False, samples=1
             primary_info, primary_stop = None, None
             win_route_idx = 0
             used_codex_cli = False
+            pre_std_usage = _probe_usage_snapshot(site, usage_cache) if (sample_n == 1 and _is_codex_fast_model(model)) else None
             routes = list(_probe_routes(model, challenges[0]))
             for r_idx, (path, body) in enumerate(routes):
                 ok, info, stop = origin.request(site, path, body, expected_count=challenges[0]["expected_count"])
                 if ok:
                     win_route_idx = r_idx
                     break
-                if stop == "codex_cli_required" and path == PROBE_RESPONSES and not codex_cli_blocked and _find_codex_binary():
+                if (stop == "codex_cli_required"
+                        and (path == PROBE_RESPONSES or (path == PROBE_CHAT and _is_codex_fast_model(model)))
+                        and not codex_cli_blocked and _find_codex_binary()):
                     ok, info, stop = _probe_via_codex_cli(site, model, challenges[0])
                     if ok:
                         used_codex_cli = True
@@ -11570,6 +12259,9 @@ def _probe_group(sites, cached, keys, targets=None, all_catalog=False, samples=1
                 if stop in ("quota", "user_quota", "rate", "auth", "codex_cli_required", "no_channel", "chat_disabled", "net", "redirect"):
                     break
             first_meta = info.pop("_meta", None) if isinstance(info, dict) else None
+            if isinstance(info, dict):
+                info.pop("_raw_err", None)
+                info.pop("_doc", None)
             row = dict(info, site=name, model=model, available=bool(ok))
             if ok and first_meta is not None:
                 fp_outputs = [{"text": first_meta.get("text") or "", "expected_count": challenges[0]["expected_count"]}]
@@ -11620,6 +12312,15 @@ def _probe_group(sites, cached, keys, targets=None, all_catalog=False, samples=1
                     fp["summary"] = (fp.get("summary") or "") + (f"；降智信号：{nerf_label}" if fp.get("summary") else f"降智信号：{nerf_label}")
                 elif nerf_flags and nerf_label:
                     fp["summary"] = (fp.get("summary") or "") + f"（另检出：{nerf_label}）"
+                if (_is_codex_fast_model(model)
+                        and (used_codex_cli or row.get("endpoint") == PROBE_RESPONSES)
+                        and ((not used_codex_cli and (bool(agg_meta.get("response_service_tier"))
+                                                      or int(agg_meta.get("out_tokens") or 0) >= 32))
+                             or (used_codex_cli and agg_meta.get("observer_http") is not None))):
+                    fm = _probe_codex_fast_mode(site, model, origin, used_codex_cli, usage_cache, agg_meta,
+                                                pre_std_usage=pre_std_usage)
+                    if fm:
+                        fp["fast_mode"] = fm
                 row["fingerprint"] = fp
             if not ok and stop == "quota" and has_positive_bal:
                 row["reason"] = tt("Upstream channel quota exhausted", "上游渠道额度不足")
@@ -11659,10 +12360,24 @@ def _probe_fp_brief(fp):
         return "-"
     lbl = fp["label"]
     st = fp.get("status") or ""
+    fm = fp.get("fast_mode") if isinstance(fp.get("fast_mode"), dict) else None
+    fm_tag = ""
+    if fm:
+        fst = fm.get("status") or ""
+        if fst == "supported":
+            cr = fm.get("cost_ratio")
+            fm_tag = f"⚡Fast({cr:.1f}x)" if isinstance(cr, (int, float)) else "⚡Fast"
+        elif fst == "likely":
+            fm_tag = "Fast疑似"
+        elif fst == "downgraded":
+            fm_tag = "无Fast"
+        elif fst == "unsupported":
+            fm_tag = "不支持Fast"
     if st in ("insufficient", "no_bank"):
-        return f"{lbl}({fp.get('parsed_numbers', 0)}数)"
+        base = f"{lbl}({fp.get('parsed_numbers', 0)}数)"
+        return f"{base} [{fm_tag}]" if fm_tag else base
     if st == "not_model":
-        return lbl
+        return f"{lbl} [{fm_tag}]" if fm_tag else lbl
     top1 = fp.get("top1_display") or fp.get("top1_model") or ""
     prob = fp.get("top1_prob")
     score = fp.get("top1_score")
@@ -11678,6 +12393,8 @@ def _probe_fp_brief(fp):
         tail.append(f"目标#{rk}")
     if fp.get("nerf_label"):
         tail.append(fp["nerf_label"])
+    if fm_tag:
+        tail.append(fm_tag)
     return f"{lbl} ({', '.join(tail)})" if tail else lbl
 
 
@@ -11808,6 +12525,15 @@ def cmd_probe(name=None, targets=None, all_catalog=False, include_ccswitch=False
             "results": sorted(kept + results, key=lambda r: (r["site"], r["model"] or "")),
         }
         _write_private(os.path.join(STORE, "probe.json"), json.dumps(state, ensure_ascii=False, indent=2))
+        try:
+            cs_now = codex_state()
+            if cs_now.get("enabled"):
+                codex_write_catalog(cs_now)
+            elif cs_now.get("active_mode") == "direct" and cs_now.get("direct_station") in names:
+                codex_write_direct_catalog(cs_now["direct_station"],
+                                           cs_now.get("direct_model") or cs_now.get("ccswitch_model"), cs_now)
+        except Exception:
+            pass
 
         # Sync real probed Gemini models into Antigravity providers so Tab 1 & Tab 3 stay accurate!
         for sname in names:
@@ -13460,6 +14186,7 @@ def gui_state():
                   "ccswitch_model": cs.get("ccswitch_model"), "fallback_models": cs.get("fallback_models"),
                   "routes": cs.get("routes") or [], "routes_ui": codex_routes_ui,
                   "model_options": codex_all_models,
+                  "fast_mode": bool(cs.get("fast_mode")),
                   "router": codex_router_alive()},
         "collab": gui_collab(),
         "writing": gui_writing(),

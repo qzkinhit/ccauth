@@ -398,6 +398,9 @@ class App:
         self.cdx_on = tk.BooleanVar()
         ttk.Checkbutton(top, text="开启 Codex 分流与第三方中转接管 (127.0.0.1:18766)", variable=self.cdx_on,
                         command=lambda: self.run(["codex", "on" if self.cdx_on.get() else "off"])).pack(side="left")
+        self.cdx_fast = tk.BooleanVar()
+        ttk.Checkbutton(top, text="⚡ 开启 Codex Fast 模式 (priority)", variable=self.cdx_fast,
+                        command=lambda: self.run(["codex", "fast", "on" if self.cdx_fast.get() else "off"])).pack(side="left", padx=(10, 0))
         self.cdx_router_lbl = ttk.Label(top, text="", foreground="#16a34a")
         self.cdx_router_lbl.pack(side="left", padx=12)
         ttk.Button(top, text="去签到栏测模型", command=lambda: self.nb.select(self.tab_stations)).pack(side="right", padx=4)
@@ -451,15 +454,17 @@ class App:
     def fill_codex(self):
         cdx = self.state.get("codex") or {}
         self.cdx_on.set(bool(cdx.get("enabled")))
+        self.cdx_fast.set(bool(cdx.get("fast_mode")))
         mode = "routing" if cdx.get("enabled") else (cdx.get("active_mode") or "official")
+        fast_tag = " · ⚡Fast" if cdx.get("fast_mode") else ""
         if mode == "routing":
-            status_txt = "多站分流运行中 (127.0.0.1:18766)" if cdx.get("router") else "多站分流已开启（等待服务）"
+            status_txt = ("多站分流运行中 (127.0.0.1:18766)" if cdx.get("router") else "多站分流已开启（等待服务）") + fast_tag
             status_fg = "#16a34a" if cdx.get("router") else "#d97706"
         elif mode == "direct":
-            status_txt = f"纯第三方中转直连（不开分流）：{cdx.get('direct_station') or 'custom'} ({cdx.get('direct_model') or '?'})"
+            status_txt = f"纯第三方中转直连：{cdx.get('direct_station') or 'custom'} ({cdx.get('direct_model') or '?'}){fast_tag}"
             status_fg = "#16a34a"
         else:
-            status_txt = "官方 OpenAI 登录直连（未开分流）"
+            status_txt = f"官方 OpenAI 登录直连{fast_tag}"
             status_fg = "#2563eb"
         self.cdx_router_lbl.configure(text=status_txt, foreground=status_fg)
         m_opts = cdx.get("model_options") or ["gpt-6.1-sol", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.2-astra"]
@@ -968,10 +973,11 @@ class App:
                 for m in avail:
                     fp = fp_map.get(m) or {}
                     lbl = fp.get("label") or ""
-                    if lbl:
-                        parts.append(f"{m}[{lbl}]")
-                    else:
-                        parts.append(m)
+                    fm = fp.get("fast_mode") or {}
+                    fst = fm.get("status") or ""
+                    ftag = {"supported": "⚡Fast", "likely": "Fast疑似", "downgraded": "无Fast", "unsupported": "不支持Fast"}.get(fst, "")
+                    tags = [t for t in (lbl, ftag) if t]
+                    parts.append(f"{m}[{'/'.join(tags)}]" if tags else m)
                 avail_txt = "✓ " + "、".join(parts)
             else:
                 avail_txt = "✗ 无可用模型" if st.get("probed_at") else "尚未实测"
