@@ -40,7 +40,7 @@ if os.name == "nt":
 else:
     import fcntl
 
-VERSION = "1.9.1"
+VERSION = "1.9.2"
 NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
 RESERVED = {"save", "use", "list", "ls", "status", "current", "rm", "remove",
             "help", "version", "path", "gemini", "agy", "official", "codex", "state", "collab",
@@ -9586,7 +9586,7 @@ PROBE_CHAT = "/v1/chat/completions"
 PROBE_RESPONSES = "/v1/responses"
 PROBE_MESSAGES = "/v1/messages"
 PROBE_MODELS = "/v1/models"
-PROBE_OUTPUT_CAP = 8192
+PROBE_OUTPUT_CAP = 16384
 
 LMFPD_VALUE_MIN = 1
 LMFPD_VALUE_MAX = 355
@@ -10770,7 +10770,15 @@ def _probe_routes(model, challenge=None):
         yield PROBE_RESPONSES, resp_body
     elif "gemini" in lower:
         name = model[len("models/"):] if model.startswith("models/") else model
-        yield "/v1beta/models/" + urllib.parse.quote(name, safe="") + ":generateContent", {
+        qname = urllib.parse.quote(name, safe="")
+        is_gem_think = any(k in lower for k in ("neon", "carbon", "argon", "hydrogen", "gemini-4", "gemini-3", "2.5"))
+        if is_gem_think:
+            gen_cfg = {"maxOutputTokens": PROBE_OUTPUT_CAP, "thinkingConfig": {"thinkingLevel": "low"}}
+            yield "/v1beta/models/" + qname + ":streamGenerateContent?alt=sse", {
+                "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                "generationConfig": gen_cfg,
+            }
+        yield "/v1beta/models/" + qname + ":generateContent", {
             "contents": [{"role": "user", "parts": [{"text": prompt}]}],
             "generationConfig": {"maxOutputTokens": PROBE_OUTPUT_CAP},
         }
@@ -10793,7 +10801,8 @@ def _probe_http_ex(site, path, body, cursor=None, expected_count=0):
         headers = ["x-goog-api-key: " + key]
         ua = "codex_cli_rs/0.128.0"
     headers.append("User-Agent: " + ua)
-    stream_resp = (path == PROBE_RESPONSES and isinstance(body, dict) and bool(body.get("stream")))
+    stream_gem = path.startswith("/v1beta/") and ":streamGenerateContent" in path
+    stream_resp = stream_gem or (path == PROBE_RESPONSES and isinstance(body, dict) and bool(body.get("stream")))
     base_args = ["curl", "-q", "--silent", "--globoff", "--max-time", str(PROBE_TIMEOUT),
                  "--max-filesize", "8388608", "--header", "@-"]
     if stream_resp:
@@ -10803,7 +10812,7 @@ def _probe_http_ex(site, path, body, cursor=None, expected_count=0):
     if body is not None:
         headers.append("Content-Type: application/json")
         base_args.extend(["--data-binary", json.dumps(body)])
-    query = "?" + urllib.parse.urlencode([cursor]) if cursor else ""
+    query = (("&" if "?" in path else "?") + urllib.parse.urlencode([cursor])) if cursor else ""
     full_url = site["root"] + path + query
     host = urllib.parse.urlsplit(site["root"]).hostname or ""
     px = "" if host in ("127.0.0.1", "localhost", "::1") else system_https_proxy()
@@ -10898,6 +10907,28 @@ def _probe_http_ex(site, path, body, cursor=None, expected_count=0):
                         except (ValueError, RecursionError):
                             continue
                         if not isinstance(ev, dict):
+                            continue
+                        if stream_gem:
+                            if ev.get("error"):
+                                early_stop = True
+                                break
+                            if ev.get("modelVersion"):
+                                s_meta["response_model"] = ev["modelVersion"]
+                            for cand in ev.get("candidates") or []:
+                                if not isinstance(cand, dict):
+                                    continue
+                                for pt in (cand.get("content") or {}).get("parts") or []:
+                                    if isinstance(pt, dict) and not pt.get("thought") and isinstance(pt.get("text"), str) and pt["text"]:
+                                        delta_parts.append(pt["text"])
+                                        delta_chars += len(pt["text"].strip())
+                                        if first_delta_t is None and pt["text"].strip():
+                                            first_delta_t = now
+                                        last_delta_t = now
+                                if cand.get("finishReason") in ("STOP", "MAX_TOKENS"):
+                                    early_stop = True
+                                    break
+                            if early_stop:
+                                break
                             continue
                         kind = ev.get("type") or ev_name
                         resp_obj = ev.get("response") if isinstance(ev.get("response"), dict) else None
@@ -11128,6 +11159,46 @@ def _probe_document(path, raw):
         text = "".join(deltas).strip()
         if text:
             return {"object": "response", "status": "completed", "output_text": text}
+    if path.startswith("/v1beta/") and ":streamGenerateContent" in path:
+        merged_parts = []
+        usage_meta = {}
+        model_ver = ""
+        finish_reason = None
+        for line in raw.splitlines():
+            if not line.startswith(b"data:"):
+                continue
+            payload = line[5:].strip()
+            if not payload or payload == b"[DONE]":
+                continue
+            try:
+                ev = json.loads(payload)
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(ev, dict):
+                continue
+            if ev.get("error"):
+                return {"error": ev["error"]}
+            if ev.get("modelVersion"):
+                model_ver = ev["modelVersion"]
+            if isinstance(ev.get("usageMetadata"), dict):
+                usage_meta = ev["usageMetadata"]
+            for cand in ev.get("candidates") or []:
+                if not isinstance(cand, dict):
+                    continue
+                for pt in (cand.get("content") or {}).get("parts") or []:
+                    if isinstance(pt, dict):
+                        merged_parts.append(pt)
+                if cand.get("finishReason"):
+                    finish_reason = cand["finishReason"]
+                break
+        if merged_parts or finish_reason:
+            out_doc = {"candidates": [{"content": {"role": "model", "parts": merged_parts},
+                                       "finishReason": finish_reason or "STOP"}]}
+            if usage_meta:
+                out_doc["usageMetadata"] = usage_meta
+            if model_ver:
+                out_doc["modelVersion"] = model_ver
+            return out_doc
     return {}
 
 

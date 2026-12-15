@@ -105,9 +105,9 @@ class ProbeTests(unittest.TestCase):
                                     "gemini-4-neon-xhigh", "gemini-4-carbon", "gemini-4-neon-cc-format",
                                     "claude-irrelevant")
             model = body.get("model") or ""
-            if path.endswith("gemini-4-neon-xhigh:generateContent"):
+            if "gemini-4-neon-xhigh:" in path:
                 return 429, {"error": {"message": "rate limit on neon"}}
-            if path.endswith(("gemini-4-neon1:generateContent", "gemini-4-carbon:generateContent")):
+            if "gemini-4-neon1:" in path or "gemini-4-carbon:" in path:
                 return 200, GEMINI_OK
             if path.endswith("/responses") and model == "gpt-6.1-sol":
                 return 200, RESP_OK
@@ -1412,6 +1412,51 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(by_m["gpt-6.3-astra"]["endpoint"], "codex exec")
         self.assertEqual(by_m["gpt-6.3-astra"]["fingerprint"]["label"], "指纹吻合")
         self.assertIs(by_m["gpt-6.2-sol"]["available"], False)
+
+    def test_gemini_sse_stream_probe_with_thinking_level_low(self):
+        llm_seq = [((i * 73) % 150 + 1) if i % 2 == 0 else (200 + (i * 59) % 150) for i in range(300)]
+        half1 = ", ".join(str(x) for x in llm_seq[:150]) + ", "
+        half2 = ", ".join(str(x) for x in llm_seq[150:])
+        seen = []
+
+        def sse_writer(w):
+            c1 = {"candidates": [{"content": {"role": "model", "parts": [{"text": half1, "thoughtSignature": "tink1"}]}}],
+                  "modelVersion": "gemini-4-neon"}
+            c2 = {"candidates": [{"content": {"role": "model", "parts": [{"text": half2}]}, "finishReason": "STOP"}],
+                  "usageMetadata": {"candidatesTokenCount": 900, "thoughtsTokenCount": 1200, "totalTokenCount": 2200},
+                  "modelVersion": "gemini-4-neon"}
+            w.write(b"data: " + json.dumps(c1).encode() + b"\n\n")
+            w.flush()
+            w.write(b"data: " + json.dumps(c2).encode() + b"\n\n")
+            w.flush()
+
+        def answer(path, body):
+            if body is None:
+                return 200, catalog("gemini-4-neon")
+            seen.append((path, body))
+            if ":streamGenerateContent?alt=sse" in path:
+                return 200, sse_writer
+            return 404, {}
+
+        root, _ = self.relay(answer)
+        cli.station_save("gem-sse", url=root, key=KEY, checkin_mode="none")
+        fake_fp = {
+            "status": "match", "label": "指纹吻合", "summary": "mock match",
+            "samples": 1, "submitted": 1, "parsed_numbers": 300, "total_models": 83,
+            "top1_model": "gemini-4-neon", "top1_display": "gemini-4-neon",
+            "top1_family": "Gemini", "top1_score": 3.4, "top1_prob": None, "claim_rank": 1, "top3": [],
+        }
+        with patch.object(cli, "lmfpd_analyze_outputs", return_value=dict(fake_fp)) as mock_fp:
+            rows, _ = self.probe("gem-sse", targets=["gemini-4-neon"])
+        self.assertEqual(len(seen), 1)
+        self.assertIn(":streamGenerateContent?alt=sse", seen[0][0])
+        self.assertEqual(seen[0][1]["generationConfig"]["thinkingConfig"], {"thinkingLevel": "low"})
+        # Confirm both SSE chunks were merged into 300 integers before fingerprinting.
+        passed_outputs = mock_fp.call_args[0][0]
+        self.assertEqual(len(cli.lmfpd_parse_numbers(passed_outputs[0]["text"])), 300)
+        self.assertIs(rows[0]["available"], True)
+        self.assertEqual(rows[0]["fingerprint"]["sig_kind"], "tink")
+        self.assertEqual(rows[0]["fingerprint"]["think_tokens"], 1200)
 
 
 if __name__ == "__main__":
