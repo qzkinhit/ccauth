@@ -1361,6 +1361,58 @@ class ProbeTests(unittest.TestCase):
         st_ui = next(x for x in cli.gui_state()["stations"] if x["name"] == "fp-station")
         self.assertEqual(st_ui["model_fingerprints"]["gemini-4-neon"]["label"], "回传降档")
 
+    def test_strict_codex_relay_403_falls_back_to_genuine_codex_cli(self):
+        # Relay rejects direct curl with HTTP 403 "only allows Codex official clients", while genuine `codex exec` works.
+        bin_dir = self.home / ".local" / "bin"
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        fake_codex = bin_dir / "codex"
+        llm_seq = [((i * 73) % 150 + 1) if i % 2 == 0 else (200 + (i * 59) % 150) for i in range(300)]
+        num_text = ", ".join(str(x) for x in llm_seq)
+        fake_codex.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, pathlib, sys\n"
+            "if '--version' in sys.argv:\n"
+            "    print('codex-cli 0.177.4'); sys.exit(0)\n"
+            "chome = pathlib.Path(os.environ['CODEX_HOME'])\n"
+            "assert json.loads((chome / 'auth.json').read_text())['OPENAI_API_KEY'] == " + repr(KEY) + "\n"
+            "cfg = (chome / 'config.toml').read_text()\n"
+            "assert 'gpt-6.3-astra' in cfg and 'supports_websockets = false' in cfg\n"
+            "out_idx = sys.argv.index('-o') + 1\n"
+            "pathlib.Path(sys.argv[out_idx]).write_text(" + repr(num_text) + ", encoding='utf-8')\n"
+            "print(json.dumps({'type': 'turn.completed', 'usage': {'output_tokens': 850}}))\n",
+            encoding="utf-8",
+        )
+        fake_codex.chmod(0o755)
+
+        def answer(path, body):
+            if body is None:
+                return 200, catalog("gpt-6.3-astra", "gpt-6.2-sol")
+            if body.get("model") == "gpt-6.3-astra":
+                # Mimic Sub2API mixing JSON error + SSE response.failed frame on HTTP 403.
+                return 403, (
+                    b'{"error":{"message":"This account only allows Codex official clients","type":"forbidden_error"}}'
+                    b'event: response.failed\ndata: {"type":"response.failed","response":{"status":"failed"}}\n\n'
+                )
+            return 404, {"error": {"code": "model_not_found", "message": "Model not available"}}
+
+        root, _ = self.relay(answer)
+        cli.station_save("strict-codex", url=root, key=KEY, checkin_mode="none")
+        fake_fp = {
+            "status": "match", "label": "指纹吻合", "summary": "mock match",
+            "samples": 1, "submitted": 1, "parsed_numbers": 300, "total_models": 83,
+            "top1_model": "gpt-6.3-astra", "top1_display": "gpt-6.3-astra",
+            "top1_family": "GPT", "top1_score": 3.21, "top1_prob": None, "claim_rank": 1,
+            "top3": [],
+        }
+        with patch.dict(os.environ, {"PATH": str(bin_dir) + os.pathsep + os.environ.get("PATH", "")}), \
+             patch.object(cli, "lmfpd_analyze_outputs", return_value=dict(fake_fp)):
+            rows, _ = self.probe("strict-codex", targets=["gpt-6.3-astra", "gpt-6.2-sol"])
+        by_m = {r["model"]: r for r in rows}
+        self.assertIs(by_m["gpt-6.3-astra"]["available"], True)
+        self.assertEqual(by_m["gpt-6.3-astra"]["endpoint"], "codex exec")
+        self.assertEqual(by_m["gpt-6.3-astra"]["fingerprint"]["label"], "指纹吻合")
+        self.assertIs(by_m["gpt-6.2-sol"]["available"], False)
+
 
 if __name__ == "__main__":
     unittest.main()

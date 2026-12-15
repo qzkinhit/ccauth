@@ -40,7 +40,7 @@ if os.name == "nt":
 else:
     import fcntl
 
-VERSION = "1.9.0"
+VERSION = "1.9.1"
 NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
 RESERVED = {"save", "use", "list", "ls", "status", "current", "rm", "remove",
             "help", "version", "path", "gemini", "agy", "official", "codex", "state", "collab",
@@ -8906,16 +8906,35 @@ def collab_codex_request(task, system, text, images=(), wanted_model=None, provi
     agy_die(f"Codex collaboration request failed: {last_err}", f"Codex 协作请求失败：{last_err}")
 
 
+def _codex_bin_version(path):
+    try:
+        r = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=3)
+        m = re.search(r"(\d+)\.(\d+)\.(\d+)", (r.stdout or "") + " " + (r.stderr or ""))
+        if m:
+            return tuple(int(x) for x in m.groups())
+    except Exception:
+        pass
+    return (0, 0, 0)
+
+
 def _find_codex_binary():
     which = shutil.which("codex")
-    if which:
-        return which
-    for p in ("/opt/homebrew/bin/codex", "/usr/local/bin/codex",
+    cands = []
+    if which and os.access(which, os.X_OK):
+        # Respect custom/test binaries placed under user HOME or temp dirs immediately.
+        if which.startswith(HOME) or which.startswith(tempfile.gettempdir()):
+            return which
+        cands.append(which)
+    for p in ("/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
               "/Applications/Codex.app/Contents/Resources/codex",
-              "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"):
-        if os.access(p, os.X_OK):
-            return p
-    return None
+              "/opt/homebrew/bin/codex", "/usr/local/bin/codex"):
+        if os.access(p, os.X_OK) and p not in cands:
+            cands.append(p)
+    if not cands:
+        return None
+    if len(cands) == 1:
+        return cands[0]
+    return max(cands, key=_codex_bin_version)
 
 
 def collab_run_codex_agent(task_kind, workdir, prompt_text, wanted_model, provider=None,
@@ -11144,8 +11163,11 @@ def _probe_value(path, doc):
 
 
 def _probe_problem(code, raw, doc, transport_error, path):
-    # Classify upstream text locally. A gateway may echo credentials in any error field.
-    text = (json.dumps(doc, ensure_ascii=False) if doc else raw[:8192].decode("utf-8", "replace")).lower()
+    # Classify upstream text locally. Include raw bytes too because relays like Sub2API
+    # may prepend JSON error text before an SSE response.failed frame on HTTP 403.
+    raw_txt = raw[:8192].decode("utf-8", "replace") if raw else ""
+    doc_txt = json.dumps(doc, ensure_ascii=False) if doc else ""
+    text = (raw_txt + " " + doc_txt).lower() if (raw_txt and doc_txt) else (doc_txt or raw_txt).lower()
     text = re.sub(r"[_-]", " ", text)
     if code == 402 or re.search(
             r"(insufficient|not enough|no remaining|out of|low) (user |api |account )?(quota|balance|credits?|funds)"
@@ -11169,6 +11191,10 @@ def _probe_problem(code, raw, doc, transport_error, path):
     if transport_error:
         return transport_error, "net"
     if code in (401, 403):
+        if code == 403 and any(s in text for s in (
+                "only allows codex", "codex official client", "client not allowed",
+                "官方交互式编程客户端", "仅支持最新官方", "仅支持官方", "codex client")):
+            return tt("Requires official Codex client", "仅允许官方 Codex 客户端"), "codex_cli_required"
         return (tt("Invalid credentials", "凭据未通过验证") if code == 401 else tt("Access denied", "访问被拒")), "auth"
     if code == 404:
         return tt("Model or endpoint not found", "未找到模型或接口"), None
@@ -11209,6 +11235,12 @@ class ProbeOrigin:
                 time.sleep(1.8)
                 started = time.monotonic()
                 code, raw, error, s_meta = _probe_http_ex(site, path, body, cursor, expected_count=expected_count)
+            elif code is None and error in (tt("TLS handshake failed", "TLS 握手失败"),
+                                            tt("Connection failed", "连接失败"),
+                                            tt("Transfer failed", "传输失败")):
+                time.sleep(1.5)
+                started = time.monotonic()
+                code, raw, error, s_meta = _probe_http_ex(site, path, body, cursor, expected_count=expected_count)
         finished = time.monotonic()
         elapsed_ms = round((finished - started) * 1000)
         jitter = (__import__("random").uniform(0.25, 0.85) if PROBE_INTERVAL >= 2.0 else 0.0)
@@ -11246,6 +11278,102 @@ class ProbeOrigin:
                 info["reason"] = tt("Invalid catalog cursor", "模型列表的分页标记无效")
                 return found, info, stop
             seen.add(cursor)
+
+
+def _probe_via_codex_cli(site, model, challenge):
+    """Fallback probe using the genuine locally installed official `codex exec` CLI (zero spoofing)
+    for relays that reject direct HTTP clients and only allow official Codex CLI/App."""
+    cbin = _find_codex_binary()
+    if not cbin:
+        return False, {"endpoint": PROBE_RESPONSES, "http_status": 403, "elapsed_ms": 0,
+                       "reason": tt("Requires official Codex client", "仅允许官方 Codex 客户端"),
+                       "checked_at": _probe_now()}, "codex_cli_required"
+    base_v1 = site["root"].rstrip("/")
+    if not base_v1.endswith("/v1"):
+        base_v1 += "/v1"
+    started = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix="ccauth_probe_codex_") as td:
+        chome = os.path.join(td, "codex_home")
+        os.makedirs(chome, mode=0o700)
+        _write_private(os.path.join(chome, "auth.json"),
+                       json.dumps({"OPENAI_API_KEY": site["key"]}))
+        _write_private(os.path.join(chome, "config.toml"), (
+            'model_provider = "custom"\n'
+            f'model = {json.dumps(model)}\n'
+            'model_reasoning_effort = "low"\n\n'
+            '[model_providers.custom]\n'
+            'name = "custom"\n'
+            f'base_url = {json.dumps(base_v1)}\n'
+            'wire_api = "responses"\n'
+            'requires_openai_auth = true\n'
+            'supports_websockets = false\n'
+            'stream_max_retries = 1\n'
+        ))
+        out_file = os.path.join(td, "reply.txt")
+        cmd = [cbin, "exec", "--skip-git-repo-check", "-s", "read-only", "--json", "-o", out_file, challenge["prompt"]]
+        env = dict(os.environ, CODEX_HOME=chome)
+        flags = 0x08000000 if IS_WIN else 0
+        try:
+            r = subprocess.run(cmd, env=env, cwd=td, capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", timeout=PROBE_TIMEOUT, creationflags=flags)
+        except subprocess.TimeoutExpired:
+            elapsed_ms = round((time.monotonic() - started) * 1000)
+            return False, {"endpoint": "codex exec", "http_status": None, "elapsed_ms": elapsed_ms,
+                           "reason": tt("Request timed out", "请求超时"), "checked_at": _probe_now()}, "net"
+        except OSError as e:
+            elapsed_ms = round((time.monotonic() - started) * 1000)
+            return False, {"endpoint": "codex exec", "http_status": None, "elapsed_ms": elapsed_ms,
+                           "reason": str(e)[:120], "checked_at": _probe_now()}, "net"
+        elapsed_ms = round((time.monotonic() - started) * 1000)
+        reply_text = _read_text(out_file) if os.path.exists(out_file) else ""
+        out_tok = 0
+        think_tok = None
+        has_breakdown = False
+        err_msg = ""
+        for ln in (r.stdout or "").splitlines():
+            ln = ln.strip()
+            if not ln.startswith("{"):
+                continue
+            try:
+                ev = json.loads(ln)
+            except ValueError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            if ev.get("type") == "item.completed" and isinstance(ev.get("item"), dict):
+                it = ev["item"]
+                if not reply_text and it.get("type") == "agent_message" and isinstance(it.get("text"), str):
+                    reply_text = it["text"]
+            elif ev.get("type") == "turn.completed" and isinstance(ev.get("usage"), dict):
+                u = ev["usage"]
+                out_tok = int(u.get("output_tokens") or 0)
+                if "reasoning_tokens" in u:
+                    think_tok = int(u.get("reasoning_tokens") or 0)
+                    has_breakdown = True
+            elif ev.get("type") in ("error", "turn.failed"):
+                err_msg = str(ev.get("message") or (ev.get("error") or {}).get("message") or "")
+        if r.returncode == 0 and reply_text.strip():
+            if out_tok <= 0:
+                out_tok = max(1, len(reply_text) // 4)
+            tps = round(out_tok / (elapsed_ms / 1000.0), 1) if elapsed_ms >= 500 and out_tok >= 32 else 0.0
+            meta = {
+                "text": reply_text.strip(),
+                "response_model": "",
+                "out_tokens": out_tok,
+                "think_tokens": think_tok,
+                "has_usage_breakdown": has_breakdown,
+                "sig_kind": "",
+                "ttft_ms": None,
+                "decode_tps": tps if tps <= 650.0 else 0.0,
+            }
+            return True, {"endpoint": "codex exec", "http_status": 200, "elapsed_ms": elapsed_ms,
+                          "reason": "", "checked_at": _probe_now(), "_meta": meta}, None
+        raw_err = (err_msg or r.stderr or r.stdout or "").encode("utf-8", "replace")
+        code_m = re.search(r"\b(401|402|403|404|429|500|502|503|504)\b", raw_err.decode("utf-8", "replace"))
+        hcode = int(code_m.group(1)) if code_m else None
+        reason, stop = _probe_problem(hcode, raw_err, None, "", PROBE_RESPONSES)
+        return False, {"endpoint": "codex exec", "http_status": hcode, "elapsed_ms": elapsed_ms,
+                       "reason": reason, "checked_at": _probe_now()}, stop
 
 
 def _probe_skipped(site, model, reason):
@@ -11333,6 +11461,7 @@ def _probe_group(sites, cached, keys, targets=None, all_catalog=False, samples=1
         key_dead = cat_stop in ("quota", "user_quota", "auth", "net") and not live
         dead_reason = cat_info["reason"]
         consec_429, any_ok = 0, False
+        codex_cli_blocked = False
 
         for model in models_to_test:
             if key_dead:
@@ -11342,11 +11471,19 @@ def _probe_group(sites, cached, keys, targets=None, all_catalog=False, samples=1
             ok, info, stop = None, None, None
             primary_info, primary_stop = None, None
             win_route_idx = 0
+            used_codex_cli = False
             routes = list(_probe_routes(model, challenges[0]))
             for r_idx, (path, body) in enumerate(routes):
                 ok, info, stop = origin.request(site, path, body, expected_count=challenges[0]["expected_count"])
                 if ok:
                     win_route_idx = r_idx
+                    break
+                if stop == "codex_cli_required" and path == PROBE_RESPONSES and not codex_cli_blocked and _find_codex_binary():
+                    ok, info, stop = _probe_via_codex_cli(site, model, challenges[0])
+                    if ok:
+                        used_codex_cli = True
+                    elif stop == "codex_cli_required":
+                        codex_cli_blocked = True
                     break
                 if r_idx == 0:
                     primary_info, primary_stop = info, stop
@@ -11359,7 +11496,7 @@ def _probe_group(sites, cached, keys, targets=None, all_catalog=False, samples=1
                 # cleanly on /v1/chat/completions with Bearer auth; allow fallback in that case!
                 if stop == "auth" and path.startswith("/v1beta/"):
                     continue
-                if stop in ("quota", "user_quota", "rate", "auth", "no_channel", "chat_disabled", "net", "redirect"):
+                if stop in ("quota", "user_quota", "rate", "auth", "codex_cli_required", "no_channel", "chat_disabled", "net", "redirect"):
                     break
             first_meta = info.pop("_meta", None) if isinstance(info, dict) else None
             row = dict(info, site=name, model=model, available=bool(ok))
@@ -11368,9 +11505,12 @@ def _probe_group(sites, cached, keys, targets=None, all_catalog=False, samples=1
                 agg_meta = dict(first_meta)
                 if sample_n > 1:
                     for extra_ch in challenges[1:]:
-                        extra_routes = list(_probe_routes(model, extra_ch))
-                        e_path, e_body = extra_routes[min(win_route_idx, len(extra_routes) - 1)]
-                        e_ok, e_info, _ = origin.request(site, e_path, e_body, expected_count=extra_ch["expected_count"])
+                        if used_codex_cli:
+                            e_ok, e_info, _ = _probe_via_codex_cli(site, model, extra_ch)
+                        else:
+                            extra_routes = list(_probe_routes(model, extra_ch))
+                            e_path, e_body = extra_routes[min(win_route_idx, len(extra_routes) - 1)]
+                            e_ok, e_info, _ = origin.request(site, e_path, e_body, expected_count=extra_ch["expected_count"])
                         e_meta = e_info.pop("_meta", None) if isinstance(e_info, dict) else None
                         if e_ok and e_meta:
                             fp_outputs.append({"text": e_meta.get("text") or "", "expected_count": extra_ch["expected_count"]})
