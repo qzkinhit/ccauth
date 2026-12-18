@@ -40,7 +40,7 @@ if os.name == "nt":
 else:
     import fcntl
 
-VERSION = "1.9.4"
+VERSION = "1.9.5"
 NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
 RESERVED = {"save", "use", "list", "ls", "status", "current", "rm", "remove",
             "help", "version", "path", "gemini", "agy", "official", "codex", "state", "collab",
@@ -10592,7 +10592,14 @@ def _lmfpd_model_vendor_tier(slug):
     return "", 0
 
 
-def lmfpd_evaluate_claim_match(results, claimed_model, used_outputs=1):
+_LMFPD_VENDOR_LABELS = {
+    "gemini": "Gemini", "claude": "Claude", "gpt": "GPT", "grok": "Grok",
+    "deepseek": "DeepSeek", "qwen": "Qwen", "glm": "GLM", "kimi": "Kimi",
+    "minimax": "MiniMax", "step": "Step",
+}
+
+
+def lmfpd_evaluate_claim_match(results, claimed_model, used_outputs=1, sig_kind=""):
     if not results:
         return None
     bank_ids = [r["model"] for r in results]
@@ -10615,17 +10622,40 @@ def lmfpd_evaluate_claim_match(results, claimed_model, used_outputs=1):
     vendor_matches = [r for r in results if r["family"] == spec["vendor"]]
     best_vendor = vendor_matches[0] if vendor_matches else None
     n_total = len(results)
+    vendor_label = (best_vendor["family_name"] if best_vendor and best_vendor.get("family_name")
+                    else _LMFPD_VENDOR_LABELS.get(spec["vendor"], spec["vendor"]))
+    native_sig_ok = (
+        (spec["vendor"] == "gemini" and sig_kind == "tink")
+        or (spec["vendor"] == "claude" and sig_kind == "anthropic")
+    )
 
-    if top1["family"] != spec["vendor"] and (not best_vendor or best_vendor["rank"] >= 4):
-        severe = (not best_vendor or best_vendor["rank"] >= 8
-                  or (top1.get("probability") is not None and top1["probability"] >= 0.45))
-        status = "cross_vendor_sub" if severe else "warn_mismatch"
-        label = tt("Suspected swap", "疑似换壳") if severe else tt("Family drift", "家族偏离")
-        cr = f"#{best_exact['rank']} ({best_exact['display_name']})" if best_exact else (
-            f"#{best_vendor['rank']}" if best_vendor else "未进前列")
-        summary = (f"疑似跨厂商换壳：声称 {spec['label']}，盲测 Top 1 为 {top1['display_name']}（{top1['family_name']}），目标排 {cr}"
-                   if severe else
-                   f"家族偏离提醒：Top 1 为 {top1['display_name']}（{top1['family_name']}），目标家族最高排 {cr}（可开 3 题校准复核）")
+    if top1["family"] != spec["vendor"]:
+        # Top 1 is from a different vendor: never classify as same-vendor ("同厂近亲" / "XX 家族一致").
+        cr_exact = f"#{best_exact['rank']}（{best_exact['display_name']}）" if best_exact else "未进前列"
+        cr_vendor = f"#{best_vendor['rank']}（{best_vendor['display_name']}）" if best_vendor else "未进前列"
+        if native_sig_ok:
+            sig_note = f"原生签名 {sig_kind} 已确认 {vendor_label} 后端"
+            if best_exact and best_exact["rank"] <= 3:
+                status = "match"
+                label = tt("Verified match", "指纹吻合")
+                summary = (f"盲测指纹吻合（{sig_note}）：{best_exact['display_name']} 位列第 #{best_exact['rank']} / {n_total}，"
+                           f"单题统计 Top 1 略偏至 {top1['display_name']}（z={top1['score']:.2f}）")
+            else:
+                status = "warn_mismatch"
+                label = tt("1-sample drift", "单题波动") if used_outputs < 3 else tt("Fingerprint drift", "指纹偏离")
+                summary = (f"{label}（{sig_note}）：统计 Top 1 漂移至 {top1['display_name']}（{top1['family_name']}，z={top1['score']:.2f}），"
+                           f"{vendor_label} 最高排 {cr_vendor}，目标排 {cr_exact}（可开 3 题校准复核）")
+        elif not best_vendor or best_vendor["rank"] >= 8 or (
+                top1.get("probability") is not None and top1["probability"] >= 0.45):
+            status = "cross_vendor_sub"
+            label = tt("Suspected swap", "疑似换壳")
+            summary = f"疑似跨厂商换壳：声称 {spec['label']}，盲测 Top 1 为 {top1['display_name']}（{top1['family_name']}），目标排 {cr_exact}"
+        else:
+            status = "warn_mismatch"
+            label = tt("Family drift", "跨厂偏离")
+            ex_tail = f"，目标排 {cr_exact}" if best_exact and best_exact != best_vendor else ""
+            summary = (f"跨厂偏离：盲测 Top 1 为 {top1['display_name']}（{top1['family_name']}，z={top1['score']:.2f}），"
+                       f"非 {vendor_label} 家族，同厂最高排 {cr_vendor}{ex_tail}（建议 3 题校准复核）")
     elif top1["model"] in spec["downgrade"] and (not best_exact or best_exact["rank"] > top1["rank"]):
         z_gap = (top1["score"] - best_exact["score"]) if best_exact else 99.0
         if used_outputs < 3 and best_exact and best_exact["rank"] <= 6 and z_gap < 0.65:
@@ -10641,12 +10671,12 @@ def lmfpd_evaluate_claim_match(results, claimed_model, used_outputs=1):
     elif best_exact and best_exact["rank"] <= 3:
         status = "match"
         label = tt("Verified match", "指纹吻合")
-        summary = f"盲测指纹吻合：{best_exact['display_name']} 位列第 #{best_exact['rank']} / {n_total}（{top1['family_name']} 家族一致）"
+        summary = f"盲测指纹吻合：{best_exact['display_name']} 位列第 #{best_exact['rank']} / {n_total}（{vendor_label} 家族一致）"
     else:
         status = "close_sibling"
         label = tt("Close sibling", "同厂近亲")
         cr = f"，{best_exact['display_name']} 排第 #{best_exact['rank']}" if best_exact else ""
-        summary = f"同厂近亲：Top 1 为 {top1['display_name']}{cr}（{top1['family_name']} 家族一致）"
+        summary = f"同厂近亲：Top 1 为 {top1['display_name']}{cr}（{vendor_label} 家族一致）"
 
     return {
         "status": status,
@@ -10659,7 +10689,7 @@ def lmfpd_evaluate_claim_match(results, claimed_model, used_outputs=1):
     }
 
 
-def lmfpd_analyze_outputs(outputs, claimed_model, bank=None, artifact=None):
+def lmfpd_analyze_outputs(outputs, claimed_model, bank=None, artifact=None, sig_kind=""):
     """Score 1..3 model text outputs with shared-detector-v2 and return structured fingerprint verdict."""
     clean = [{"text": str(o.get("text") or ""), "expected_count": int(o.get("expected_count") or 300)}
              for o in (outputs or []) if str(o.get("text") or "").strip()]
@@ -10725,7 +10755,7 @@ def lmfpd_analyze_outputs(outputs, claimed_model, bank=None, artifact=None):
             "score": round(ranking[m_i], 4),
             "probability": round(probs[m_i], 6) if probs is not None else None,
         })
-    cm = lmfpd_evaluate_claim_match(results, claimed_model, used_outputs=len(accepted))
+    cm = lmfpd_evaluate_claim_match(results, claimed_model, used_outputs=len(accepted), sig_kind=sig_kind)
     top1 = results[0]
     top3 = [{"rank": r["rank"], "model": r["model"], "display_name": r["display_name"],
              "family": r["family_name"], "score": r["score"], "prob": r["probability"]}
@@ -11355,7 +11385,8 @@ def _probe_extract_meta(path, doc, elapsed_ms=0, stream_meta=None):
                     think_tok = int(think_tok or 0)
                     has_breakdown = True
 
-    text = "\n".join(text_parts).strip()
+    sep = "" if path.startswith("/v1beta/") else "\n"
+    text = sep.join(text_parts).strip()
     if out_tok <= 0 and text:
         out_tok = max(1, len(text) // 4)
     vis_tok = max(0, out_tok - int(think_tok or 0)) if out_tok > int(think_tok or 0) else out_tok
@@ -11443,8 +11474,18 @@ def _probe_document(path, raw):
                 if not isinstance(cand, dict):
                     continue
                 for pt in (cand.get("content") or {}).get("parts") or []:
-                    if isinstance(pt, dict):
-                        merged_parts.append(pt)
+                    if not isinstance(pt, dict):
+                        continue
+                    # Coalesce adjacent non-thought SSE text chunks so split multi-digit tokens stay intact.
+                    if (merged_parts and not pt.get("thought") and not merged_parts[-1].get("thought")
+                            and isinstance(pt.get("text"), str) and isinstance(merged_parts[-1].get("text"), str)):
+                        merged_parts[-1]["text"] += pt["text"]
+                        if pt.get("thoughtSignature") and not merged_parts[-1].get("thoughtSignature"):
+                            merged_parts[-1]["thoughtSignature"] = pt["thoughtSignature"]
+                        if pt.get("thought_signature") and not merged_parts[-1].get("thought_signature"):
+                            merged_parts[-1]["thought_signature"] = pt["thought_signature"]
+                    else:
+                        merged_parts.append(dict(pt))
                 if cand.get("finishReason"):
                     finish_reason = cand["finishReason"]
                 break
@@ -12311,7 +12352,7 @@ def _probe_group(sites, cached, keys, targets=None, all_catalog=False, samples=1
                                 agg_meta["response_model"] = e_meta["response_model"]
                             if not agg_meta.get("sig_kind") and e_meta.get("sig_kind"):
                                 agg_meta["sig_kind"] = e_meta["sig_kind"]
-                fp = lmfpd_analyze_outputs(fp_outputs, model)
+                fp = lmfpd_analyze_outputs(fp_outputs, model, sig_kind=agg_meta.get("sig_kind") or "")
                 if not fp:
                     t_tok = agg_meta.get("think_tokens")
                     fp = {

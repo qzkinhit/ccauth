@@ -1317,6 +1317,23 @@ class ProbeTests(unittest.TestCase):
         ]
         self.assertEqual(cli.lmfpd_evaluate_claim_match(mock_rank_swap, "gpt-6.3-astra", 3)["status"], "cross_vendor_sub")
 
+        # Regression: cross-vendor Top 1 with same-vendor #2 must NEVER be labeled "同厂近亲 / Qwen 家族一致".
+        mock_rank_cross_top1 = [
+            {"rank": 1, "model": "qwen3.8-omni-flash", "display_name": "qwen3.8-omni-flash", "family": "qwen", "family_name": "Qwen", "score": 2.52, "probability": None},
+            {"rank": 2, "model": "gemini-4-carbon", "display_name": "gemini-4-carbon", "family": "gemini", "family_name": "Gemini", "score": 2.03, "probability": None},
+            {"rank": 11, "model": "gemini-4-neon", "display_name": "gemini-4-neon", "family": "gemini", "family_name": "Gemini", "score": 1.31, "probability": None},
+        ]
+        verdict_no_sig = cli.lmfpd_evaluate_claim_match(mock_rank_cross_top1, "gemini-4-neon", 1, sig_kind="")
+        self.assertEqual(verdict_no_sig["status"], "warn_mismatch")
+        self.assertNotIn("同厂近亲", verdict_no_sig["label"])
+        self.assertNotIn("Qwen 家族一致", verdict_no_sig["summary"])
+        self.assertIn("非 Gemini 家族", verdict_no_sig["summary"])
+        verdict_tink = cli.lmfpd_evaluate_claim_match(mock_rank_cross_top1, "gemini-4-neon", 1, sig_kind="tink")
+        self.assertEqual(verdict_tink["status"], "warn_mismatch")
+        self.assertEqual(verdict_tink["label"], "单题波动")
+        self.assertIn("原生签名 tink 已确认 Gemini 后端", verdict_tink["summary"])
+        self.assertNotIn("同厂近亲", verdict_tink["summary"])
+
         # 3. Degradation signals flag echoed model downgrade, signature mismatch, and zero-thinking flagship.
         flags, lbl = cli._probe_degradation_signals("gemini-4-neon", {
             "response_model": "gemini-3.5-flash", "out_tokens": 420, "think_tokens": 0,
@@ -1415,8 +1432,12 @@ class ProbeTests(unittest.TestCase):
 
     def test_gemini_sse_stream_probe_with_thinking_level_low(self):
         llm_seq = [((i * 73) % 150 + 1) if i % 2 == 0 else (200 + (i * 59) % 150) for i in range(300)]
-        half1 = ", ".join(str(x) for x in llm_seq[:150]) + ", "
-        half2 = ", ".join(str(x) for x in llm_seq[150:])
+        full_text = ", ".join(str(x) for x in llm_seq)
+        # Deliberately split mid-integer (inside a 3-digit token!) to verify SSE coalescing never chops digits.
+        cut = full_text.find("259") + 1
+        self.assertGreater(cut, 1)
+        half1 = full_text[:cut]
+        half2 = full_text[cut:]
         seen = []
 
         def sse_writer(w):
@@ -1451,9 +1472,9 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(len(seen), 1)
         self.assertIn(":streamGenerateContent?alt=sse", seen[0][0])
         self.assertEqual(seen[0][1]["generationConfig"]["thinkingConfig"], {"thinkingLevel": "low"})
-        # Confirm both SSE chunks were merged into 300 integers before fingerprinting.
+        # Confirm both SSE chunks merged without inserting newlines inside multi-digit integers.
         passed_outputs = mock_fp.call_args[0][0]
-        self.assertEqual(len(cli.lmfpd_parse_numbers(passed_outputs[0]["text"])), 300)
+        self.assertEqual(cli.lmfpd_parse_numbers(passed_outputs[0]["text"]), llm_seq)
         self.assertIs(rows[0]["available"], True)
         self.assertEqual(rows[0]["fingerprint"]["sig_kind"], "tink")
         self.assertEqual(rows[0]["fingerprint"]["think_tokens"], 1200)
