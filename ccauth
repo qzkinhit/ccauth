@@ -40,11 +40,11 @@ if os.name == "nt":
 else:
     import fcntl
 
-VERSION = "1.9.5"
+VERSION = "1.9.6"
 NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
 RESERVED = {"save", "use", "list", "ls", "status", "current", "rm", "remove",
             "help", "version", "path", "gemini", "agy", "official", "codex", "state", "collab",
-            "station", "stations", "log", "logs", "export", "import", "daily", "writing", "write-rules", "biwrite"}
+            "station", "stations", "redeem", "log", "logs", "export", "import", "daily", "writing", "write-rules", "biwrite"}
 
 # Account-scoped caches in the global config. They describe the previous
 # account's subscription and model entitlements, so they must be dropped on
@@ -120,6 +120,7 @@ Usage (collaboration mode: Claude decides, Codex sol executes, Gemini neon revie
   ccauth collab <subcommand>     run 'ccauth collab help'
 
 Machine-readable state (used by the macOS app):
+  ccauth redeem [site] [text]    extract redeem code(s) from pasted bot text and redeem automatically
   ccauth probe [site]            test live model availability for one site or all saved API keys
   ccauth state                   print accounts, relays, check-in, model probes and Codex routing as JSON
 
@@ -210,6 +211,7 @@ Profile directory:  {profiles}""",
   ccauth collab <子命令>         运行 ccauth collab help 查看
 
 机器可读状态（供 macOS 应用读取）
+  ccauth redeem [站点名] [文本]   自动识别机器人消息里的兑换码与站点并完成兑换
   ccauth probe [站点名]          实测指定站点的模型可用性，省略名字时检测所有有 key 的站点
   ccauth state                   以 JSON 输出账号、中转站、签到、模型检测与 Codex 分流状态
 
@@ -5371,6 +5373,435 @@ def station_rm(name):
     print(tt(f"Removed station {name}.", f"已删除中转站 {name}"))
 
 
+_REDEEM_2LEVEL_TLDS = {
+    "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "co.uk", "org.uk",
+    "co.jp", "ne.jp", "or.jp", "edu.kg", "com.hk", "com.tw", "com.au", "com.sg",
+}
+
+_REDEEM_LABELED_RE = re.compile(
+    r"(?:兑换码|卡密|充值码|福利码|领奖码|积分码|redeem(?:\s*code)?|promo(?:\s*code)?|topup(?:\s*code)?|voucher(?:\s*code)?|code)"
+    r"\s*(?:[:：=]|为|是)\s*([A-Za-z0-9][A-Za-z0-9_-]{11,63})",
+    re.IGNORECASE,
+)
+_REDEEM_HEX32_RE = re.compile(r"(?<![A-Za-z0-9_-])([0-9a-fA-F]{32})(?![A-Za-z0-9_-])")
+_REDEEM_UUID_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?![A-Za-z0-9_-])"
+)
+_REDEEM_URL_HOST_RE = re.compile(r"https?://([A-Za-z0-9.-]+)", re.IGNORECASE)
+_REDEEM_DOMAIN_RE = re.compile(
+    r"(?<![A-Za-z0-9@._-])([A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*"
+    r"\.(?:com|cn|net|org|top|xyz|io|ai|dev|app|cc|me|co|gg|vip|pro|site|club|tech|cloud|icu|kg|uk|jp|de|fr|hk|tw|sg))(?![A-Za-z0-9.-])",
+    re.IGNORECASE,
+)
+
+
+def _redeem_reg_domain(host):
+    h = (host or "").strip().lower().strip(".")
+    if not h or "." not in h:
+        return h
+    parts = h.split(".")
+    if len(parts) >= 3 and ".".join(parts[-2:]) in _REDEEM_2LEVEL_TLDS:
+        return ".".join(parts[-3:])
+    return ".".join(parts[-2:])
+
+
+def _redeem_extract_domains(text):
+    out = []
+    for rx in (_REDEEM_URL_HOST_RE, _REDEEM_DOMAIN_RE):
+        for m in rx.finditer(text or ""):
+            h = m.group(1).strip().lower().rstrip(".")
+            if h and "." in h and h not in out:
+                out.append(h)
+    return out
+
+
+def _redeem_is_code_token(tok):
+    if not tok or not (12 <= len(tok) <= 64):
+        return False
+    low = tok.lower()
+    if low.startswith(("sk-", "cr_", "aiza", "http", "www.")):
+        return False
+    if "@" in tok or "." in tok or "/" in tok:
+        return False
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{11,63}", tok):
+        return False
+    return bool(re.search(r"[A-Za-z]", tok) and re.search(r"[0-9]", tok))
+
+
+def _redeem_match_station(text, stations_info, station_hint=None):
+    by_name = {info["name"]: info for info in stations_info}
+    if station_hint:
+        if station_hint in by_name:
+            return station_hint, [station_hint], _redeem_extract_domains(text)
+        for nm in by_name:
+            if nm.casefold() == station_hint.casefold():
+                return nm, [nm], _redeem_extract_domains(text)
+        return None, [], _redeem_extract_domains(text)
+
+    domains = _redeem_extract_domains(text)
+    reg_domains = {_redeem_reg_domain(d) for d in domains}
+    low_text = (text or "").lower()
+    scored = []
+    for info in stations_info:
+        nm = info["name"]
+        host = (urllib.parse.urlsplit(info.get("url") or "").hostname or "").lower()
+        rdom = _redeem_reg_domain(host)
+        score = 0
+        if host and host in domains:
+            score = max(score, 100)
+        elif rdom and rdom in reg_domains:
+            score = max(score, 90)
+        elif len(nm) >= 3 and re.search(r"(?<![A-Za-z0-9_-])" + re.escape(nm.lower()) + r"(?![A-Za-z0-9_-])", low_text):
+            score = max(score, 80)
+        if score > 0:
+            user = (info.get("username") or "").strip().lower()
+            if user and len(user) >= 3 and user in low_text:
+                score += 20
+            scored.append((score, nm))
+    if not scored:
+        return None, [], domains
+    best_score = max(s for s, _ in scored)
+    cands = [nm for s, nm in scored if s == best_score]
+    return (cands[0] if len(cands) == 1 else None), cands, domains
+
+
+def station_parse_redeem_text(text, station_hint=None):
+    """Extract redeem code(s) and auto-match station(s) from arbitrary pasted bot/user text."""
+    raw = text or ""
+    stations_info = [info for n in station_names() for info in (station_read(n),) if info]
+    found = []  # list of (pos, code)
+    seen = set()
+
+    def add_match(pos, tok):
+        tok = (tok or "").strip()
+        if tok and tok not in seen and _redeem_is_code_token(tok):
+            seen.add(tok)
+            found.append((pos, tok))
+
+    for m in _REDEEM_LABELED_RE.finditer(raw):
+        add_match(m.start(), m.group(1))
+    for m in _REDEEM_UUID_RE.finditer(raw):
+        add_match(m.start(), m.group(1))
+    for m in _REDEEM_HEX32_RE.finditer(raw):
+        add_match(m.start(), m.group(1))
+
+    if not found:
+        for m in re.finditer(r"[A-Za-z0-9][A-Za-z0-9_-]{15,63}", raw):
+            tok = m.group(0)
+            # Exclude bare host/email/url fragments
+            before = raw[max(0, m.start() - 1):m.start()]
+            after = raw[m.end():m.end() + 1]
+            if before in (".", "@", "/") or after in (".", "@", "/"):
+                continue
+            add_match(m.start(), tok)
+
+    found.sort(key=lambda x: x[0])
+    global_station, global_cands, global_domains = _redeem_match_station(raw, stations_info, station_hint=station_hint)
+    entries = []
+    for pos, code in found:
+        if station_hint:
+            st, cands = global_station, global_cands
+        else:
+            # Prefer a station mentioned near this specific code (for mixed multi-station pastes),
+            # falling back to global text match when unambiguous.
+            window = raw[max(0, pos - 180):min(len(raw), pos + len(code) + 180)]
+            st, cands, _ = _redeem_match_station(window, stations_info, station_hint=None)
+            if not st and not cands:
+                st, cands = global_station, global_cands
+            elif not st and global_station:
+                st, cands = global_station, global_cands
+        entries.append({"code": code, "station": st, "candidates": cands})
+
+    return {
+        "station": global_station,
+        "candidates": global_cands,
+        "domains": global_domains,
+        "codes": [e["code"] for e in entries],
+        "entries": entries,
+    }
+
+
+def station_redeem_one(name, code, _sub2api_cache=None):
+    """Redeem a single code against a configured station (Sub2API or NewAPI/OneAPI)."""
+    info = station_read(name)
+    if not info or not info.get("url"):
+        raise RuntimeError(tt(f"No station named {name}", f"没有名为 {name} 的中转站"))
+    url = info["url"].rstrip("/")
+    cmode = info.get("checkin_mode") or "none"
+    is_s2a = (cmode == "sub2api")
+    if not is_s2a and cmode in ("none", "key"):
+        if _sub2api_cache is not None and url in _sub2api_cache:
+            is_s2a = _sub2api_cache[url]
+        else:
+            is_s2a = agy_is_sub2api(url)
+            if _sub2api_cache is not None:
+                _sub2api_cache[url] = is_s2a
+
+    if is_s2a:
+        if not ((info.get("username") and info.get("password")) or info.get("access_token") or
+                (_read_json(os.path.join(agy_sites_dir(), name + ".json"), {}) or {}).get("refresh_token")):
+            raise RuntimeError(tt(
+                f"Station {name} requires saved login email and password to redeem codes",
+                f"站点 {name} 需要先保存登录邮箱和密码才能自动兑换（在「账号/Key」中补充）"))
+        http_code, d = agy_sub2api_call(name, "/api/v1/redeem", "POST", {"code": code})
+        if http_code in (200, 201) and isinstance(d, dict) and d.get("code") in (0, None):
+            data = d.get("data") if isinstance(d.get("data"), dict) else {}
+            val = data.get("value")
+            return {
+                "ok": True,
+                "station": name,
+                "code": code,
+                "platform": "sub2api",
+                "type": data.get("type") or "balance",
+                "value": float(val) if isinstance(val, (int, float)) else None,
+                "validity_days": data.get("validity_days"),
+                "message": d.get("message") or "success",
+            }
+        err_msg = (d.get("message") if isinstance(d, dict) else None) or f"HTTP {http_code}"
+        return {
+            "ok": False,
+            "station": name,
+            "code": code,
+            "platform": "sub2api",
+            "type": None,
+            "value": None,
+            "message": str(err_msg),
+        }
+
+    # NewAPI / OneAPI redemption (/api/user/topup)
+    if info.get("username") and info.get("password"):
+        acct = dict(info.get("account") or {})
+        acct.setdefault("username", info["username"])
+        acct.setdefault("password", info["password"])
+        if info.get("user_id") and not acct.get("user_id"):
+            acct["user_id"] = info["user_id"]
+        sess = AgySession({"name": name, "url": url, "account": acct})
+        sess.ensure()
+        r = sess._json("/api/user/topup", "POST", {"key": code})
+        if os.path.exists(os.path.join(agy_provider_dir(), name + ".json")):
+            sess.save()
+        if r.get("success"):
+            raw_v = r.get("data")
+            val = (float(raw_v) / 500000.0) if isinstance(raw_v, (int, float)) else None
+            return {
+                "ok": True,
+                "station": name,
+                "code": code,
+                "platform": "newapi",
+                "type": "balance",
+                "value": val,
+                "message": r.get("message") or "success",
+            }
+        return {
+            "ok": False,
+            "station": name,
+            "code": code,
+            "platform": "newapi",
+            "type": None,
+            "value": None,
+            "message": str(r.get("message") or "topup failed"),
+        }
+
+    if info.get("access_token"):
+        req = urllib.request.Request(
+            url + "/api/user/topup",
+            data=json.dumps({"key": code}).encode(),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": info["access_token"],
+                "New-Api-User": str(info.get("user_id") or ""),
+                "User-Agent": AGY_UA,
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=25) as resp:
+                r = _json_body(resp.read()) or {}
+        except urllib.error.HTTPError as e:
+            r = _json_body(e.read()) or {"success": False, "message": f"HTTP {e.code}"}
+        if r.get("success"):
+            raw_v = r.get("data")
+            val = (float(raw_v) / 500000.0) if isinstance(raw_v, (int, float)) else None
+            return {
+                "ok": True,
+                "station": name,
+                "code": code,
+                "platform": "newapi",
+                "type": "balance",
+                "value": val,
+                "message": r.get("message") or "success",
+            }
+        return {
+            "ok": False,
+            "station": name,
+            "code": code,
+            "platform": "newapi",
+            "type": None,
+            "value": None,
+            "message": str(r.get("message") or "topup failed"),
+        }
+
+    raise RuntimeError(tt(
+        f"Station {name} has no saved login credentials for code redemption",
+        f"站点 {name} 未保存登录凭据（账号密码或访问令牌），无法自动兑换"))
+
+
+def station_redeem_batch(text, station_hint=None, dry_run=False):
+    """Parse pasted text, redeem all recognized codes, refresh touched station balances, and persist history."""
+    parsed = station_parse_redeem_text(text, station_hint=station_hint)
+    if dry_run or not parsed["entries"]:
+        return {"parsed": parsed, "results": [], "balances": {}, "ok_count": 0, "fail_count": 0}
+
+    results = []
+    touched = []
+    s2a_cache = {}
+    for ent in parsed["entries"]:
+        code = ent["code"]
+        st_name = ent["station"]
+        if not st_name:
+            cands = ent.get("candidates") or []
+            if len(cands) > 1:
+                msg = tt(f"Multiple stations matched ({', '.join(cands)}); specify one explicitly",
+                         f"匹配到多个同域站点（{'、'.join(cands)}），请显式指定目标站点")
+            else:
+                msg = tt("Could not auto-detect target station; specify station name explicitly",
+                         "未能自动识别目标站点，请手动指定站点名")
+            results.append({"ok": False, "station": None, "code": code, "platform": None,
+                            "type": None, "value": None, "message": msg})
+            continue
+        try:
+            res = station_redeem_one(st_name, code, _sub2api_cache=s2a_cache)
+        except Exception as e:
+            res = {"ok": False, "station": st_name, "code": code, "platform": None,
+                   "type": None, "value": None, "message": str(e)}
+        results.append(res)
+        if res.get("ok") and st_name not in touched:
+            touched.append(st_name)
+
+    balances = {}
+    for st_name in touched:
+        try:
+            balances[st_name] = station_query_balance(st_name, fresh_window=0)
+        except Exception as e:
+            balances[st_name] = {"error": str(e)}
+
+    if results:
+        st_state = agy_state()
+        hist = list(st_state.get("redeem_history") or [])
+        now_iso = _probe_now()
+        for r in results:
+            c = r.get("code") or ""
+            hist.append({
+                "at": now_iso,
+                "station": r.get("station"),
+                "code_tail": c[-6:] if len(c) > 6 else c,
+                "ok": bool(r.get("ok")),
+                "value": r.get("value"),
+                "type": r.get("type"),
+                "message": r.get("message") or "",
+            })
+        st_state["redeem_history"] = hist[-50:]
+        agy_state_save(st_state)
+
+    ok_n = sum(1 for r in results if r.get("ok"))
+    return {
+        "parsed": parsed,
+        "results": results,
+        "balances": balances,
+        "ok_count": ok_n,
+        "fail_count": len(results) - ok_n,
+    }
+
+
+def station_redeem_cli(argv):
+    usage = tt("""ccauth redeem - auto-detect and redeem codes from pasted bot messages
+
+  ccauth redeem [station] [code or full message...] [--station NAME] [--clipboard|-c] [--dry-run] [--json]
+  ccauth station redeem [station] [text...] [--station NAME] [--clipboard|-c] [--dry-run] [--json]
+  pbpaste | ccauth redeem""",
+               """ccauth redeem - 自动识别机器人消息里的兑换码与目标站点并完成兑换
+
+  ccauth redeem [站点名] [兑换码或完整消息...] [--station 名字] [--clipboard|-c] [--dry-run] [--json]
+  ccauth station redeem [站点名] [文本...] [--station 名字] [--clipboard|-c] [--dry-run] [--json]
+  pbpaste | ccauth redeem""")
+    rest = list(argv or [])
+    if rest in (["help"], ["-h"], ["--help"]):
+        print(usage)
+        return
+    as_json = "--json" in rest
+    dry_run = ("--dry-run" in rest) or ("--parse" in rest)
+    use_clip = ("--clipboard" in rest) or ("-c" in rest)
+    use_stdin = "--stdin" in rest
+    station_hint = _opt(rest, "--station") or _opt(rest, "-s")
+    rest = [a for a in rest if a not in ("--json", "--dry-run", "--parse", "--clipboard", "-c", "--stdin")]
+
+    if station_hint is None and rest:
+        all_names = set(station_names())
+        first = rest[0]
+        matched_nm = next((n for n in all_names if n.casefold() == first.casefold()), None)
+        if matched_nm and (len(rest) > 1 or use_clip or use_stdin or not sys.stdin.isatty()):
+            station_hint = matched_nm
+            rest = rest[1:]
+
+    chunks = list(rest)
+    if use_clip:
+        if IS_MAC and shutil.which("pbpaste"):
+            cp = subprocess.run(["pbpaste"], capture_output=True, text=True, encoding="utf-8", errors="replace")
+            if cp.returncode == 0 and cp.stdout:
+                chunks.append(cp.stdout)
+        else:
+            agy_die("--clipboard requires macOS pbpaste", "--clipboard 仅在 macOS（pbpaste）下可用")
+    if use_stdin or (not chunks and not sys.stdin.isatty()):
+        piped = sys.stdin.read()
+        if piped:
+            chunks.append(piped)
+
+    text = "\n".join(chunks).strip()
+    if not text:
+        if as_json:
+            print(json.dumps({"ok": False, "error": "empty input", "parsed": {"codes": [], "entries": []}, "results": []}, ensure_ascii=False))
+            sys.exit(1)
+        print(usage)
+        sys.exit(1)
+
+    out = station_redeem_batch(text, station_hint=station_hint, dry_run=dry_run)
+    parsed = out["parsed"]
+    if as_json:
+        payload = dict(out, ok=(bool(parsed["codes"]) if dry_run else out["ok_count"] > 0))
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        if not payload["ok"]:
+            sys.exit(1)
+        return
+
+    if not parsed["codes"]:
+        agy_die("No redeem code found in the input text.", "未在输入文本中识别到有效兑换码")
+
+    if dry_run:
+        for ent in parsed["entries"]:
+            st_lbl = ent["station"] or (
+                f"多站候选：{'/'.join(ent['candidates'])}" if ent.get("candidates") else "未识别站点")
+            print(f"  [{st_lbl}] {ent['code']}")
+        return
+
+    for r in out["results"]:
+        c = r.get("code") or ""
+        c_disp = (c[:6] + "..." + c[-4:]) if len(c) > 12 else c
+        st_lbl = r.get("station") or "未识别站点"
+        if r.get("ok"):
+            val = r.get("value")
+            val_s = f"+${val:,.2f}" if isinstance(val, (int, float)) else (r.get("type") or "成功")
+            print(f"  ✓ [{st_lbl}] {c_disp}  {val_s}（{r.get('type') or 'balance'}）")
+        else:
+            print(f"  ✗ [{st_lbl}] {c_disp}  失败：{r.get('message')}")
+    for st_name, b in out["balances"].items():
+        if isinstance(b, dict) and b.get("left") is not None:
+            print(tt(f"  Updated balance ({st_name}): ${b['left']:,.2f}",
+                     f"  最新余额（{st_name}）：${b['left']:,.2f}"))
+    if out["ok_count"] == 0:
+        sys.exit(1)
+
+
 def station_main(argv):
     usage = tt("""ccauth station - unified relay station, API key, check-in and balance management
 
@@ -5380,6 +5811,7 @@ def station_main(argv):
   ccauth station key <name>                 print the saved API key of this station
   ccauth station secret <name>              print saved URL, username, password, token and API key as JSON
   ccauth station balance [name] [--json]    query live balance(s) and persist to disk
+  ccauth station redeem [name] [text...]    extract redeem code(s) from pasted text and redeem automatically
   ccauth station browser-login <name>       open Chrome to save login cookie for a browser check-in station
   ccauth station rm <name>                  delete a station""",
                """ccauth station - 中转站管理与签到（统一管理地址、API Key、签到与余额）
@@ -5391,6 +5823,7 @@ def station_main(argv):
   ccauth station key <名字>                 输出该站点当前保存的完整 API Key
   ccauth station secret <名字>              以 JSON 输出该站点保存的官网、账号、密码、令牌与 API Key
   ccauth station balance [名字] [--json]    实时查询单个或全部站点余额并落盘保存
+  ccauth station redeem [名字] [文本...]     自动识别粘贴消息中的兑换码与站点并完成兑换（简写 ccauth redeem）
   ccauth station browser-login <名字>       打开 Chrome 登录浏览器过盾签到站点
   ccauth station rm <名字>                  删除中转站""")
     if not argv or argv[0] in ("help", "-h", "--help"):
@@ -5480,6 +5913,8 @@ def station_main(argv):
                     print(f"  {n:<18} " + tt("balance ", "余额 ") + f"${b['left']:,.2f}{note}")
                 else:
                     print(f"  {n:<18} " + tt("unlimited key, used ", "不限额 key，已用 ") + f"${b.get('used') or 0:,.2f}")
+    elif cmd == "redeem":
+        station_redeem_cli(rest)
     elif cmd == "browser-login" and len(rest) == 1:
         info = station_read(rest[0])
         if not info or not info.get("url"):
@@ -11121,8 +11556,8 @@ def _probe_http_ex(site, path, body, cursor=None, expected_count=0, timeout=None
     stream_gem = path.startswith("/v1beta/") and ":streamGenerateContent" in path
     stream_resp = stream_gem or (path == PROBE_RESPONSES and isinstance(body, dict) and bool(body.get("stream")))
     req_timeout = PROBE_TIMEOUT if timeout is None else timeout
-    base_args = ["curl", "-q", "--silent", "--globoff", "--max-time", str(req_timeout),
-                 "--max-filesize", "8388608", "--header", "@-"]
+    base_args = ["curl", "-q", "--silent", "--globoff", "--connect-timeout", "15",
+                 "--max-time", str(req_timeout), "--max-filesize", "8388608", "--header", "@-"]
     if stream_resp:
         base_args.extend(["--no-buffer", "--include"])
     else:
@@ -11314,8 +11749,13 @@ def _probe_http_ex(site, path, body, cursor=None, expected_count=0, timeout=None
         error = errors.get(proc.returncode, tt("Transfer failed", "传输失败")) if proc.returncode else ""
         return code, raw, error, {}
 
+    t_direct = time.monotonic()
     code, raw, error, s_meta = run_curl(None)
-    if code is None and px:
+    direct_elapsed = time.monotonic() - t_direct
+    # Fall back to the system HTTPS proxy on fast connect/DNS/TLS failures, but do NOT burn a
+    # second full read timeout (e.g. 90s + 90s = 180s) when the server accepted TCP and simply hung.
+    is_read_timeout = (error == tt("Request timed out", "请求超时") and direct_elapsed >= min(25.0, float(req_timeout) * 0.5))
+    if code is None and px and not is_read_timeout:
         p_code, p_raw, p_err, p_meta = run_curl(px)
         if p_code is not None:
             return p_code, p_raw, p_err, p_meta
@@ -11643,14 +12083,27 @@ class ProbeOrigin:
         started = time.monotonic()
         code, raw, error, s_meta = _probe_http_ex(site, path, body, cursor, expected_count=expected_count)
         if PROBE_INTERVAL > 0:
-            if body is not None and code == 429 and b"rps limit" in raw[:512].lower():
-                time.sleep(2.1)
-                started = time.monotonic()
-                code, raw, error, s_meta = _probe_http_ex(site, path, body, cursor, expected_count=expected_count)
+            if code == 429:
+                # Shared-pool relays (e.g. anyrouter) frequently emit transient upstream 429s without
+                # saying "rps limit". Retry up to twice with backoff unless user quota is exhausted.
+                _, p_stop = _probe_problem(code, raw, None, error, path)
+                if p_stop != "user_quota":
+                    backoffs = (3.5, 7.0) if body is not None else (3.0,)
+                    for wait_s in backoffs:
+                        time.sleep(wait_s)
+                        started = time.monotonic()
+                        code, raw, error, s_meta = _probe_http_ex(site, path, body, cursor, expected_count=expected_count)
+                        if code != 429:
+                            break
+                        _, p_stop = _probe_problem(code, raw, None, error, path)
+                        if p_stop == "user_quota":
+                            break
             elif body is not None and code in (502, 503, 504):
-                time.sleep(1.8)
-                started = time.monotonic()
-                code, raw, error, s_meta = _probe_http_ex(site, path, body, cursor, expected_count=expected_count)
+                _, p_stop = _probe_problem(code, raw, None, error, path)
+                if p_stop != "no_channel":
+                    time.sleep(1.8)
+                    started = time.monotonic()
+                    code, raw, error, s_meta = _probe_http_ex(site, path, body, cursor, expected_count=expected_count)
             elif code is None and error in (tt("TLS handshake failed", "TLS 握手失败"),
                                             tt("Connection failed", "连接失败"),
                                             tt("Transfer failed", "传输失败")):
@@ -11660,7 +12113,7 @@ class ProbeOrigin:
         finished = time.monotonic()
         elapsed_ms = round((finished - started) * 1000)
         jitter = (__import__("random").uniform(0.25, 0.85) if PROBE_INTERVAL >= 2.0 else 0.0)
-        self.next_request = finished + PROBE_INTERVAL + jitter + (1.5 if code == 429 else 0.0)
+        self.next_request = finished + PROBE_INTERVAL + jitter + (3.5 if code == 429 else 0.0)
         doc = _probe_document(path, raw)
         raw_val = _probe_value(path, doc) if (code and 200 <= code < 300) else None
         if raw_val:
@@ -12279,7 +12732,9 @@ def _probe_group(sites, cached, keys, targets=None, all_catalog=False, samples=1
     usage_cache = {}
     st_snap = agy_state()
     sample_n = max(1, min(3, int(samples or 1)))
-    for site in sites:
+    for site_idx, site in enumerate(sites):
+        if site_idx > 0 and PROBE_INTERVAL > 0:
+            origin.next_request = max(origin.next_request, time.monotonic() + PROBE_INTERVAL * 1.5)
         name = site["name"]
         saved_bal = station_saved_balance(name, st_snap)
         has_positive_bal = (saved_bal.get("left") is not None and float(saved_bal["left"]) > 0.1
@@ -14545,6 +15000,9 @@ def main():
     if cmd in ("station", "stations"):
         station_main(rest)
         return
+    if cmd == "redeem":
+        station_redeem_cli(rest)
+        return
     if cmd == "codex":
         codex_main(rest)
         return
@@ -14568,8 +15026,9 @@ def main():
         return
     if cmd == "probe":
         if rest in (["-h"], ["--help"]):
-            print(tt("ccauth probe [station1,station2...] [--models a,b] [--set-models a,b|reset] [--calibrate|--samples 1|3] [--update-bank] [--all-catalog] [--force]",
-                     "ccauth probe [站点1,站点2...] [--models a,b] [--set-models a,b|reset] [--calibrate|--samples 1|3] [--update-bank] [--all-catalog] [--force]\n"
+            print(tt("ccauth probe [station1,station2...] [--models a,b] [--set-models a,b|reset] [--calibrate|--samples 1|3] [--update-bank] [--all-catalog] [--force] [--off station|--on station]",
+                     "ccauth probe [站点1,站点2...] [--models a,b] [--set-models a,b|reset] [--calibrate|--samples 1|3] [--update-bank] [--all-catalog] [--force] [--off 站点|--on 站点]\n"
+                     "  --off 关闭某站的测活和协作单次调用，--on 恢复\n"
                      "  用开源 lm-detector 300 整数盲测请求同步测活、识别 83 模型真身指纹与降档/换壳/降智信号（--calibrate 发 3 题解锁 Softmax 百分比置信度，防封号默认每日上限 2 次）"))
             return
         if "--update-bank" in rest:
@@ -14586,6 +15045,11 @@ def main():
         if "--reset-models" in rest:
             probe_set_targets("reset")
             return
+        for flag in ("--off", "--on"):
+            spec = _opt(rest, flag)
+            if spec is not None:
+                probe_set_off(spec, flag == "--off")
+                return
         custom_m = _opt(rest, "--models")
         samples_opt = _opt(rest, "--samples")
         calibrate = "--calibrate" in rest

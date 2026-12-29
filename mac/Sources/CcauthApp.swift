@@ -3678,12 +3678,151 @@ struct ProbeResults: View {
     }
 }
 
+struct RedeemCodeSheet: View {
+    @EnvironmentObject var store: Store
+    @Environment(\.uiScale) private var uiScale
+    @Environment(\.dismiss) private var dismiss
+    let stations: [StationInfo]
+    @State var selectedStation: String
+
+    @State private var rawText = ""
+    @State private var running = false
+    @State private var resultText = ""
+    @State private var resultOK: Bool? = nil
+
+    init(stations: [StationInfo], initialStation: String = "") {
+        self.stations = stations
+        _selectedStation = State(initialValue: initialStation)
+    }
+
+    private func buildArgs(dryRun: Bool) -> [String] {
+        var args = ["station", "redeem", "--stdin"]
+        if !selectedStation.isEmpty {
+            args += ["--station", selectedStation]
+        }
+        if dryRun {
+            args.append("--dry-run")
+        }
+        return args
+    }
+
+    private func runRedeem(dryRun: Bool) {
+        let payload = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !payload.isEmpty else { return }
+        running = true
+        resultText = ""
+        resultOK = nil
+        Task {
+            let (code, text) = await Runner.exec(buildArgs(dryRun: dryRun), input: payload)
+            if !dryRun {
+                await store.refresh()
+            }
+            await MainActor.run {
+                running = false
+                resultOK = (code == 0)
+                resultText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 8) {
+                Text("兑换码自动识别与兑换").appFont(.sheetTitle)
+                Spacer()
+                Button("从剪贴板粘贴") {
+                    if let s = NSPasteboard.general.string(forType: .string) {
+                        rawText = s
+                    }
+                }
+                .fixedSize(horizontal: true, vertical: false)
+            }
+
+            Text("直接粘贴 Telegram 等机器人发来的完整签到/邀请消息，支持一次粘贴多条兑换码，自动提取兑换码与目标站点并调用官网接口完成兑换与余额刷新。")
+                .appFont(.note)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            FieldRow(title: "目标站点") {
+                Picker("", selection: $selectedStation) {
+                    Text("自动识别（按消息域名或站点名匹配）").tag("")
+                    ForEach(stations) { st in
+                        let cred = (st.has_password == true || st.has_token == true) ? "" : "（未存登录凭据）"
+                        Text("\(st.name)\(cred)").tag(st.name)
+                    }
+                }
+                .labelsHidden()
+                .frame(maxWidth: round(360 * uiScale))
+            }
+
+            ZStack(alignment: .topLeading) {
+                TextEditor(text: $rawText)
+                    .appFont(.monoBody)
+                    .frame(minHeight: round(130 * uiScale), maxHeight: round(220 * uiScale))
+                    .padding(4)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(Color(nsColor: .textBackgroundColor))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .stroke(Color(nsColor: .separatorColor), lineWidth: 1)
+                    )
+                if rawText.isEmpty {
+                    Text("例如：\n签到成功！+100 积分（连续 1 天）你的 100 积分兑换码：a1b2c3d4e5f6登录 keyruo.com → 打开「兑换」页输入…")
+                        .appFont(.note)
+                        .foregroundStyle(.tertiary)
+                        .padding(10)
+                        .allowsHitTesting(false)
+                }
+            }
+
+            if !resultText.isEmpty {
+                ScrollView {
+                    Text(resultText)
+                        .appFont(.monoBody)
+                        .foregroundStyle(resultOK == true ? Color.primary : Color.red)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                        .padding(10)
+                }
+                .frame(maxHeight: round(130 * uiScale))
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill((resultOK == true ? Color.green : Color.red).opacity(0.08))
+                )
+            }
+
+            HStack(spacing: 10) {
+                if running {
+                    ProgressView().controlSize(.small)
+                    Text("处理中…").appFont(.note).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("识别预览") { runRedeem(dryRun: true) }
+                    .disabled(running || rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .fixedSize(horizontal: true, vertical: false)
+                Button("关闭") { dismiss() }
+                    .fixedSize(horizontal: true, vertical: false)
+                Button("立即自动兑换") { runRedeem(dryRun: false) }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(running || rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+        }
+        .padding(20)
+        .frame(width: round(580 * uiScale))
+    }
+}
+
 struct StationsView: View {
     @EnvironmentObject var store: Store
     @Environment(\.uiScale) private var uiScale
     let s: AppState
 
     @State private var editingStation: StationInfo?
+    @State private var showRedeemSheet = false
+    @State private var redeemDefaultStation = ""
     @State private var selectedStations: Set<String> = []
     @State private var targetModelsInput = ""
     @State private var probeSiteFilter = "all"
@@ -3707,6 +3846,40 @@ struct StationsView: View {
     }
 
     var stations: [StationInfo] { s.stations ?? [] }
+
+    @ViewBuilder
+    private var newStationCredentialsSection: some View {
+        let isKeyOnly = (newMode == "none")
+        let userTitle = isKeyOnly ? "网站登录账号/邮箱（可选，供自动兑换码）" : "用户名或邮箱"
+        let userHint = isKeyOnly ? "留空仅用 Key 查余额，填写后支持自动兑换码" : ""
+        let pwTitle = isKeyOnly ? "网站登录密码（可选，供自动兑换码）" : "签到登录密码"
+        let pwHint = isKeyOnly ? "用于机器人兑换码自动兑换，可留空" : "浏览器弹窗登录模式可留空"
+        Divider()
+        FieldRow(title: userTitle) {
+            TextField(userHint, text: $newUser)
+                .textFieldStyle(.roundedBorder)
+                .scaledMaxWidth(440)
+        }
+        if newMode == "login" || newMode == "browser" || newMode == "newapi" {
+            FieldRow(title: "用户 ID（可空）") {
+                TextField("", text: $newUID)
+                    .textFieldStyle(.roundedBorder)
+                    .scaledMaxWidth(440)
+            }
+        }
+        if newMode == "login" || newMode == "browser" {
+            FieldRow(title: "系统访问令牌（可空）") {
+                TextField("", text: $newToken)
+                    .textFieldStyle(.roundedBorder)
+                    .scaledMaxWidth(440)
+            }
+        }
+        FieldRow(title: pwTitle) {
+            SecureField(pwHint, text: $newPassword)
+                .textFieldStyle(.roundedBorder)
+                .scaledMaxWidth(440)
+        }
+    }
 
     var body: some View {
         PageScroll {
@@ -3743,6 +3916,11 @@ struct StationsView: View {
                         Button(store.probing ? "加入全站队列" : "全部实测常用模型") { store.toggleOrEnqueueProbe() }
                         Button(store.quotaLoading ? "查询中…" : "全部查余额") { store.refreshBalances() }
                             .disabled(store.quotaLoading)
+                        Button("兑换码兑换") {
+                            redeemDefaultStation = ""
+                            showRedeemSheet = true
+                        }
+                        .disabled(store.busy)
                         Button("全部立即签到") { store.run(["agy", "checkin"]) }
                             .buttonStyle(.borderedProminent)
                             .disabled(store.busy)
@@ -3843,6 +4021,14 @@ struct StationsView: View {
                                 if st.checkin_mode != "none" {
                                     Button("签到") { store.run(["agy", "checkin", st.name]) }
                                         .disabled(store.busy)
+                                }
+                                if st.has_password == true || st.has_token == true {
+                                    Button("兑换码") {
+                                        redeemDefaultStation = st.name
+                                        showRedeemSheet = true
+                                    }
+                                    .disabled(store.busy)
+                                    .help("识别并自动兑换 \(st.name) 的兑换码")
                                 }
                                 Button("查余额") { store.refreshBalances(station: st.name) }
                                     .disabled(store.quotaLoading)
@@ -4029,33 +4215,7 @@ struct StationsView: View {
                     .labelsHidden()
                     .scaledMaxWidth(440)
                 }
-                if newMode != "none" {
-                    Divider()
-                    FieldRow(title: "用户名或邮箱") {
-                        TextField("", text: $newUser)
-                            .textFieldStyle(.roundedBorder)
-                            .scaledMaxWidth(440)
-                    }
-                    if newMode == "login" || newMode == "browser" || newMode == "newapi" {
-                        FieldRow(title: "用户 ID（可空）") {
-                            TextField("", text: $newUID)
-                                .textFieldStyle(.roundedBorder)
-                                .scaledMaxWidth(440)
-                        }
-                    }
-                    if newMode == "login" || newMode == "browser" {
-                        FieldRow(title: "系统访问令牌（可空）") {
-                            TextField("", text: $newToken)
-                                .textFieldStyle(.roundedBorder)
-                                .scaledMaxWidth(440)
-                        }
-                    }
-                    FieldRow(title: "签到登录密码") {
-                        SecureField("浏览器弹窗登录模式可留空", text: $newPassword)
-                            .textFieldStyle(.roundedBorder)
-                            .scaledMaxWidth(440)
-                    }
-                }
+                newStationCredentialsSection
                 HStack(spacing: 10) {
                     if newMode == "browser" && newPassword.isEmpty {
                         Button("保存并弹出 Chrome 登录保存会话") {
@@ -4088,6 +4248,12 @@ struct StationsView: View {
         }
         .sheet(item: $editingStation) { st in
             StationEditSheet(station: st)
+                .environmentObject(store)
+                .environment(\.uiScale, store.effectiveUIScale)
+                .environment(\.font, .system(size: round(13.8 * store.effectiveUIScale)))
+        }
+        .sheet(isPresented: $showRedeemSheet) {
+            RedeemCodeSheet(stations: stations, initialStation: redeemDefaultStation)
                 .environmentObject(store)
                 .environment(\.uiScale, store.effectiveUIScale)
                 .environment(\.font, .system(size: round(13.8 * store.effectiveUIScale)))

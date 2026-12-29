@@ -1704,6 +1704,113 @@ class ProbeTests(unittest.TestCase):
             cli.agy_kc_write(unified_blob)
             self.assertEqual(kc_store.get("antigravity"), unified_blob)
 
+    def test_transient_429_retries_across_sibling_stations_without_retrying_user_quota(self):
+        attempts = {}
+
+        def answer(path, body):
+            if body is None:
+                return 200, catalog("gpt-6.1-sol")
+            st = path.strip("/").split("/")[0]
+            attempts[st] = attempts.get(st, 0) + 1
+            if st in ("ar1", "ar2") and attempts[st] == 1:
+                return 429, {"error": {"message": "too many requests on shared pool"}}
+            if st == "ar_quota":
+                return 429, {"error": {"code": "insufficient_user_quota", "message": "user quota exhausted"}}
+            return 200, RESP_OK
+
+        root, _ = self.relay(answer)
+        cli.station_save("ar1", url=root + "/ar1", key=KEY + "-1", checkin_mode="none")
+        cli.station_save("ar2", url=root + "/ar2", key=KEY + "-2", checkin_mode="none")
+        cli.station_save("ar3", url=root + "/ar3", key=KEY + "-3", checkin_mode="none")
+        cli.station_save("ar_quota", url=root + "/ar_quota", key=KEY + "-4", checkin_mode="none")
+        with patch.object(cli, "PROBE_INTERVAL", 0.05), patch.object(cli.time, "sleep") as mock_sleep:
+            rows, _ = self.probe(targets=["gpt-6.1-sol"], all_catalog=False)
+        by_site = {r["site"]: r for r in rows}
+        self.assertIs(by_site["ar1"]["available"], True)
+        self.assertIs(by_site["ar2"]["available"], True)
+        self.assertIs(by_site["ar3"]["available"], True)
+        self.assertIs(by_site["ar_quota"]["available"], False)
+        self.assertEqual(attempts["ar1"], 2)
+        self.assertEqual(attempts["ar2"], 2)
+        self.assertEqual(attempts["ar3"], 1)
+        self.assertEqual(attempts["ar_quota"], 1)
+        self.assertTrue(mock_sleep.called)
+
+    def test_station_redeem_parse_and_execute_sub2api_and_newapi(self):
+        redeemed_s2a = []
+        bal_s2a = [100.0]
+
+        def s2a_answer(path, body):
+            if path == "/api/v1/settings/public":
+                return 200, {"code": 0, "data": {"site_name": "KEY RUO"}}
+            if path == "/api/v1/auth/login":
+                return 200, {"code": 0, "data": {"access_token": "tok-s2a", "expires_in": 3600}}
+            if path == "/api/v1/redeem":
+                code = (body or {}).get("code")
+                if code == "0000000000000000000000000000dead":
+                    return 400, {"code": 400, "message": "兑换码已使用"}
+                redeemed_s2a.append(code)
+                val = 1000 if code.startswith("b2c3") else 100
+                bal_s2a[0] += val
+                return 200, {"code": 0, "message": "success", "data": {"code": code, "type": "balance", "value": val}}
+            if path == "/v1/usage":
+                return 200, {"isValid": True, "remaining": bal_s2a[0], "balance": bal_s2a[0]}
+            return 404, {}
+
+        s2a_root, _ = self.relay(s2a_answer)
+        cli.station_save("keyruo", url=s2a_root, key="sk-validtestkey1234567890", checkin_mode="none",
+                         username="u@example.com", password="pw")
+
+        msg = (
+            "签到成功！+100 积分（连续 1 天）你的 100 积分兑换码：a1b2c3d4e5f60718a1b2c3d4e5f60718登录 keyruo.com → 打开「兑换」页输入\n"
+            "恭喜！有效邀请奖励到账1000 积分兑换码：b2c3d4e5f6071829b2c3d4e5f6071829登录 keyruo.com\n"
+            "无效码：0000000000000000000000000000dead\n"
+            "API key sk-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        )
+        parsed = cli.station_parse_redeem_text(msg)
+        self.assertEqual(parsed["station"], "keyruo")
+        self.assertEqual(parsed["codes"], [
+            "a1b2c3d4e5f60718a1b2c3d4e5f60718",
+            "b2c3d4e5f6071829b2c3d4e5f6071829",
+            "0000000000000000000000000000dead",
+        ])
+        cli.station_save("kr-domain", url="https://api.keyruo.com", key="sk-domaincheck1234567890", checkin_mode="none")
+        p_dom = cli.station_parse_redeem_text("兑换码：a1b2c3d4e5f60718a1b2c3d4e5f60718登录 keyruo.com")
+        self.assertIn("kr-domain", p_dom["candidates"])
+        cli.station_rm("kr-domain")
+
+        out = cli.station_redeem_batch(msg)
+        self.assertEqual(out["ok_count"], 2)
+        self.assertEqual(out["fail_count"], 1)
+        self.assertEqual(redeemed_s2a, [
+            "a1b2c3d4e5f60718a1b2c3d4e5f60718",
+            "b2c3d4e5f6071829b2c3d4e5f6071829",
+        ])
+        self.assertAlmostEqual(out["balances"]["keyruo"]["left"], 1200.0)
+
+        topups = []
+
+        def newapi_answer(path, body):
+            if path == "/api/v1/settings/public":
+                return 404, {}
+            if path == "/api/user/login":
+                return 200, {"success": True, "data": {"access_token": "tok-na", "user": {"id": 42}}}
+            if path == "/api/user/topup":
+                topups.append((body or {}).get("key"))
+                return 200, {"success": True, "data": 25000000}
+            if path == "/api/user/self":
+                return 200, {"success": True, "data": {"quota": 75000000}}
+            return 404, {}
+
+        na_root, _ = self.relay(newapi_answer)
+        cli.station_save("newsite", url=na_root, key=KEY + "-na", checkin_mode="newapi",
+                         username="alice", password="pw")
+        out_na = cli.station_redeem_batch("兑换码：abcd1234efgh5678ijkl9012mnop3456", station_hint="newsite")
+        self.assertEqual(out_na["ok_count"], 1)
+        self.assertEqual(topups, ["abcd1234efgh5678ijkl9012mnop3456"])
+        self.assertAlmostEqual(out_na["results"][0]["value"], 50.0)
+        self.assertAlmostEqual(out_na["balances"]["newsite"]["left"], 150.0)
+
 
 if __name__ == "__main__":
     unittest.main()

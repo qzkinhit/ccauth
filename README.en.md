@@ -131,6 +131,14 @@ ccauth station save sub2-plus --url https://sub2-plus.example.net --key sk-xxxx 
 ccauth station balance
 ccauth agy checkin --install
 
+# Find redeem codes and their station in a pasted message: preview first, then redeem
+ccauth redeem --dry-run "code: xxxxxxxx, sign in at sub2-plus.example.net"
+ccauth redeem --clipboard
+
+# Turn probes and one-off collaboration calls off or on for one station
+ccauth probe --off sub2-plus
+ccauth probe --on sub2-plus
+
 # LeetCode Hot 100 model availability probe (multi-station & 2/day anti-ban limit)
 ccauth probe
 ccauth probe agentrouter-main,sub2api-plus

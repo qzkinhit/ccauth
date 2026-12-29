@@ -169,6 +169,14 @@ ccauth station list
 ccauth station balance
 ccauth station balance sub2-plus
 
+# 识别消息里的兑换码与站点，先预览再兑换
+ccauth redeem --dry-run "兑换码：xxxxxxxx 登录 sub2-plus.example.net"
+ccauth redeem --clipboard
+
+# 关闭或恢复某个站点的测活与协作单次调用
+ccauth probe --off sub2-plus
+ccauth probe --on sub2-plus
+
 # 立即执行全站或单站签到 / 安装系统定时任务（每日自动签到并默认每日一次巡检）
 ccauth agy checkin
 ccauth agy checkin any-daily
