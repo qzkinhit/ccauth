@@ -39,6 +39,23 @@ def fake_jwt(email):
     return f"{hdr}.{pl}.sig"
 
 
+def program(path, source):
+    """Make a program at `path` that runs the Python `source`, and return where it is."""
+    if os.name != "nt":
+        path.write_text("#!/usr/bin/env python3\n" + source, encoding="utf-8")
+        path.chmod(0o755)
+        return path
+    # A real .exe: cmd.exe would change the arguments of a .cmd file.
+    from pip._vendor.distlib.scripts import ScriptMaker
+    (path.parent / "source").mkdir(exist_ok=True)
+    script = path.parent / "source" / (path.stem + ".py")
+    script.write_bytes(("#!python\n" + source).encode("utf-8"))   # a line end of \r\n hides the first line
+    maker = ScriptMaker(str(script.parent), str(path.parent), add_launchers=True)
+    maker.clobber = True
+    maker.make(script.name)
+    return path.parent / (path.stem + ".exe")
+
+
 class ProbeTests(unittest.TestCase):
     def setUp(self):
         stack = self.stack = contextlib.ExitStack()
@@ -413,15 +430,15 @@ class ProbeTests(unittest.TestCase):
 
         def invoke(*args):
             return subprocess.run([sys.executable, str(CLI), *args], check=True, env=env,
-                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8")
 
         result = invoke("probe", "example", "--all")
         self.assertIn("claude-cli", result.stdout)
         self.assertIn(cli.PROBE_MESSAGES, result.stdout)
-        self.assertNotIn(KEY, result.stdout + result.stderr + cache.read_text())
+        self.assertNotIn(KEY, result.stdout + result.stderr + cache.read_text(encoding="utf-8"))
         if os.name != "nt":
             self.assertEqual(stat.S_IMODE(cache.stat().st_mode), 0o600)
-        self.assertEqual(json.loads(invoke("state").stdout)["probe"], json.loads(cache.read_text()))
+        self.assertEqual(json.loads(invoke("state").stdout)["probe"], json.loads(cache.read_text(encoding="utf-8")))
         self.assertEqual(len(calls), 2)
 
     def test_legacy_profile_named_probe_is_not_overwritten(self):
@@ -431,7 +448,7 @@ class ProbeTests(unittest.TestCase):
         cache.write_text(profile)
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             cli.cmd_probe()
-        self.assertEqual(cache.read_text(), profile)
+        self.assertEqual(cache.read_text(encoding="utf-8"), profile)
         self.assertIn("probe", cli.prof_names())
         self.assertEqual(cli.prof_path("probe"), str(cache))
         self.assertEqual(cli.probe_state()["results"], [])
@@ -483,7 +500,7 @@ class ProbeTests(unittest.TestCase):
         st["main"] = "gpt-6.1-sol"
         cli.codex_state_save(st)
         cli.codex_sync(quiet=True, force=True)
-        cfg_txt = (codex_dir / "config.toml").read_text()
+        cfg_txt = (codex_dir / "config.toml").read_text(encoding="utf-8")
         self.assertIn('model_provider = "ccauth"', cfg_txt)
         self.assertIn("[model_providers.ccauth]", cfg_txt)
 
@@ -551,9 +568,9 @@ class ProbeTests(unittest.TestCase):
             cli.cmd_export([str(full_bundle)])
             cli.cmd_export([str(safe_bundle), "--no-keys"])
 
-        self.assertIn(KEY, full_bundle.read_text())
-        self.assertNotIn("pw-secret", full_bundle.read_text())
-        self.assertNotIn(KEY, safe_bundle.read_text())
+        self.assertIn(KEY, full_bundle.read_text(encoding="utf-8"))
+        self.assertNotIn("pw-secret", full_bundle.read_text(encoding="utf-8"))
+        self.assertNotIn(KEY, safe_bundle.read_text(encoding="utf-8"))
 
         # Import full_bundle into a fresh STORE
         other_store = self.home / ".ccauth-friend"
@@ -689,9 +706,8 @@ class ProbeTests(unittest.TestCase):
     def test_collab_official_antigravity_account_provider(self):
         bin_dir = self.home / ".local" / "bin"
         bin_dir.mkdir(parents=True, exist_ok=True)
-        fake_agy = bin_dir / "agy"
-        fake_agy.write_text(
-            "#!/usr/bin/env python3\n"
+        program(
+            bin_dir / "agy",
             "import json, os, sys\n"
             "assert 'GEMINI_API_KEY' not in os.environ\n"
             "assert os.path.exists('collab_input.md')\n"
@@ -699,9 +715,7 @@ class ProbeTests(unittest.TestCase):
             "assert 'Theorem 4.2' in txt\n"
             "print(json.dumps({'status': 'SUCCESS', 'response': 'OFFICIAL_AGY_REVIEW_DONE', "
             "'usage': {'input_tokens': 321, 'output_tokens': 64}}))\n",
-            encoding="utf-8",
         )
-        fake_agy.chmod(0o755)
 
         blob = "go-keyring-base64:" + base64.b64encode(
             json.dumps({"id_token_email": "researcher@example.edu", "token": "{}"}).encode()
@@ -1015,9 +1029,8 @@ class ProbeTests(unittest.TestCase):
         self.assertIn("不伪造任何第三方客户端身份", claude_md)
 
         # Fake agy CLI verifying documented env vars + customModelsConfig
-        fake_agy = self.home / "fake_agy.py"
-        fake_agy.write_text(
-            "#!/usr/bin/env python3\n"
+        fake_agy = program(
+            self.home / "fake_agy.py",
             "import json, os, sys\n"
             "args = sys.argv[1:]\n"
             "cfg = json.loads(args[args.index('--settings') + 1])\n"
@@ -1030,14 +1043,11 @@ class ProbeTests(unittest.TestCase):
             "assert 'CLOUD_CODE_URL' not in os.environ\n"
             "assert os.path.exists('collab_input.md')\n"
             "print(json.dumps({'response': 'Mock agy CLI ideas OK', 'usage': {'input_tokens': 10, 'output_tokens': 5}}))\n",
-            encoding="utf-8",
         )
-        fake_agy.chmod(0o755)
 
         # Fake codex CLI verifying documented model_providers + read-only sandbox + -o output
-        fake_codex = self.home / "fake_codex.py"
-        fake_codex.write_text(
-            "#!/usr/bin/env python3\n"
+        fake_codex = program(
+            self.home / "fake_codex.py",
             "import os, sys\n"
             "args = sys.argv[1:]\n"
             "assert args[0] == 'exec'\n"
@@ -1048,9 +1058,7 @@ class ProbeTests(unittest.TestCase):
             "prompt = sys.stdin.read()\n"
             "assert 'Theorem 1' in prompt\n"
             "open(out_path, 'w', encoding='utf-8').write('Mock codex exec defense OK\\n')\n",
-            encoding="utf-8",
         )
-        fake_codex.chmod(0o755)
 
         bg = self.home / "bg.md"
         bg.write_text("Theorem 1: sample proposition.\n", encoding="utf-8")
@@ -1196,6 +1204,7 @@ class ProbeTests(unittest.TestCase):
         self.assertIs(by_m["gpt-6-hang"]["available"], False)
         self.assertEqual(by_m["gpt-6-hang"]["reason"], "请求超时")
 
+    @unittest.skipIf(os.name == "nt", "Chrome keeps no such lock files on Windows")
     def test_chrome_stale_lock_cleanup_and_transient_playwright_errors(self):
         prof = self.store / "agy" / "browser" / "test-prof"
         prof.mkdir(parents=True)
@@ -1421,24 +1430,21 @@ class ProbeTests(unittest.TestCase):
         # Relay rejects direct curl with HTTP 403 "only allows Codex official clients", while genuine `codex exec` works.
         bin_dir = self.home / ".local" / "bin"
         bin_dir.mkdir(parents=True, exist_ok=True)
-        fake_codex = bin_dir / "codex"
         llm_seq = [((i * 73) % 150 + 1) if i % 2 == 0 else (200 + (i * 59) % 150) for i in range(300)]
         num_text = ", ".join(str(x) for x in llm_seq)
-        fake_codex.write_text(
-            "#!/usr/bin/env python3\n"
+        program(
+            bin_dir / "codex",
             "import json, os, pathlib, sys\n"
             "if '--version' in sys.argv:\n"
             "    print('codex-cli 0.177.4'); sys.exit(0)\n"
             "chome = pathlib.Path(os.environ['CODEX_HOME'])\n"
-            "assert json.loads((chome / 'auth.json').read_text())['OPENAI_API_KEY'] == " + repr(KEY) + "\n"
-            "cfg = (chome / 'config.toml').read_text()\n"
+            "assert json.loads((chome / 'auth.json').read_text(encoding='utf-8'))['OPENAI_API_KEY'] == " + repr(KEY) + "\n"
+            "cfg = (chome / 'config.toml').read_text(encoding='utf-8')\n"
             "assert 'gpt-6.3-astra' in cfg and 'supports_websockets = false' in cfg\n"
             "out_idx = sys.argv.index('-o') + 1\n"
             "pathlib.Path(sys.argv[out_idx]).write_text(" + repr(num_text) + ", encoding='utf-8')\n"
             "print(json.dumps({'type': 'turn.completed', 'usage': {'output_tokens': 850}}))\n",
-            encoding="utf-8",
         )
-        fake_codex.chmod(0o755)
 
         def answer(path, body):
             if body is None:
@@ -1620,10 +1626,10 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(row_d["fingerprint"]["fast_mode"]["method"], "rejected")
 
         # Verify model-catalog.json advertises Fast tiers for supported station and hides them for rejected station.
-        cat_ok = json.loads(Path(cli.codex_write_direct_catalog("fast-oauth", "gpt-6.3-astra")).read_text())
+        cat_ok = json.loads(Path(cli.codex_write_direct_catalog("fast-oauth", "gpt-6.3-astra")).read_text(encoding="utf-8"))
         self.assertEqual(cat_ok["models"][0]["additional_speed_tiers"], ["fast"])
         self.assertEqual(cat_ok["models"][0]["service_tiers"][0]["id"], "priority")
-        cat_no = json.loads(Path(cli.codex_write_direct_catalog("fast-reject", "gpt-6.2-sol")).read_text())
+        cat_no = json.loads(Path(cli.codex_write_direct_catalog("fast-reject", "gpt-6.2-sol")).read_text(encoding="utf-8"))
         self.assertEqual(cat_no["models"][0]["additional_speed_tiers"], [])
         self.assertEqual(cat_no["models"][0]["service_tiers"], [])
 
@@ -1634,7 +1640,7 @@ class ProbeTests(unittest.TestCase):
              patch.object(cli, "codex_router_alive", return_value=False):
             with contextlib.redirect_stdout(io.StringIO()):
                 cli.ccmd_use_direct("fast-relay", model="gpt-6.3-astra")
-            cfg_off = Path(cli.codex_config_path()).read_text()
+            cfg_off = Path(cli.codex_config_path()).read_text(encoding="utf-8")
             self.assertIn(root + "/v1", cfg_off)
             self.assertNotIn('service_tier = "priority"', cfg_off)
             self.assertIs(cli.gui_state()["codex"]["fast_mode"], False)
@@ -1642,7 +1648,7 @@ class ProbeTests(unittest.TestCase):
             with patch.object(cli, "codex_router_alive", return_value=True):
                 with contextlib.redirect_stdout(io.StringIO()):
                     cli.ccmd_fast("on")
-            cfg_on = Path(cli.codex_config_path()).read_text()
+            cfg_on = Path(cli.codex_config_path()).read_text(encoding="utf-8")
             self.assertIn(cli.CODEX_ROUTER_URL, cfg_on)
             self.assertIn('service_tier = "priority"', cfg_on)
             self.assertIs(cli.gui_state()["codex"]["fast_mode"], True)
@@ -1650,7 +1656,7 @@ class ProbeTests(unittest.TestCase):
 
             with contextlib.redirect_stdout(io.StringIO()):
                 cli.ccmd_fast("off")
-            cfg_restored = Path(cli.codex_config_path()).read_text()
+            cfg_restored = Path(cli.codex_config_path()).read_text(encoding="utf-8")
             self.assertIn(root + "/v1", cfg_restored)
             self.assertNotIn('service_tier = "priority"', cfg_restored)
             self.assertIs(cli.gui_state()["codex"]["fast_mode"], False)

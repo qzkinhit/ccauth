@@ -45,7 +45,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
           dist\ccauth.exe agy checkin --install
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          schtasks /Query /TN ccauth-checkin-0010
+          schtasks /Query /TN ccauth-checkin
           if ($LASTEXITCODE -ne 0) { exit 1 }
           dist\ccauth.exe agy checkin --uninstall
           $p = Start-Process -FilePath dist\ccauth-gui.exe -ArgumentList '--selftest' -PassThru -Wait

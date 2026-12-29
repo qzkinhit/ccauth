@@ -1,0 +1,86 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    env:
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Unit tests
+        run: python -m unittest discover -s tests -v
+
+  windows-build:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install pyinstaller
+      - shell: pwsh
+        run: |
+          Copy-Item ccauth ccauth_cli.py
+          pyinstaller --onefile --console --name ccauth ccauth_cli.py
+          pyinstaller --onefile --windowed --name ccauth-gui windows/ccauth_gui.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-programs
+          path: dist
+
+  # The packaged programs, with stations that exist only on the runner.
+  windows:
+    needs: windows-build
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        step: [data, codex, router, schedule, window]
+    env:
+      STEP: ${{ matrix.step }}
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-programs
+          path: dist
+      - run: python -m pip install pillow
+        if: matrix.step == 'window'
+      - run: npm install -g @openai/codex
+        if: matrix.step == 'codex'
+      - name: The last release of BiWrite
+        if: matrix.step == 'window'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download -R zzccppp/biwrite -p "*.exe" -D biwrite
+          "BIWRITE_SETUP=$PWD/biwrite" >> $env:GITHUB_ENV
+      - run: python tests/windows_e2e.py dist shots
+      - uses: actions/upload-artifact@v4
+        if: always() && matrix.step == 'window'
+        with:
+          name: window
+          path: shots

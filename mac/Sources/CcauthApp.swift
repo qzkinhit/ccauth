@@ -4455,7 +4455,7 @@ struct ContentView: View {
                     Button { store.run(["biwrite", "open"]) } label: {
                         Label("导入到 BiWrite", systemImage: "square.and.pencil")
                     }
-                    .help("打开 BiWrite，在设置中点「从 ccauth 导入」，逐个实测后只导入可用的 Key")
+                    .help("打开 BiWrite，在设置中点「从 ccauth 导入」，可用的模型已勾选，导入时不发送请求")
                 }
                 ToolbarItem {
                     Button { store.importConfigDialog() } label: {

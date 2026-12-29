@@ -79,7 +79,8 @@ Share your configured relay stations, failover routes, and 6-role collaboration 
 
 [BiWrite](https://github.com/zzccppp/biwrite) is an open-source bilingual paper editor for macOS and Windows. Its translation and writing assistant use your own model endpoints. In BiWrite, open Settings and choose **Import from ccauth** to read the stations, API keys and probe results that `ccauth` keeps on this computer.
 
-- BiWrite sends one real request with each key before importing it and saves only the keys that work. Stations that do not accept BiWrite as a client are not imported.
+- The list follows the last probe of `ccauth`. Available models come first and are selected. The others are folded below and can be selected by hand. Stations that do not accept BiWrite are not imported.
+- Importing sends no request to any station, and BiWrite never probes models by itself. Probe in `ccauth`, or click **Test** in BiWrite.
 - Several keys of one station become one key pool. Endpoints already in BiWrite stay as they are.
 - Both programs read and write on this computer only. Keys pass through no other server.
 
@@ -170,7 +171,7 @@ ccauth writing check main.tex appendix.tex
 ccauth log -n 50
 ccauth export ~/Desktop/ccauth-template.json --no-keys
 ccauth import ~/Desktop/ccauth-config.json
-ccauth biwrite        # stations BiWrite can try to import
+ccauth biwrite        # stations BiWrite can import
 ccauth biwrite open   # open BiWrite
 ccauth save work && ccauth use work
 ```

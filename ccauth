@@ -40,7 +40,7 @@ if os.name == "nt":
 else:
     import fcntl
 
-VERSION = "1.9.6"
+VERSION = "1.9.7"
 NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
 RESERVED = {"save", "use", "list", "ls", "status", "current", "rm", "remove",
             "help", "version", "path", "gemini", "agy", "official", "codex", "state", "collab",
@@ -298,7 +298,26 @@ def die(key, **kw):
 
 HOME = os.path.expanduser("~")
 IS_MAC = platform.system() == "Darwin"
+IS_WIN = platform.system() == "Windows"
 STORE = os.environ.get("CCAUTH_HOME") or os.path.join(HOME, ".ccauth")
+NO_WINDOW = 0x08000000 if IS_WIN else 0   # CREATE_NO_WINDOW: also hides what the program starts itself
+
+
+def _patiently(action, seconds):
+    """Do a file operation. While one program has a file open, Windows does not let another replace it, and it
+    denies access during the replacement, so try again for a while."""
+    end = time.monotonic() + seconds
+    while True:
+        try:
+            return action()
+        except PermissionError:
+            if not IS_WIN or time.monotonic() >= end:
+                raise
+        time.sleep(0.01)
+
+
+def _replace(tmp, path):
+    _patiently(lambda: os.replace(tmp, path), 10)
 
 
 def config_dir():
@@ -362,7 +381,7 @@ def cred_read():
         blob = p.stdout.strip()
         return blob if p.returncode == 0 and blob else None
     try:
-        with open(creds_file()) as f:
+        with open(creds_file(), encoding="utf-8") as f:
             blob = f.read().strip()
         return blob or None
     except OSError:
@@ -385,9 +404,9 @@ def cred_write(blob):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = path + ".ccauth-tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(blob)
-    os.replace(tmp, path)
+    _replace(tmp, path)
 
 
 # --------------------------------------------------------------------------
@@ -397,7 +416,7 @@ def cred_write(blob):
 def cfg_load():
     path = config_file()
     try:
-        with open(path) as f:
+        with open(path, encoding="utf-8-sig") as f:
             return json.load(f)
     except FileNotFoundError:
         return {}
@@ -411,12 +430,12 @@ def cfg_save(data):
     if os.path.exists(path):
         bak = os.path.join(STORE, "claude.json.bak")
         fd = os.open(bak, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with open(path) as src, os.fdopen(fd, "w") as dst:
+        with open(path, encoding="utf-8") as src, os.fdopen(fd, "w", encoding="utf-8") as dst:
             dst.write(src.read())
     tmp = path + ".ccauth-tmp"
-    with open(tmp, "w") as f:
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
-    os.replace(tmp, path)
+    _replace(tmp, path)
 
 
 def cur_email():
@@ -450,7 +469,7 @@ def prof_names():
 
 def prof_read(name):
     try:
-        with open(prof_path(name)) as f:
+        with open(prof_path(name), encoding="utf-8") as f:
             return json.load(f)
     except FileNotFoundError:
         have = "、".join(prof_names()) if prof_names() else t("none_saved")
@@ -470,9 +489,9 @@ def prof_write(name, cred, oauth):
     path = prof_path(name)
     tmp = path + ".tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
-    os.replace(tmp, path)
+    _replace(tmp, path)
     return data
 
 
@@ -521,7 +540,7 @@ def cmd_use(name):
         for other in prof_names():
             if other == name:
                 continue
-            with open(prof_path(other)) as f:
+            with open(prof_path(other), encoding="utf-8") as f:
                 if json.load(f).get("email") == here:
                     prof_write(other, live, cfg_load().get("oauthAccount"))
                     print(t("restashed", name=other))
@@ -550,7 +569,7 @@ def cmd_list():
         return
     here = cur_email()
     for n in names:
-        with open(prof_path(n)) as f:
+        with open(prof_path(n), encoding="utf-8") as f:
             d = json.load(f)
         mark = "*" if d.get("email") == here else " "
         print(f"{mark} {n:<12} {d.get('email'):<34} {t('saved_at', ts=d.get('savedAt'))}")
@@ -564,7 +583,7 @@ def cmd_status():
     email = oauth.get("emailAddress")
     name = t("unsaved")
     for n in prof_names():
-        with open(prof_path(n)) as f:
+        with open(prof_path(n), encoding="utf-8") as f:
             if json.load(f).get("email") == email:
                 name = n
                 break
@@ -652,7 +671,7 @@ def gemini_kc_delete():
 
 def gemini_oauth_read():
     try:
-        with open(gemini_oauth_file()) as f:
+        with open(gemini_oauth_file(), encoding="utf-8") as f:
             blob = f.read().strip()
         return blob or None
     except OSError:
@@ -664,9 +683,9 @@ def gemini_oauth_write(blob):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = path + ".ccauth-tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(blob)
-    os.replace(tmp, path)
+    _replace(tmp, path)
 
 
 def gemini_oauth_delete():
@@ -678,7 +697,7 @@ def gemini_oauth_delete():
 def gemini_accounts_load():
     path = gemini_accounts_file()
     try:
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             return json.load(f)
     except FileNotFoundError:
         return {}
@@ -694,12 +713,12 @@ def gemini_accounts_save(data):
     if os.path.exists(path):
         bak = os.path.join(gstore, "google_accounts.json.bak")
         fd = os.open(bak, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with open(path) as src, os.fdopen(fd, "w") as dst:
+        with open(path, encoding="utf-8") as src, os.fdopen(fd, "w", encoding="utf-8") as dst:
             dst.write(src.read())
     tmp = path + ".ccauth-tmp"
-    with open(tmp, "w") as f:
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
-    os.replace(tmp, path)
+    _replace(tmp, path)
 
 
 def _jwt_email(id_token):
@@ -780,7 +799,7 @@ def gprof_names():
 
 def gprof_read(name):
     try:
-        with open(gprof_path(name)) as f:
+        with open(gprof_path(name), encoding="utf-8") as f:
             return json.load(f)
     except FileNotFoundError:
         have = "、".join(gprof_names()) if gprof_names() else t("none_saved")
@@ -805,9 +824,9 @@ def gprof_write(name, email, oauth_blob, kc_blob, accounts):
     path = gprof_path(name)
     tmp = path + ".tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
-    os.replace(tmp, path)
+    _replace(tmp, path)
     return data
 
 
@@ -837,7 +856,7 @@ def gcmd_use(name):
         for other in gprof_names():
             if other == name:
                 continue
-            with open(gprof_path(other)) as f:
+            with open(gprof_path(other), encoding="utf-8") as f:
                 if json.load(f).get("email") == here:
                     gprof_write(other, here, live_oauth, live_kc, live_accounts)
                     print(t("restashed", name=other))
@@ -883,7 +902,7 @@ def gcmd_list():
     live_accounts = gemini_accounts_load()
     here = gemini_extract_email(live_accounts, gemini_oauth_read(), gemini_kc_read())
     for n in names:
-        with open(gprof_path(n)) as f:
+        with open(gprof_path(n), encoding="utf-8") as f:
             d = json.load(f)
         mark = "*" if d.get("email") == here else " "
         print(f"{mark} {n:<12} {d.get('email'):<34} {t('saved_at', ts=d.get('savedAt'))}")
@@ -899,7 +918,7 @@ def gcmd_status():
     email = gemini_extract_email(accounts, oauth_blob, kc_blob)
     name = t("unsaved")
     for n in gprof_names():
-        with open(gprof_path(n)) as f:
+        with open(gprof_path(n), encoding="utf-8") as f:
             if json.load(f).get("email") == email:
                 name = n
                 break
@@ -1049,7 +1068,7 @@ def _write_private(path, text):
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
-        os.replace(tmp, path)
+        _replace(tmp, path)
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
@@ -1057,9 +1076,9 @@ def _write_private(path, text):
 
 def _read_json(path, default=None):
     try:
-        with open(path) as f:
-            return json.load(f)
-    except (OSError, ValueError):
+        text = _read_text(path)   # parsed after the file is closed, so that others can replace it sooner
+        return default if text is None else json.loads(text)
+    except ValueError:
         return default
 
 
@@ -1284,9 +1303,12 @@ def agy_id_files():
 
 
 def _read_text(path):
-    try:
-        with open(path) as f:
+    def load():
+        with open(path, encoding="utf-8-sig") as f:
             return f.read().strip()
+
+    try:
+        return _patiently(load, 2)
     except OSError:
         return None
 
@@ -1307,7 +1329,7 @@ def agy_ids_apply(owner):
             want = str(uuid.uuid4())
             _write_private(os.path.join(keep, f"{owner}.{kind}"), want)
         if os.path.isdir(os.path.dirname(path)):
-            with open(path, "w") as f:
+            with open(path, "w", encoding="utf-8") as f:
                 f.write(want)
     st["idOwner"] = owner
     agy_state_save(st)
@@ -1317,13 +1339,17 @@ def agy_ids_apply(owner):
 
 def agy_cli_model_provider(on):
     path = agy_cli_settings()
-    d = _read_json(path, {}) or {}
+    d = _read_json(path)
+    if not isinstance(d, dict):
+        if os.path.exists(path) and os.path.getsize(path):
+            return   # not JSON as we know it: leave the user's file as it is
+        d = {}
     if on:
         d["modelProvider"] = "gemini"
     else:
         d.pop("modelProvider", None)
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w") as f:
+    with open(path, "w", encoding="utf-8") as f:
         json.dump(d, f, indent=2, ensure_ascii=False)
 
 
@@ -1350,12 +1376,12 @@ def agy_install_hook():
     rc = agy_shell_rc()
     line = f'[ -f "{agy_env_file()}" ] && . "{agy_env_file()}"  # ccauth agy'
     try:
-        with open(rc) as f:
+        with open(rc, encoding="utf-8") as f:
             if "# ccauth agy" in f.read():
                 return False
     except OSError:
         pass
-    with open(rc, "a") as f:
+    with open(rc, "a", encoding="utf-8") as f:
         f.write("\n" + line + "\n")
     return True
 
@@ -1397,7 +1423,7 @@ def agy_service_start():
 </dict></plist>
 """
     os.makedirs(os.path.dirname(agy_plist()), exist_ok=True)
-    with open(agy_plist(), "w") as f:
+    with open(agy_plist(), "w", encoding="utf-8") as f:
         f.write(plist)
     uid = str(os.getuid())
     subprocess.run(["launchctl", "bootout", f"gui/{uid}/{AGY_LABEL}"], capture_output=True)
@@ -1421,7 +1447,54 @@ def agy_service_stop():
     subprocess.run(["launchctl", "unsetenv", "CLOUD_CODE_URL"], capture_output=True)
 
 
+def _port_answers(port):
+    """Windows takes two seconds to report that nothing listens on a local port, so ask it briefly first."""
+    if not IS_WIN:
+        return True
+    import socket
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.3):
+            return True
+    except OSError:
+        return False
+
+
+def _listen(port, handler, log):
+    """The local server on `port`. The one it replaces may need a moment to go. When another program has the
+    port, wait for it on macOS, where launchd would start this program again every ten seconds."""
+    import errno
+    from http.server import ThreadingHTTPServer
+    if IS_WIN:
+        # On Windows this option lets two programs listen on one port at the same time.
+        ThreadingHTTPServer.allow_reuse_address = False
+    tries = 0
+    while True:
+        try:
+            return ThreadingHTTPServer(("127.0.0.1", port), handler)
+        except OSError as e:
+            if e.errno != errno.EADDRINUSE and getattr(e, "winerror", None) not in (10013, 10048):
+                raise
+        tries += 1
+        if tries == 20:
+            log(f"port {port} is used by another program")
+            if not IS_MAC:
+                sys.exit(1)
+        time.sleep(0.25 if tries < 20 else 30)
+
+
+def _port_taken(port):
+    """Something listens on `port`. Ask only when our own server does not answer."""
+    import socket
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=1):
+            return True
+    except OSError:
+        return False
+
+
 def agy_bridge_alive():
+    if not _port_answers(AGY_PORT):
+        return False
     try:
         with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
                 f"http://127.0.0.1:{AGY_PORT}/ccauth/health", timeout=2) as r:
@@ -2204,7 +2277,7 @@ def agy_request_log():
 
 
 def agy_bridge():
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from http.server import BaseHTTPRequestHandler
     import gzip
 
     log_lock = __import__("threading").Lock()
@@ -2753,11 +2826,12 @@ def agy_bridge():
             payload = self.clean(json.loads(data or b"{}"))
             self.generate(prov, op, asked, payload, "alt=sse" in self.path, False)
 
+    server = _listen(AGY_PORT, Handler, log)
     if IS_MAC and active():
         subprocess.run(["launchctl", "setenv", "CLOUD_CODE_URL", f"http://127.0.0.1:{AGY_PORT}"],
                        capture_output=True)
     log("bridge listening on", AGY_PORT)
-    ThreadingHTTPServer(("127.0.0.1", AGY_PORT), Handler).serve_forever()
+    server.serve_forever()
 
 
 # ---- daily check-in on NewAPI relays --------------------------------------
@@ -3158,6 +3232,26 @@ with sync_playwright() as p:
 '''
 
 
+def find_python():
+    """An interpreter for scripts, or None. The packaged Windows program is not one, so look for an installed Python."""
+    if not getattr(sys, "frozen", False):
+        return sys.executable or shutil.which("python3")
+    for name, *more in (("py", "-3"), ("python",), ("python3",)):
+        program = shutil.which(name)
+        if not program:
+            continue
+        try:
+            r = subprocess.run([program, *more, "-c", "import sys; print(sys.executable)"], capture_output=True,
+                               text=True, encoding="utf-8", errors="replace", timeout=20, creationflags=NO_WINDOW,
+                               env=dict(os.environ, PYTHONIOENCODING="utf-8"))
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        path = r.stdout.strip()
+        if r.returncode == 0 and os.path.isfile(path):
+            return path
+    return None
+
+
 def agy_browser_python():
     """Python of ccauth's private Playwright environment, created on first use. It drives the installed
     Chrome or Edge, so no browser download is needed."""
@@ -3167,8 +3261,13 @@ def agy_browser_python():
         return py
     print(tt("Installing Playwright into " + venv + " (one time)...",
              "首次使用，正在把 Playwright 安装到 " + venv + " ..."), file=sys.stderr, flush=True)
-    subprocess.run([sys.executable, "-m", "venv", venv], check=True, capture_output=True)
-    r = subprocess.run([py, "-m", "pip", "install", "-q", "playwright"], capture_output=True, text=True)
+    base = find_python()
+    if not base:
+        raise RuntimeError(tt("this site needs Python 3; install it from https://www.python.org/downloads/ and try again",
+                              "这个站点需要 Python 3，请从 https://www.python.org/downloads/ 安装后再试"))
+    subprocess.run([base, "-m", "venv", venv], check=True, capture_output=True)
+    r = subprocess.run([py, "-m", "pip", "install", "-q", "playwright"], capture_output=True, text=True,
+                       errors="replace")
     if r.returncode != 0:
         raise RuntimeError(tt("installing Playwright failed: ", "安装 Playwright 失败：")
                            + (r.stderr or r.stdout).strip()[-300:])
@@ -3183,6 +3282,8 @@ def _pid_is_live_chromium(pid):
     """Return True if pid is alive and looks like a Chromium/Chrome/Edge process, False if dead or unrelated."""
     if not isinstance(pid, int) or pid <= 0:
         return False
+    if IS_WIN:
+        return True   # signal 0 is Ctrl+C there
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -3191,8 +3292,6 @@ def _pid_is_live_chromium(pid):
         pass
     except OSError:
         return False
-    if IS_WIN:
-        return True
     try:
         r = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True, timeout=3)
         cmd = (r.stdout or "").strip().lower()
@@ -4375,30 +4474,69 @@ def cmd_daily(force=False):
             print(time.strftime("%Y-%m-%d %H:%M:%S"), "daily probe error:", e, flush=True)
 
 
-IS_WIN = platform.system() == "Windows"
-WIN_TASKS = (("ccauth-checkin-0010", "00:10"), ("ccauth-checkin-1210", "12:10"))
+WIN_TASK = "ccauth-checkin"
+WIN_OLD_TASKS = ("ccauth-checkin-0010", "ccauth-checkin-1210")   # 1.9.6 and earlier
 
 
 def checkin_scheduled():
-    if IS_WIN:
-        r = subprocess.run(["schtasks", "/Query", "/TN", WIN_TASKS[0][0]], capture_output=True)
-        return r.returncode == 0
-    return os.path.exists(agy_checkin_plist())
+    if not IS_WIN:
+        return os.path.exists(agy_checkin_plist())
+    for name in (WIN_TASK, WIN_OLD_TASKS[0]):
+        r = subprocess.run(["schtasks", "/Query", "/TN", name, "/XML"], capture_output=True, creationflags=NO_WINDOW)
+        if r.returncode == 0:
+            # A task whose program was moved or deleted no longer runs.
+            m = re.search(r"<Command>(.*?)</Command>", r.stdout.decode("oem", "replace"))
+            program = html.unescape(m.group(1)).strip('"') if m else ""
+            return not program or bool(re.search(r"[?\ufffd]", program)) or os.path.exists(program)
+    return False
+
+
+def windows_checkin_task(now=None):
+    """The scheduled task as XML. `schtasks /Create /SC DAILY` cannot express what a laptop needs: run on
+    battery, and catch up after the computer was off or asleep at the set time."""
+    from datetime import timedelta
+    from xml.sax.saxutils import escape
+    now = now or datetime.now()
+    triggers = ""
+    for hour in (0, 12):
+        first = now.replace(hour=hour, minute=10, second=0, microsecond=0)
+        if first <= now:
+            first += timedelta(days=1)
+        triggers += (f"<CalendarTrigger><StartBoundary>{first.isoformat()}</StartBoundary>"
+                     "<ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay></CalendarTrigger>")
+    program, *args = windows_quiet_command(["daily"])
+    return ('<?xml version="1.0" encoding="UTF-16"?>\n'
+            '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">'
+            f"<Triggers>{triggers}</Triggers>"
+            '<Principals><Principal id="Author"><LogonType>InteractiveToken</LogonType>'
+            "<RunLevel>LeastPrivilege</RunLevel></Principal></Principals>"
+            "<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"
+            "<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"
+            "<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"
+            "<StartWhenAvailable>true</StartWhenAvailable>"
+            "<ExecutionTimeLimit>PT3H</ExecutionTimeLimit></Settings>"
+            f'<Actions Context="Author"><Exec><Command>{escape(program)}</Command>'
+            f"<Arguments>{escape(subprocess.list2cmdline(args))}</Arguments></Exec></Actions></Task>\n")
 
 
 def agy_checkin_install_windows(on):
-    for name, _ in WIN_TASKS:
-        subprocess.run(["schtasks", "/Delete", "/TN", name, "/F"], capture_output=True)
+    for name in (WIN_TASK,) + WIN_OLD_TASKS:
+        subprocess.run(["schtasks", "/Delete", "/TN", name, "/F"], capture_output=True, creationflags=NO_WINDOW)
     if not on:
         print(tt("Daily check-in schedule removed.", "已取消每日自动签到"))
         return
-    cmd = subprocess.list2cmdline(self_command() + ["daily"])
-    for name, at in WIN_TASKS:
-        r = subprocess.run(["schtasks", "/Create", "/SC", "DAILY", "/TN", name, "/TR", cmd, "/ST", at, "/F"],
-                           capture_output=True, text=True)
-        if r.returncode != 0:
-            agy_die("Task Scheduler refused the task: " + (r.stderr or r.stdout).strip(),
-                    "任务计划程序拒绝创建任务：" + (r.stderr or r.stdout).strip())
+    os.makedirs(agy_store(), exist_ok=True)
+    path = os.path.join(agy_store(), "checkin-task.xml")
+    with open(path, "w", encoding="utf-16") as f:
+        f.write(windows_checkin_task())
+    try:
+        r = subprocess.run(["schtasks", "/Create", "/TN", WIN_TASK, "/XML", path, "/F"],
+                           capture_output=True, creationflags=NO_WINDOW)
+    finally:
+        os.remove(path)
+    if r.returncode != 0:
+        why = (r.stderr or r.stdout).decode("oem", "replace").strip()
+        agy_die("Task Scheduler refused the task: " + why, "任务计划程序拒绝创建任务：" + why)
     print(tt("Daily check-in scheduled at 00:10 and 12:10 (Task Scheduler).",
              "已设置每日自动签到，时间为 00:10 与 12:10（任务计划程序）"))
 
@@ -4435,7 +4573,7 @@ def agy_checkin_install(on):
 </dict></plist>
 """
     os.makedirs(os.path.dirname(agy_checkin_plist()), exist_ok=True)
-    with open(agy_checkin_plist(), "w") as f:
+    with open(agy_checkin_plist(), "w", encoding="utf-8") as f:
         f.write(plist)
     subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", agy_checkin_plist()], capture_output=True)
     print(tt(f"Daily check-in scheduled at 00:10 and 12:10 and at login; log: {log}",
@@ -5750,8 +5888,15 @@ def station_redeem_cli(argv):
             cp = subprocess.run(["pbpaste"], capture_output=True, text=True, encoding="utf-8", errors="replace")
             if cp.returncode == 0 and cp.stdout:
                 chunks.append(cp.stdout)
+        elif IS_WIN:
+            cp = subprocess.run(["powershell", "-NoProfile", "-Command",
+                                 "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-Clipboard -Raw"],
+                                capture_output=True, text=True, encoding="utf-8-sig", errors="replace",
+                                creationflags=NO_WINDOW)
+            if cp.returncode == 0 and cp.stdout:
+                chunks.append(cp.stdout)
         else:
-            agy_die("--clipboard requires macOS pbpaste", "--clipboard 仅在 macOS（pbpaste）下可用")
+            agy_die("--clipboard works on macOS and Windows", "--clipboard 支持 macOS 与 Windows")
     if use_stdin or (not chunks and not sys.stdin.isatty()):
         piped = sys.stdin.read()
         if piped:
@@ -6150,7 +6295,7 @@ def ccmd_use_official(name=None):
     # Ensure ~/.codex/config.toml uses official OpenAI auth (no third-party model_provider override).
     cpath = codex_config_path()
     if os.path.exists(cpath):
-        with open(cpath, encoding="utf-8") as f:
+        with open(cpath, encoding="utf-8-sig") as f:
             lines = f.read().split("\n")
         cur_mp = _toml_get(lines, None, "model_provider")
         if cur_mp:
@@ -6162,7 +6307,7 @@ def ccmd_use_official(name=None):
         tmp = cpath + ".ccauth-tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             f.write("\n".join(lines))
-        os.replace(tmp, cpath)
+        _replace(tmp, cpath)
     st["active_mode"] = "official"
     st.pop("direct_station", None)
     st.pop("direct_model", None)
@@ -6203,7 +6348,9 @@ def _toml_get(lines, header, key):
                     v = m.group(1)
                     if v.startswith('"'):
                         m2 = re.match(r'"((?:[^"\\]|\\.)*)"', v)
-                        return m2.group(1) if m2 else v.strip('"')
+                        return re.sub(r'\\(["\\])', r"\1", m2.group(1)) if m2 else v.strip('"')
+                    if v.startswith("'"):
+                        return v[1:].split("'", 1)[0]
                     return v
     return None
 
@@ -6494,7 +6641,7 @@ def codex_sync(quiet=False, force=False):
         return False
     path = codex_config_path()
     try:
-        with open(path) as f:
+        with open(path, encoding="utf-8-sig") as f:
             text = f.read()
     except OSError:
         return False
@@ -6560,9 +6707,9 @@ def codex_sync(quiet=False, force=False):
     new = "\n".join(lines)
     if new != text:
         tmp = path + ".ccauth-tmp"
-        with open(tmp, "w") as f:
+        with open(tmp, "w", encoding="utf-8") as f:
             f.write(new)
-        os.replace(tmp, path)
+        _replace(tmp, path)
         if not quiet:
             print(time.strftime("%Y-%m-%d %H:%M:%S"), "codex config re-applied", flush=True)
         return True
@@ -6573,7 +6720,7 @@ def codex_restore():
     st = codex_state()
     path = codex_config_path()
     try:
-        with open(path) as f:
+        with open(path, encoding="utf-8-sig") as f:
             lines = f.read().split("\n")
     except OSError:
         return
@@ -6597,9 +6744,9 @@ def codex_restore():
         else:
             lines = _toml_del(lines, None, "model_catalog_json")
     tmp = path + ".ccauth-tmp"
-    with open(tmp, "w") as f:
+    with open(tmp, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
-    os.replace(tmp, path)
+    _replace(tmp, path)
 
 
 # ---- the router ----
@@ -6769,7 +6916,7 @@ CODEX_COOLDOWN_SECONDS = 180
 
 
 def codex_router():
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from http.server import BaseHTTPRequestHandler
     import threading
 
     lock = threading.Lock()
@@ -7293,9 +7440,29 @@ def codex_router():
                 log("model refresh failed", repr(e))
             time.sleep(AGY_MODELS_TTL)
 
+    server = _listen(CODEX_PORT, Handler, log)
     threading.Thread(target=refresher, daemon=True).start()
     log("codex router listening on", CODEX_PORT)
-    ThreadingHTTPServer(("127.0.0.1", CODEX_PORT), Handler).serve_forever()
+    if IS_WIN:
+        threading.Thread(target=codex_watch_config, daemon=True).start()
+    server.serve_forever()
+
+
+def codex_watch_config(every=2.0):
+    """Re-apply the routing after CC Switch writes Codex's config. macOS has a launchd job for this."""
+    path, seen = codex_config_path(), None
+    while True:
+        try:
+            now = os.stat(path).st_mtime_ns
+        except OSError:
+            now = None
+        if now != seen:
+            try:
+                codex_sync()
+                seen = os.stat(path).st_mtime_ns if now else None
+            except Exception as e:  # noqa: BLE001
+                print(time.strftime("%Y-%m-%d %H:%M:%S"), "codex config not re-applied:", repr(e), flush=True)
+        time.sleep(every)
 
 
 def codex_log_lines(n):
@@ -7376,31 +7543,75 @@ def codex_plist(label):
     return os.path.join(HOME, "Library", "LaunchAgents", label + ".plist")
 
 
+WIN_ROUTER = "ccauth-codex-router"
+WIN_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+
+def windows_quiet_command(args):
+    """[program, arguments...] that runs `ccauth args` without a console window. ccauth-gui is a window
+    program, so Windows opens no console for it, and it starts ccauth without one."""
+    if getattr(sys, "frozen", False):
+        gui = os.path.join(os.path.dirname(sys.executable), "ccauth-gui.exe")
+        return ([gui, "--background"] if os.path.exists(gui) else self_command()) + list(args)
+    pythonw = os.path.join(os.path.dirname(sys.executable or ""), "pythonw.exe")
+    gui = os.path.join(os.path.dirname(agy_script_path()), "windows", "ccauth_gui.py")
+    if os.path.exists(pythonw) and os.path.exists(gui):
+        return [pythonw, gui, "--background"] + list(args)
+    return self_command() + list(args)
+
+
+def windows_login_start(name, args):
+    """Run `ccauth args` at each login of this user, or stop doing so when args is None.
+    Unlike a login task of the Task Scheduler this needs no administrator."""
+    import winreg
+    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, WIN_RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+        if args is not None:
+            winreg.SetValueEx(k, name, 0, winreg.REG_SZ, subprocess.list2cmdline(windows_quiet_command(args)))
+            return
+        try:
+            winreg.DeleteValue(k, name)
+        except OSError:
+            pass
+
+
+def windows_listeners(port):
+    """Ids of the processes that listen on 127.0.0.1:port."""
+    out = subprocess.run(["netstat", "-ano", "-p", "TCP"], capture_output=True, creationflags=NO_WINDOW).stdout
+    rows = [ln.split() for ln in out.decode("ascii", "replace").splitlines()]
+    return sorted({r[-1] for r in rows if len(r) >= 5 and r[1] == f"127.0.0.1:{port}"
+                   and r[2] == "0.0.0.0:0" and r[-1].isdigit() and r[-1] != "0"})
+
+
+def codex_install_windows(on):
+    # The process that answers as ccauth's router is the one to stop. A saved process id can belong to
+    # another program after a restart, and in the packaged version it is not the one that listens.
+    for _ in range(3):
+        if not codex_router_alive():
+            break
+        for pid in windows_listeners(CODEX_PORT):
+            subprocess.run(["taskkill", "/F", "/T", "/PID", pid], capture_output=True, creationflags=NO_WINDOW)
+        time.sleep(0.3)
+    try:
+        os.remove(os.path.join(codex_store(), "router.pid"))
+    except OSError:
+        pass
+    subprocess.run(["schtasks", "/Delete", "/F", "/TN", WIN_ROUTER], capture_output=True, creationflags=NO_WINDOW)
+    windows_login_start(WIN_ROUTER, ["codex", "router"] if on else None)
+    if not on:
+        return
+    # The packaged program unpacks itself into a folder that goes away with this process. The reset
+    # makes the router unpack its own.
+    env = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1")
+    with open(os.path.join(codex_store(), "router.log"), "a", encoding="utf-8") as lf:
+        subprocess.Popen(self_command() + ["codex", "router"], stdin=subprocess.DEVNULL, stdout=lf, stderr=lf,
+                         env=env, cwd=codex_store(), creationflags=NO_WINDOW)
+
+
 def codex_install(on):
     os.makedirs(codex_store(), exist_ok=True)
     pid_file = os.path.join(codex_store(), "router.pid")
     if IS_WIN:
-        task_name = "ccauth-codex-router"
-        old_pid = _read_text(pid_file)
-        if old_pid and old_pid.isdigit():
-            subprocess.run(["taskkill", "/F", "/PID", old_pid], capture_output=True)
-        try:
-            os.remove(pid_file)
-        except OSError:
-            pass
-        subprocess.run(["schtasks", "/Delete", "/F", "/TN", task_name], capture_output=True)
-        if not on:
-            return
-        cmd = self_command() + ["codex", "router"]
-        log_path = os.path.join(codex_store(), "router.log")
-        with open(log_path, "a", encoding="utf-8") as lf:
-            p = subprocess.Popen(cmd, stdout=lf, stderr=lf, stdin=subprocess.DEVNULL,
-                                 creationflags=0x08000000 | 0x00000008)
-        _write_private(pid_file, str(p.pid))
-        tr = " ".join(f'"{c}"' if " " in c else c for c in cmd)
-        subprocess.run(["schtasks", "/Create", "/F", "/SC", "ONLOGON", "/TN", task_name, "/TR", tr],
-                       capture_output=True)
-        return
+        return codex_install_windows(on)
     if not IS_MAC:
         old_pid = _read_text(pid_file)
         if old_pid and old_pid.isdigit():
@@ -7446,12 +7657,29 @@ def codex_install(on):
             f"<key>RunAtLoad</key><true/>{common}</dict></plist>\n")
     os.makedirs(os.path.dirname(codex_plist(CODEX_ROUTER_LABEL)), exist_ok=True)
     for label, body in ((CODEX_ROUTER_LABEL, router), (CODEX_SYNC_LABEL, sync)):
-        with open(codex_plist(label), "w") as f:
+        with open(codex_plist(label), "w", encoding="utf-8") as f:
             f.write(body)
         subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", codex_plist(label)], capture_output=True)
 
 
+def codex_wait_router():
+    """Wait until the router answers. The packaged Windows version takes longer to start."""
+    end = time.monotonic() + (30 if IS_WIN else 5)
+    while not codex_router_alive():
+        if time.monotonic() >= end:
+            print(tt(f"Warning: the local service is not running, port {CODEX_PORT} is used by another program. "
+                     "Codex cannot reach its models until that program is closed.",
+                     f"警告：本地服务没有启动，端口 {CODEX_PORT} 被其他程序占用。关闭该程序之前，Codex 无法请求模型")
+                  if _port_taken(CODEX_PORT) else
+                  tt(f"Warning: the local service is not answering, see {codex_store()}/router.log",
+                     f"警告：本地服务没有响应，查看 {codex_store()}/router.log"))
+            return
+        time.sleep(0.25)
+
+
 def codex_router_alive():
+    if not _port_answers(CODEX_PORT):
+        return False
     try:
         with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
                 f"http://127.0.0.1:{CODEX_PORT}/ccauth/health", timeout=2) as r:
@@ -7495,19 +7723,19 @@ def ccmd_on(main_model=None, relay=None):
     if st.get("saved_thirdparty_provider"):
         cpath = codex_config_path()
         if os.path.exists(cpath):
-            with open(cpath, encoding="utf-8") as f:
+            with open(cpath, encoding="utf-8-sig") as f:
                 lines = f.read().split("\n")
             if not _toml_get(lines, None, "model_provider"):
                 lines = _toml_set(lines, None, "model_provider", st["saved_thirdparty_provider"])
                 with open(cpath + ".ccauth-tmp", "w", encoding="utf-8") as f:
                     f.write("\n".join(lines))
-                os.replace(cpath + ".ccauth-tmp", cpath)
+                _replace(cpath + ".ccauth-tmp", cpath)
         st.pop("saved_thirdparty_provider", None)
     path = codex_config_path()
     if os.path.exists(path):
         bak = os.path.join(codex_store(), "config.toml.bak-" + time.strftime("%Y%m%d-%H%M%S"))
         os.makedirs(codex_store(), exist_ok=True)
-        with open(path) as src:
+        with open(path, encoding="utf-8") as src:
             _write_private(bak, src.read())
     st["enabled"] = True
     st["active_mode"] = "routing"
@@ -7515,10 +7743,7 @@ def ccmd_on(main_model=None, relay=None):
     codex_state_save(st)
     codex_sync(quiet=True, force=True)
     codex_install(True)
-    for _ in range(20):
-        if codex_router_alive():
-            break
-        time.sleep(0.25)
+    codex_wait_router()
     st = codex_state()
     if st.get("routes"):
         print(tt("Codex routing is on. GPT requests follow the routes below.", "Codex 已开启分流，GPT 请求按下方路由发送"))
@@ -7548,10 +7773,7 @@ def ccmd_off():
         _codex_write_direct_files(base_url, api_key, chosen, st, station_name=direct_name)
         if st.get("fast_mode"):
             codex_install(True)
-            for _ in range(20):
-                if codex_router_alive():
-                    break
-                time.sleep(0.25)
+            codex_wait_router()
         else:
             codex_install(False)
         print(tt(f"Codex split routing turned off; restored direct third-party relay {direct_name} ({chosen}).",
@@ -7562,7 +7784,7 @@ def ccmd_off():
     has_provider = False
     if os.path.exists(cpath):
         try:
-            with open(cpath, encoding="utf-8") as f:
+            with open(cpath, encoding="utf-8-sig") as f:
                 lines = f.read().split("\n")
             mp = _toml_get(lines, None, "model_provider")
             if mp:
@@ -7747,7 +7969,7 @@ def _codex_write_direct_files(base_url, api_key, model, st, station_name=None):
 
     cpath = codex_config_path()
     if os.path.exists(cpath):
-        with open(cpath, encoding="utf-8") as f:
+        with open(cpath, encoding="utf-8-sig") as f:
             lines = f.read().split("\n")
     else:
         lines = []
@@ -7778,7 +8000,7 @@ def _codex_write_direct_files(base_url, api_key, model, st, station_name=None):
     tmp = cpath + ".ccauth-tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
-    os.replace(tmp, cpath)
+    _replace(tmp, cpath)
 
 
 def ccmd_fast(val):
@@ -7827,16 +8049,13 @@ def ccmd_fast(val):
             _codex_write_direct_files(base_url, api_key, chosen, st, station_name=st["direct_station"])
             if on:
                 codex_install(True)
-                for _ in range(20):
-                    if codex_router_alive():
-                        break
-                    time.sleep(0.25)
+                codex_wait_router()
             else:
                 codex_install(False)
     else:
         cpath = codex_config_path()
         if os.path.exists(cpath):
-            with open(cpath, encoding="utf-8") as f:
+            with open(cpath, encoding="utf-8-sig") as f:
                 lines = f.read().split("\n")
             if on:
                 lines = _toml_set(lines, None, "service_tier", "priority")
@@ -7845,7 +8064,7 @@ def ccmd_fast(val):
             tmp = cpath + ".ccauth-tmp"
             with open(tmp, "w", encoding="utf-8") as f:
                 f.write("\n".join(lines))
-            os.replace(tmp, cpath)
+            _replace(tmp, cpath)
 
     if on:
         print(tt("Codex Fast Mode enabled (service_tier=priority for CLI and Codex Desktop App).",
@@ -7895,10 +8114,7 @@ def ccmd_use_direct(name, model=None):
     _codex_write_direct_files(base_url, api_key, chosen, st, station_name=name)
     if st.get("fast_mode"):
         codex_install(True)
-        for _ in range(20):
-            if codex_router_alive():
-                break
-            time.sleep(0.25)
+        codex_wait_router()
 
     print(tt(f"Switched Codex to pure third-party direct relay (routing OFF): {name} ({base_url}), model={chosen}.",
              f"Codex 已切换为纯第三方中转直连（不开分流）：{name}（{base_url}），模型：{chosen}"))
@@ -7921,13 +8137,13 @@ def ccmd_direct_model(model):
     else:
         cpath = codex_config_path()
         if os.path.exists(cpath):
-            with open(cpath, encoding="utf-8") as f:
+            with open(cpath, encoding="utf-8-sig") as f:
                 lines = f.read().split("\n")
             lines = _toml_set(lines, None, "model", model)
             tmp = cpath + ".ccauth-tmp"
             with open(tmp, "w", encoding="utf-8") as f:
                 f.write("\n".join(lines))
-            os.replace(tmp, cpath)
+            _replace(tmp, cpath)
     st["direct_model"] = model
     st["ccswitch_model"] = model
     codex_state_save(st)
@@ -8984,11 +9200,11 @@ def _collab_agy_official_request(spec, model, system, text, media=(), search=Fal
             "--model", official_mdl,
             "-p", prompt_msg,
         ]
-        flags = 0x08000000 if IS_WIN else 0
+        flags = NO_WINDOW
 
         def _invoke():
             r = subprocess.run(cmd, cwd=td, env=clean_env, capture_output=True, text=True,
-                               timeout=timeout, creationflags=flags)
+                               encoding="utf-8", errors="replace", timeout=timeout, creationflags=flags)
             if r.returncode != 0:
                 err_s = (r.stderr or r.stdout or "").strip()[:320]
                 raise RuntimeError(f"agy official exit {r.returncode}: {err_s}")
@@ -9085,10 +9301,10 @@ def _collab_agy_relay_cli_request(prov, model, system, text, media=(), search=Fa
             "--model", ckey,
             "-p", prompt_msg,
         ]
-        flags = 0x08000000 if IS_WIN else 0
+        flags = NO_WINDOW
         for attempt in range(2):
             r = subprocess.run(cmd, cwd=td, env=clean_env, capture_output=True, text=True,
-                               timeout=timeout, creationflags=flags)
+                               encoding="utf-8", errors="replace", timeout=timeout, creationflags=flags)
             if r.returncode != 0:
                 err_s = (r.stderr or r.stdout or "").strip()
                 low_e = err_s.lower()
@@ -9588,9 +9804,24 @@ def collab_codex_request(task, system, text, images=(), wanted_model=None, provi
     agy_die(f"Codex collaboration request failed: {last_err}", f"Codex 协作请求失败：{last_err}")
 
 
+def program_command(path):
+    """How to start `path`. npm installs its commands on Windows as .cmd files. cmd.exe ends an argument at the
+    first line break, so the script behind such a file is started directly."""
+    if IS_WIN and path.lower().endswith((".cmd", ".bat")):
+        m = re.search(r'"%(?:~dp0|dp0%)\\?([^"%]+\.[cm]?js)"', _read_text(path) or "")
+        here = os.path.dirname(path)
+        script = os.path.normpath(os.path.join(here, m.group(1))) if m else ""
+        node = os.path.join(here, "node.exe")
+        node = node if os.path.exists(node) else shutil.which("node")
+        if node and os.path.isfile(script):
+            return [node, script]
+    return [path]
+
+
 def _codex_bin_version(path):
     try:
-        r = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=3)
+        r = subprocess.run(program_command(path) + ["--version"], capture_output=True, text=True, errors="replace",
+                           timeout=3, creationflags=NO_WINDOW)
         m = re.search(r"(\d+)\.(\d+)\.(\d+)", (r.stdout or "") + " " + (r.stderr or ""))
         if m:
             return tuple(int(x) for x in m.groups())
@@ -9643,7 +9874,7 @@ def collab_run_codex_agent(task_kind, workdir, prompt_text, wanted_model, provid
             now_iso = datetime.now().astimezone().isoformat(timespec="seconds")
             out_msg = tempfile.NamedTemporaryFile(prefix="ccauth_codex_", suffix=".md", delete=False)
             out_msg.close()
-            cmd = [cbin, "exec", "--skip-git-repo-check", "-C", os.path.abspath(workdir), "-s", sandbox,
+            cmd = program_command(cbin) + ["exec", "--skip-git-repo-check", "-C", os.path.abspath(workdir), "-s", sandbox,
                    "-m", mdl, "-c", 'model_provider="ccauth_collab"',
                    "-c", 'model_providers.ccauth_collab.name="ccauth_collab"',
                    "-c", f'model_providers.ccauth_collab.base_url="{url_v1}"',
@@ -9656,7 +9887,7 @@ def collab_run_codex_agent(task_kind, workdir, prompt_text, wanted_model, provid
                 cmd.extend(["-i", ip])
             cmd.extend(["-o", out_msg.name, "-"])
             env = dict(os.environ, CCAUTH_COLLAB_KEY=key)
-            flags = 0x08000000 if IS_WIN else 0
+            flags = NO_WINDOW
             try:
                 r = subprocess.run(cmd, input=prompt_text.encode("utf-8"), capture_output=True,
                                    timeout=(240 if read_only else 1800), env=env, creationflags=flags)
@@ -9832,17 +10063,18 @@ def _render_pptx_to_png(pptx_path, pdf_path, png_path):
     """Export PPTX -> PDF via LibreOffice soffice, then PDF -> PNG via pdftoppm or qlmanage."""
     pptx_abs = os.path.abspath(pptx_path)
     out_dir = os.path.dirname(os.path.abspath(pdf_path))
-    soffice = shutil.which("soffice") or ("/Applications/LibreOffice.app/Contents/MacOS/soffice"
-                                          if os.path.exists("/Applications/LibreOffice.app/Contents/MacOS/soffice") else None)
+    soffice = shutil.which("soffice") or next((p for p in (
+        "/Applications/LibreOffice.app/Contents/MacOS/soffice",
+        os.path.join(os.environ.get("PROGRAMFILES", ""), "LibreOffice", "program", "soffice.exe")) if os.path.exists(p)), None)
     if soffice:
         lo_prof = tempfile.mkdtemp(prefix="ccauth_lo_")
         try:
-            subprocess.run([soffice, f"-env:UserInstallation=file://{lo_prof}",
+            subprocess.run([soffice, "-env:UserInstallation=" + Path(lo_prof).as_uri(),
                             "--headless", "--convert-to", "pdf", "--outdir", out_dir, pptx_abs],
                            capture_output=True, timeout=60)
             built_pdf = os.path.join(out_dir, os.path.splitext(os.path.basename(pptx_abs))[0] + ".pdf")
             if os.path.exists(built_pdf) and os.path.abspath(built_pdf) != os.path.abspath(pdf_path):
-                os.replace(built_pdf, pdf_path)
+                _replace(built_pdf, pdf_path)
         finally:
             shutil.rmtree(lo_prof, ignore_errors=True)
     if os.path.exists(pdf_path) and shutil.which("pdftoppm"):
@@ -9861,7 +10093,7 @@ def _render_pptx_to_png(pptx_path, pdf_path, png_path):
 
 def _python_for_figure(fmt):
     cands = []
-    for p in [sys.executable, "/opt/homebrew/bin/python3",
+    for p in [find_python(), "/opt/homebrew/bin/python3",
               os.path.expanduser("~/anaconda3/bin/python3"),
               os.path.expanduser("~/miniconda3/bin/python3"),
               "/usr/local/bin/python3", shutil.which("python3")]:
@@ -9967,7 +10199,7 @@ def collab_draw(files, out_dir, fmt="pptx", stage="all", note=None, force=False)
         py_code = _extract_fenced(ans2, "python") or ans2
         _write_private(trace_py, py_code + "\n")
         py_bin = _python_for_figure(fmt)
-        run_r = subprocess.run([py_bin, trace_py, traced_out], capture_output=True, text=True, timeout=120)
+        run_r = subprocess.run([py_bin, trace_py, traced_out], capture_output=True, text=True, errors="replace", timeout=120)
         if run_r.returncode != 0 or not os.path.exists(traced_out):
             fix_prompt = (trace_input + "\n\n上一次生成的 Python 脚本运行报错如下，请修复并输出完整可运行的 ```python 代码：\n"
                           + (run_r.stderr or run_r.stdout)[-1500:] + "\n\n原脚本：\n```python\n" + py_code + "\n```")
@@ -9975,7 +10207,7 @@ def collab_draw(files, out_dir, fmt="pptx", stage="all", note=None, force=False)
                                                  wanted_model=fig_trace, effort="high")
             py_code = _extract_fenced(ans2b, "python") or py_code
             _write_private(trace_py, py_code + "\n")
-            run_r = subprocess.run([py_bin, trace_py, traced_out], capture_output=True, text=True, timeout=120)
+            run_r = subprocess.run([py_bin, trace_py, traced_out], capture_output=True, text=True, errors="replace", timeout=120)
             if run_r.returncode != 0 or not os.path.exists(traced_out):
                 agy_die("Tracing script failed to build output: " + (run_r.stderr or run_r.stdout)[-400:],
                         "临摹脚本运行失败：" + (run_r.stderr or run_r.stdout)[-400:])
@@ -10015,7 +10247,7 @@ def collab_draw(files, out_dir, fmt="pptx", stage="all", note=None, force=False)
         if refined_py:
             _write_private(final_py, refined_py + "\n")
             py_bin = _python_for_figure(fmt)
-            r3 = subprocess.run([py_bin, final_py, final_out], capture_output=True, text=True, timeout=120)
+            r3 = subprocess.run([py_bin, final_py, final_out], capture_output=True, text=True, errors="replace", timeout=120)
             if r3.returncode == 0 and os.path.exists(final_out):
                 if fmt == "pptx":
                     _render_pptx_to_png(final_out, final_pdf, final_png)
@@ -10843,7 +11075,7 @@ def _lmfpd_write_disk(path, bundle_bytes, det_bytes):
             f.write(struct.pack("<I", len(bundle_bytes)))
             f.write(bundle_bytes)
             f.write(det_bytes)
-        os.replace(tmp, path)
+        _replace(tmp, path)
     except OSError:
         try:
             os.remove(tmp)
@@ -11538,6 +11770,36 @@ def _probe_routes(model, challenge=None):
                        ("max_completion_tokens" if gpt else "max_tokens"): PROBE_OUTPUT_CAP}
 
 
+def _pipe_lines(pipe):
+    """A function that waits up to `seconds` for the next line of `pipe`: the line, b"" at the end, None when
+    nothing came."""
+    if not IS_WIN:
+        import select
+        return lambda seconds: pipe.readline() if select.select([pipe], [], [], seconds)[0] else None
+    # select() takes no pipes on Windows, so a thread reads them.
+    import queue
+    import threading
+    lines = queue.Queue()
+
+    def read():
+        try:
+            for line in iter(pipe.readline, b""):
+                lines.put(line)
+        except (OSError, ValueError):   # closed
+            pass
+        lines.put(b"")
+
+    threading.Thread(target=read, daemon=True).start()
+
+    def next_line(seconds):
+        try:
+            return lines.get(timeout=seconds)
+        except queue.Empty:
+            return None
+
+    return next_line
+
+
 def _probe_http_ex(site, path, body, cursor=None, expected_count=0, timeout=None):
     # curl enforces a wall-clock deadline even for streams that keep sending keepalives.
     # Header input goes through stdin so credentials never enter the process arguments.
@@ -11597,24 +11859,21 @@ def _probe_http_ex(site, path, body, cursor=None, expected_count=0, timeout=None
             first_delta_t, last_delta_t, reached_exp_t = None, None, None
             idle_limit = min(8.0, max(0.15, float(PROBE_TIMEOUT) * 0.35))
             s_meta = {}
-            use_select = (not IS_WIN)
-            sel_mod = __import__("select") if use_select else None
+            next_line = _pipe_lines(proc.stdout)
             try:
                 while True:
-                    if use_select:
-                        rdy, _, _ = sel_mod.select([proc.stdout], [], [], 0.15)
-                        if not rdy:
-                            now = time.monotonic()
-                            if reached_exp_t is not None and (now - reached_exp_t) >= 1.5:
-                                early_stop = True
-                                break
-                            if delta_chars >= 12 and last_delta_t is not None and (now - last_delta_t) >= idle_limit:
-                                early_stop = True
-                                break
-                            if proc.poll() is not None:
-                                break
-                            continue
-                    line = proc.stdout.readline()
+                    line = next_line(0.15)
+                    if line is None:
+                        now = time.monotonic()
+                        if reached_exp_t is not None and (now - reached_exp_t) >= 1.5:
+                            early_stop = True
+                            break
+                        if delta_chars >= 12 and last_delta_t is not None and (now - last_delta_t) >= idle_limit:
+                            early_stop = True
+                            break
+                        if proc.poll() is not None and not IS_WIN:
+                            break
+                        continue
                     if not line:
                         break
                     if in_headers:
@@ -12418,9 +12677,10 @@ def _probe_via_codex_cli(site, model, challenge, service_tier=None):
                 'stream_max_retries = 1\n'
             ))
             out_file = os.path.join(td, "reply.txt")
-            cmd = [cbin, "exec", "--skip-git-repo-check", "-s", "read-only", "--json", "-o", out_file, challenge["prompt"]]
+            cmd = program_command(cbin) + ["exec", "--skip-git-repo-check", "-s", "read-only", "--json",
+                                           "-o", out_file, challenge["prompt"]]
             env = dict(os.environ, CODEX_HOME=chome, NO_PROXY="127.0.0.1,localhost", no_proxy="127.0.0.1,localhost")
-            flags = 0x08000000 if IS_WIN else 0
+            flags = NO_WINDOW
             try:
                 r = subprocess.run(cmd, env=env, cwd=td, capture_output=True, text=True,
                                    encoding="utf-8", errors="replace", timeout=PROBE_TIMEOUT, creationflags=flags)
@@ -13428,20 +13688,25 @@ def cmd_export(rest):
 
 
 BIWRITE_RELEASES = "https://github.com/zzccppp/biwrite/releases/latest"
+BIWRITE_REFUSED = ("agentrouter.org",)   # sites that turn BiWrite away
 CODEX_ONLY_REASONS = ("Requires official Codex client", "仅允许官方 Codex 客户端")
 
 
 def biwrite_candidates():
-    """What BiWrite finds when it imports from ccauth, without any key.
+    """What BiWrite lists when it imports from ccauth, without any key.
 
-    BiWrite reads the saved stations and probe.json itself and sends its own request before it
-    imports a key, so "candidate" means worth trying and not verified."""
+    BiWrite reads the saved stations and probe.json itself and sends no request. The models found
+    available here are selected there. The author can select the unavailable ones by hand."""
     out = []
     for name in station_names():
         info = station_read(name)
-        if not info or not info.get("url") or not _probe_key(info.get("key")):
+        if not info or not info.get("url") or not _probe_key(info.get("key")) or probe_is_off(name):
             continue
         rows = station_probed_rows(name)
+        host = urllib.parse.urlsplit(info["url"]).hostname or ""
+        if host in BIWRITE_REFUSED or host.endswith(tuple("." + h for h in BIWRITE_REFUSED)):
+            out.append({"name": name, "url": info["url"], "status": "codex_only", "models": []})
+            continue
         models = [{"model": r["model"], "endpoint": r.get("endpoint") or ""} for r in rows
                   if r.get("available") is True and r.get("client") != "codex"]
         codex_only = any(r.get("client") == "codex" or r.get("reason") in CODEX_ONLY_REASONS for r in rows)
@@ -13511,18 +13776,20 @@ def cmd_biwrite(rest):
     if rest:
         print(json.dumps({"version": 1, "stations": rows}, ensure_ascii=False, indent=2))
         return
-    labels = {"candidate": tt("can be tried", "可尝试导入"),
-              "codex_only": tt("Codex client only, not imported", "仅允许 Codex 客户端，不会导入"),
-              "unavailable": tt("no working model in the last probe", "上次检测无可用模型"),
-              "untested": tt("not probed yet", "尚未检测")}
+    labels = {"candidate": tt("available", "可导入"),
+              "codex_only": tt("does not accept BiWrite, not imported", "不支持 BiWrite，不会导入"),
+              "unavailable": tt("no working model in the last probe, can be selected by hand",
+                                "上次检测无可用模型，可手动勾选"),
+              "untested": tt("not probed yet, run ccauth probe first", "尚未检测，请先用 ccauth 检测模型")}
     if not rows:
         print(tt("No station with a saved API key.", "没有已保存 API Key 的中转站"))
         return
     for r in rows:
         models = ", ".join(m["model"] for m in r["models"])
         print(f"{r['name']}  {labels[r['status']]}" + (f"  {models}" if models else ""))
-    print(tt("BiWrite tests each key itself and imports only those that work. Run: ccauth biwrite open",
-             "BiWrite 导入时会逐个实测，只导入可用的 Key。打开 BiWrite：ccauth biwrite open"))
+    print(tt("BiWrite lists these results and selects the available models. Importing sends no request. "
+             "Open it with: ccauth biwrite open",
+             "BiWrite 按这份结果列出模型并勾选可用的，导入时不发送请求。打开 BiWrite：ccauth biwrite open"))
 
 
 def cmd_import(rest):
@@ -14674,8 +14941,16 @@ def writing_main(argv):
 
 
 def system_https_proxy():
-    """HTTPS proxy from the environment, else from macOS network settings."""
+    """HTTPS proxy from the environment, else from the macOS or Windows network settings."""
     px = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
+    if IS_WIN and not px:
+        try:
+            px = urllib.request.getproxies_registry().get("https") or ""
+        except Exception:
+            px = ""
+        # The proxy itself is spoken to over plain HTTP; some Python versions name it https://.
+        px = re.sub(r"^https://", "http://", px)
+        return px if px.startswith("http://") else ""
     if px or not IS_MAC:
         return px or ""
     try:
@@ -14713,7 +14988,7 @@ def gui_state():
     claude = []
     for n in prof_names():
         try:
-            with open(prof_path(n)) as f:
+            with open(prof_path(n), encoding="utf-8") as f:
                 d = json.load(f)
             claude.append({"name": n, "email": d.get("email"), "savedAt": d.get("savedAt"),
                            "current": d.get("email") == here})
@@ -14723,7 +14998,7 @@ def gui_state():
     gem = []
     for n in gprof_names():
         try:
-            with open(gprof_path(n)) as f:
+            with open(gprof_path(n), encoding="utf-8") as f:
                 d = json.load(f)
             gem.append({"name": n, "email": d.get("email"), "savedAt": d.get("savedAt"),
                         "current": d.get("email") == gactive})
@@ -14983,6 +15258,11 @@ def main():
                     stream.reconfigure(encoding="utf-8", errors="replace")
             except Exception:
                 pass
+        try:
+            if not sys.stdin.isatty():
+                sys.stdin.reconfigure(encoding="utf-8-sig", errors="replace")
+        except Exception:
+            pass
     argv = sys.argv[1:]
     if os.path.basename(sys.argv[0]) == "gauth":
         gemini_main(argv)

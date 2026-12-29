@@ -84,7 +84,8 @@
 
 [BiWrite](https://github.com/zzccppp/biwrite) 是开源的双语论文编辑器，支持 macOS 与 Windows，翻译与写作助手使用用户自己的模型接口。在 BiWrite 的设置中点「从 ccauth 导入」，即可读取本机 `ccauth` 保存的站点、API Key 与模型检测结果。
 
-- 导入前由 BiWrite 对每个 Key 实际发送一次请求，只保存测通的 Key，不支持 BiWrite 客户端的站点不会导入。
+- 列表按 `ccauth` 最近一次检测的结果排列，可用的模型排在前面并已勾选，其余折叠在下方，可以手动勾选。不支持 BiWrite 的站点不会导入。
+- 导入时不向任何站点发送请求，BiWrite 也不会自动测活。需要检测时在 `ccauth` 中进行，或在 BiWrite 中点「测试」。
 - 同一站点的多个 Key 合并为一个号池，BiWrite 中已有的接口保持不变。
 - 两个程序都在本机读写，Key 不经过其他服务器。
 
@@ -290,7 +291,7 @@ ccauth export ~/Desktop/ccauth-template.json --no-keys
 # 导入配置
 ccauth import ~/Desktop/ccauth-config.json
 
-# 查看哪些站点可供 BiWrite 尝试导入 / 打开 BiWrite
+# 查看 BiWrite 可以导入哪些站点 / 打开 BiWrite
 ccauth biwrite
 ccauth biwrite open
 ```

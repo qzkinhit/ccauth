@@ -27,13 +27,32 @@ def cli():
     return [sys.executable, script]
 
 
-def run_cli(args, stdin_text=None, timeout=600):
+NO_WINDOW = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW
+
+
+def cli_env():
     env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
     env.setdefault("CCAUTH_LANG", "zh")
-    flags = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW
+    return env
+
+
+def background(args):
+    """`ccauth-gui --background codex router`: run a ccauth command without any window. Task Scheduler and
+    the login start use this, because Windows opens a console window for ccauth.exe itself."""
+    store = os.environ.get("CCAUTH_HOME") or os.path.join(os.path.expanduser("~"), ".ccauth")
+    serves = args[:2] == ["codex", "router"]
+    log = os.path.join(store, "codex", "router.log") if serves else os.path.join(store, "agy", "checkin.log")
+    os.makedirs(os.path.dirname(log), exist_ok=True)
+    with open(log, "ab") as out:
+        p = subprocess.Popen(cli() + args, stdin=subprocess.DEVNULL, stdout=out, stderr=out, env=cli_env(),
+                             cwd=store, creationflags=NO_WINDOW)
+    return 0 if serves else p.wait()
+
+
+def run_cli(args, stdin_text=None, timeout=600):
     try:
-        r = subprocess.run(cli() + [str(a) for a in args], input=(stdin_text + "\n") if stdin_text else "",
-                           capture_output=True, timeout=timeout, env=env, creationflags=flags)
+        r = subprocess.run(cli() + [str(a) for a in args], input=(stdin_text + "\n").encode("utf-8") if stdin_text else b"",
+                           capture_output=True, timeout=timeout, env=cli_env(), creationflags=NO_WINDOW)
     except Exception as e:  # noqa: BLE001
         return 1, f"无法运行 ccauth：{e}"
     out = (r.stdout or b"").decode("utf-8", "replace") + (r.stderr or b"").decode("utf-8", "replace")
@@ -76,8 +95,11 @@ class App:
         self.force_probes = set()
 
         root.title("ccauth")
-        root.geometry("1140x780")
-        root.minsize(960, 640)
+        # Smaller than the screen, which has 1280x720 points on many laptops.
+        width, height = min(1140, root.winfo_screenwidth() - 40), min(780, root.winfo_screenheight() - 110)
+        left, over = (root.winfo_screenwidth() - width) // 2, max(0, (root.winfo_screenheight() - 110 - height) // 2)
+        root.geometry(f"{width}x{height}+{left}+{over}")
+        root.minsize(min(960, width), min(640, height))
         style = ttk.Style()
         if "vista" in style.theme_names():
             style.theme_use("vista")
@@ -189,14 +211,21 @@ class App:
         print("selftest", "ok" if self.selftest_ok else "failed: state not loaded", flush=True)
         self.root.destroy()
 
+    def place(self, win, width, height):
+        """Put a dialog over the middle of the window."""
+        left = self.root.winfo_rootx() + (self.root.winfo_width() - width) // 2
+        over = self.root.winfo_rooty() + (self.root.winfo_height() - height) // 3
+        win.geometry(f"{width}x{height}+{max(0, left)}+{max(0, over)}")
+
     @staticmethod
     def selected_all(tree):
-        return [tree.item(i, "values")[0] for i in tree.selection()]
+        # str: Tk hands back a name such as 123 as a number.
+        return [str(tree.item(i, "values")[0]) for i in tree.selection()]
 
     @staticmethod
     def selected(tree):
         sel = tree.selection()
-        return tree.item(sel[0], "values")[0] if sel else None
+        return str(tree.item(sel[0], "values")[0]) if sel else None
 
     @staticmethod
     def entry(parent, label, width=22, show=None):
@@ -215,7 +244,7 @@ class App:
     def export_dialog(self):
         win = tk.Toplevel(self.root)
         win.title("导出 ccauth 配置")
-        win.geometry("480x230")
+        self.place(win, 480, 230)
         win.transient(self.root)
         f = ttk.Frame(win, padding=14)
         f.pack(fill="both", expand=True)
@@ -386,8 +415,9 @@ class App:
         cands = [f"{s['name']} ({fmt_balance(s.get('balance'))})" for s in (self.state.get("stations") or [])
                  if s.get("has_key") and not s.get("in_agy")]
         self.agy_pick.configure(values=cands)
-        if cands and not self.agy_pick.get():
-            self.agy_pick.set(cands[0])
+        # The balance is part of the text, so the choice is kept by its name.
+        picked = self.agy_pick.get().split(" ")[0]
+        self.agy_pick.set(next((c for c in cands if c.split(" ")[0] == picked), cands[0] if cands else ""))
 
     # ---- Tab 2: Codex Management (Codex 管理) ----
 
@@ -487,8 +517,8 @@ class App:
 
         st_names = [s["name"] for s in (self.state.get("stations") or []) if s.get("has_key")]
         self.cdx_add_st.configure(values=st_names)
-        if st_names and not self.cdx_add_st.get():
-            self.cdx_add_st.set(st_names[0])
+        if self.cdx_add_st.get() not in st_names:
+            self.cdx_add_st.set(st_names[0] if st_names else "")
         self.cdx_add_mdl.configure(values=m_opts)
         if not self.cdx_add_mdl.get():
             self.cdx_add_mdl.set(m_opts[0])
@@ -849,7 +879,7 @@ class App:
         st = next((x for x in (self.state.get("stations") or []) if x["name"] == name), {})
         win = tk.Toplevel(self.root)
         win.title(f"站点凭据与配置：{name}")
-        win.geometry("620x310")
+        self.place(win, 620, 310)
         win.transient(self.root)
 
         frm = ttk.Frame(win, padding=12)
@@ -1036,6 +1066,8 @@ class App:
 
 
 def main():
+    if sys.argv[1:2] == ["--background"]:
+        sys.exit(background(sys.argv[2:]))
     root = tk.Tk()
     app = App(root, selftest="--selftest" in sys.argv)
     root.mainloop()

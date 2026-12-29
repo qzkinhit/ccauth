@@ -5,7 +5,7 @@ ccauth.exe       Command line. Run "ccauth.exe help" for the commands.
 
 Features on Windows
   - Antigravity & Codex third-party relay management + one-click sync of verified usable stations
-  - Codex priority failover routing (127.0.0.1:18766 background service + Task Scheduler startup)
+  - Codex priority failover routing (127.0.0.1:18766 background service, started at login without administrator rights)
   - 6-role Collaboration Mode (supports Claude / Antigravity Official Account / Codex lead + idea & 3-stage figure pipeline)
   - Scientific Writing Rules (default ON; Grice's maxims, de-AI prose discipline, bilingual banned words & terminology normalizer, auto-sync from https://github.com/qzkinhit/research-builder)
   - Unified Call Logs (Antigravity, Codex & Collaboration calls; never monitors Claude official accounts)
@@ -29,7 +29,7 @@ ccauth.exe       命令行程序，运行 "ccauth.exe help" 查看完整命令�
 
 Windows 版功能
   - 反重力与 Codex 中转管理 + 一键同步最新实测可用站点与模型（自动清理失效站点）
-  - Codex 本地优先级分流路由（127.0.0.1:18766 无窗口后台服务 + 任务计划登录自启）
+  - Codex 本地优先级分流路由（127.0.0.1:18766 无窗口后台服务，登录后自动启动，不需要管理员权限）
   - 六角色多模型协作模式（支持直接选择反重力官方 Google 账号或中转站，含 Idea 代理与三段式画图流水线）
   - 科研与技术写作规则（默认开启自动提示词注入；内置去矫饰文风、格赖斯四项准则、大同行线性可读性、中英禁用词与术语规范，支持从 https://github.com/qzkinhit/research-builder 一键自动提取）
   - 统一调用日志（反重力、Codex 与协作代理调用，绝不监控 Claude 官方账号）
