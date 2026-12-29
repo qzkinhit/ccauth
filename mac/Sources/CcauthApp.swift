@@ -4286,6 +4286,12 @@ struct ContentView: View {
                     .help("调节界面全局字号（支持 ⌘+ / ⌘- / ⌘0，全屏状态默认自动放大）")
                 }
                 ToolbarItem {
+                    Button { store.run(["biwrite", "open"]) } label: {
+                        Label("导入到 BiWrite", systemImage: "square.and.pencil")
+                    }
+                    .help("打开 BiWrite，在设置中点「从 ccauth 导入」，逐个实测后只导入可用的 Key")
+                }
+                ToolbarItem {
                     Button { store.importConfigDialog() } label: {
                         Label("导入配置", systemImage: "square.and.arrow.down")
                     }

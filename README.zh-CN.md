@@ -80,6 +80,16 @@
 
 窗口右上角工具栏与命令行均提供配置导入导出功能。导出时可勾选是否包含中转站 API Key（分享给朋友用同一批公益站时勾选，公开分享路由与协作模板时可取消勾选一键脱敏），默认不导出个人官方 OAuth 登录态与站点签到密码。
 
+### 与 BiWrite 联动：一键导入写作接口
+
+[BiWrite](https://github.com/zzccppp/biwrite) 是开源的双语论文编辑器，支持 macOS 与 Windows，翻译与写作助手使用用户自己的模型接口。在 BiWrite 的设置中点「从 ccauth 导入」，即可读取本机 `ccauth` 保存的站点、API Key 与模型检测结果。
+
+- 导入前由 BiWrite 对每个 Key 实际发送一次请求，只保存测通的 Key，不支持 BiWrite 客户端的站点不会导入。
+- 同一站点的多个 Key 合并为一个号池，BiWrite 中已有的接口保持不变。
+- 两个程序都在本机读写，Key 不经过其他服务器。
+
+桌面版窗口右上角的「导入到 BiWrite」按钮会打开 BiWrite，未安装时打开下载页。
+
 ---
 
 ## 下载与安装
@@ -271,6 +281,10 @@ ccauth export ~/Desktop/ccauth-template.json --no-keys
 
 # 导入配置
 ccauth import ~/Desktop/ccauth-config.json
+
+# 查看哪些站点可供 BiWrite 尝试导入 / 打开 BiWrite
+ccauth biwrite
+ccauth biwrite open
 ```
 
 ### 7. Claude Code 与 Gemini CLI 官方多账号切换

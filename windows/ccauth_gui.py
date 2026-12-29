@@ -92,6 +92,7 @@ class App:
         ttk.Button(top, text="刷新", command=self.refresh).pack(side="right", padx=(4, 0))
         ttk.Button(top, text="导出配置…", command=self.export_dialog).pack(side="right", padx=4)
         ttk.Button(top, text="导入配置…", command=self.import_dialog).pack(side="right", padx=4)
+        ttk.Button(top, text="导入到 BiWrite", command=lambda: self.run(["biwrite", "open"])).pack(side="right", padx=4)
 
         self.nb = ttk.Notebook(root)
         self.nb.pack(fill="both", expand=True, padx=10)

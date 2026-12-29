@@ -75,6 +75,16 @@ All third-party relays live in Tab 5 (`1 account = 1 API key`):
 
 Share your configured relay stations, failover routes, and 6-role collaboration setup as a single JSON bundle from the toolbar or CLI (`--no-keys` exports a sanitized key-free template).
 
+### Works with BiWrite: Import Your Writing Models in One Click
+
+[BiWrite](https://github.com/zzccppp/biwrite) is an open-source bilingual paper editor for macOS and Windows. Its translation and writing assistant use your own model endpoints. In BiWrite, open Settings and choose **Import from ccauth** to read the stations, API keys and probe results that `ccauth` keeps on this computer.
+
+- BiWrite sends one real request with each key before importing it and saves only the keys that work. Stations that do not accept BiWrite as a client are not imported.
+- Several keys of one station become one key pool. Endpoints already in BiWrite stay as they are.
+- Both programs read and write on this computer only. Keys pass through no other server.
+
+The **导入到 BiWrite** button at the top right of the desktop app opens BiWrite, or its download page if it is not installed.
+
 ---
 
 ## Download & Install
@@ -152,6 +162,8 @@ ccauth writing check main.tex appendix.tex
 ccauth log -n 50
 ccauth export ~/Desktop/ccauth-template.json --no-keys
 ccauth import ~/Desktop/ccauth-config.json
+ccauth biwrite        # stations BiWrite can try to import
+ccauth biwrite open   # open BiWrite
 ccauth save work && ccauth use work
 ```
 

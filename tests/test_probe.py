@@ -612,6 +612,45 @@ class ProbeTests(unittest.TestCase):
         st_ui3 = {x["name"]: x for x in cli.gui_state()["stations"]}
         self.assertEqual(st_ui3["s1"]["today_probes"], 3)
 
+    def test_station_with_tests_off_gets_no_one_off_requests(self):
+        r1, c1 = self.relay(lambda p, b: (200, catalog("gpt-6.1-sol")) if b is None else (200, RESP_OK))
+        r2, c2 = self.relay(lambda p, b: (200, catalog("gpt-6.1-sol")) if b is None else (200, RESP_OK))
+        cli.station_save("graded", url=r1, key=KEY + "-1")
+        cli.station_save("plain", url=r2, key=KEY + "-2")
+        self.probe(None)
+        self.assertTrue(c1)
+        self.assertIn("graded", [c[0] for c in cli.collab_codex_candidates({}, "gpt-6.1-sol")])
+        with contextlib.redirect_stdout(io.StringIO()):
+            cli.probe_set_off("Graded", True)
+        c1.clear(), c2.clear()
+
+        # The daily run skips it and keeps its last rows. The other station is tested as before.
+        rows, out = self.probe(None)
+        self.assertFalse(c1)
+        self.assertTrue(c2)
+        self.assertIn("已跳过关闭测活的中转站：graded", out)
+        self.assertEqual({r["site"] for r in rows}, {"graded", "plain"})
+
+        # Neither its name nor --force sends a request, and collab does not pick it.
+        for name in ("graded", ["graded"]):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                cli.cmd_probe(name, force=True)
+        self.assertEqual({c[0] for c in cli.collab_codex_candidates({}, "gpt-6.1-sol")}, {"plain"})
+        for pick in (cli.collab_codex_candidates, cli.collab_routes):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                pick({}, "gpt-6.1-sol", provider="graded")
+        self.assertFalse(c1)
+
+        # A coding client can still be connected to it, and the switch can be reverted.
+        self.assertTrue(cli.codex_route_endpoint("graded"))
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            cli.probe_set_off("missing", True)
+        with contextlib.redirect_stdout(io.StringIO()):
+            cli.probe_set_off("graded", False)
+        self.assertEqual(cli.probe_off_sites(), [])
+        self.probe("graded", force=True)
+        self.assertTrue(c1)
+
     def test_one_click_sync_available_prunes_dead_relays_while_preserving_stations(self):
         gem_url, _ = self.relay(lambda p, b: (200, catalog("gemini-4-neon1")) if b is None else (200, GEMINI_OK))
         cdx_url, _ = self.relay(lambda p, b: (200, catalog("gpt-6.1-sol", "gpt-6.2-astra")) if b is None else (200, RESP_OK))

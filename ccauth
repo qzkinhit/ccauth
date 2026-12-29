@@ -44,7 +44,7 @@ VERSION = "1.9.5"
 NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
 RESERVED = {"save", "use", "list", "ls", "status", "current", "rm", "remove",
             "help", "version", "path", "gemini", "agy", "official", "codex", "state", "collab",
-            "station", "stations", "log", "logs", "export", "import", "daily", "writing", "write-rules"}
+            "station", "stations", "log", "logs", "export", "import", "daily", "writing", "write-rules", "biwrite"}
 
 # Account-scoped caches in the global config. They describe the previous
 # account's subscription and model entitlements, so they must be dropped on
@@ -8397,6 +8397,8 @@ def _collab_resolve_station_model(station_name, wanted):
 
 def collab_routes(st, model=None, provider=None, role_model=None):
     """Ordered (provider_or_official, model, thinking_level) candidates across official & configured stations."""
+    if provider and probe_is_off(provider):
+        probe_off_die([provider])
     if model and provider:
         if collab_is_official_provider(provider):
             return [(provider, _map_official_agy_model(model), None)]
@@ -8444,6 +8446,7 @@ def collab_routes(st, model=None, provider=None, role_model=None):
             off_m = _map_official_agy_model(target_m or collab_model(st))
             if not any(x[0] == "official" and x[1] == off_m for x in out):
                 out.append(("official", off_m, None))
+    out = [r for r in out if not probe_is_off(r[0])]
     if not out:
         agy_die("No Antigravity official session or Gemini station with a saved API key is available.",
                 "没有可用的反重力官方账号或带 API Key 的 Gemini 中转站，请先在反重力登录官方账号或在中转站管理中添加")
@@ -8902,6 +8905,8 @@ def collab_call(task, files, out, note, model=None, provider=None, search=False,
 def collab_codex_candidates(st, wanted_model, provider=None):
     """Ordered (station_name, url_v1, key, model) candidates for Codex collab tasks, prioritizing probed-available."""
     siblings = (wanted_model,) + CODEX_MODEL_SIBLINGS.get(wanted_model, ())
+    if provider and probe_is_off(provider):
+        probe_off_die([provider])
     if provider and provider != "auto":
         ep = codex_route_endpoint(provider)
         if not ep:
@@ -8914,7 +8919,7 @@ def collab_codex_candidates(st, wanted_model, provider=None):
     seen = set()
 
     def add(sname, mdl):
-        ep = codex_route_endpoint(sname)
+        ep = None if probe_is_off(sname) else codex_route_endpoint(sname)
         if ep and (sname, mdl) not in seen:
             seen.add((sname, mdl))
             out.append((sname, ep[0], ep[1], mdl))
@@ -10988,6 +10993,46 @@ def _probe_public(value, keys, limit=256):
             and not re.search(r"\b(?:sk-[A-Za-z0-9_-]{12,}|AIza[\w-]{30,})", value))
 
 
+def probe_off_sites():
+    """Stations that receive no one-off requests from ccauth: no model tests and no collab calls.
+
+    Some relays grade every session and count a single request without tools as failed. Coding
+    clients that the user connects to such a station are not affected."""
+    saved = agy_state().get("probe_off")
+    return [str(x) for x in saved] if isinstance(saved, list) else []
+
+
+def probe_is_off(name):
+    return str(name or "").casefold() in {x.casefold() for x in probe_off_sites()}
+
+
+def probe_off_die(names):
+    joined = ", ".join(names)
+    agy_die(f"One-off requests are turned off for {joined}. Turn them on again with: ccauth probe --on {joined}",
+            f"{joined} 已关闭测活和单次调用，未发送请求。需要恢复时运行：ccauth probe --on {joined}")
+
+
+def probe_set_off(spec, off):
+    known = {n.casefold(): n for n in station_names() + agy_provider_names()}
+    saved = probe_off_sites()
+    for raw in (spec or "").replace("，", ",").split(","):
+        raw = raw.strip()
+        if not raw:
+            continue
+        if off and raw.casefold() not in known:
+            agy_die(f"No station named {raw}", f"没有名为 {raw} 的中转站")
+        saved = [x for x in saved if x.casefold() != raw.casefold()]
+        if off:
+            saved.append(known[raw.casefold()])
+    st = agy_state()
+    if saved:
+        st["probe_off"] = saved
+    else:
+        st.pop("probe_off", None)
+    agy_state_save(st)
+    print(tt("Stations without model tests and one-off calls: ", "已关闭测活和单次调用的中转站：") + (", ".join(saved) or tt("none", "无")))
+
+
 def probe_sites(include_ccswitch=False):
     entries = [(source, name, _probe_root(url), key, models, family)
                for source, name, url, key, models, family in _probe_sources(include_ccswitch=include_ccswitch)
@@ -12334,6 +12379,8 @@ def _probe_group(sites, cached, keys, targets=None, all_catalog=False, samples=1
                 info.pop("_raw_err", None)
                 info.pop("_doc", None)
             row = dict(info, site=name, model=model, available=bool(ok))
+            if ok and used_codex_cli:
+                row["client"] = "codex"  # Only the genuine Codex program got through.
             if ok and first_meta is not None:
                 fp_outputs = [{"text": first_meta.get("text") or "", "expected_count": challenges[0]["expected_count"]}]
                 agg_meta = dict(first_meta)
@@ -12534,6 +12581,14 @@ def cmd_probe(name=None, targets=None, all_catalog=False, include_ccswitch=False
                 agy_die("No configured station with a saved API key matches this name",
                         "没有找到该名字对应且已配置 API Key 的中转站")
 
+        off = {x.casefold() for x in probe_off_sites()}
+        muted = [s["name"] for s in sites if any(a.casefold() in off for a in s["aliases"])]
+        if muted:
+            sites = [s for s in sites if s["name"] not in muted]
+            if not sites:
+                probe_off_die(muted)
+            print(tt(f"Skipped {', '.join(muted)} (tests turned off).", f"已跳过关闭测活的中转站：{'、'.join(muted)}"))
+
         if sites and not shutil.which("curl"):
             agy_die("Model probes require curl", "模型检测需要 curl")
 
@@ -12582,7 +12637,7 @@ def cmd_probe(name=None, targets=None, all_catalog=False, include_ccswitch=False
             counts[sname] = counts.get(sname, 0) + 1
         # Only keep rows belonging to currently configured stations (drop stale deleted/CC-Switch rows!)
         valid_stations = set(station_names()) | names
-        keep_others = (requested_names is not None) or bool(throttled_sites)
+        keep_others = (requested_names is not None) or bool(throttled_sites) or bool(muted)
         kept = [r for r in old if r["site"] not in names and (include_ccswitch or r["site"] in valid_stations)] \
             if keep_others else []
         now_iso = _probe_now()
@@ -12915,6 +12970,104 @@ def cmd_export(rest):
     note_o = "，含个人官方账号登录态" if inc_official else "，不含个人官方账号 OAuth 登录态（可安全分享）"
     print(tt(f"Exported {len(stations_out)} stations and settings to {dest}.",
              f"已导出 {len(stations_out)} 个中转站及分流/协作配置到 {dest}（{note_k}{note_o}）"))
+
+
+BIWRITE_RELEASES = "https://github.com/zzccppp/biwrite/releases/latest"
+CODEX_ONLY_REASONS = ("Requires official Codex client", "仅允许官方 Codex 客户端")
+
+
+def biwrite_candidates():
+    """What BiWrite finds when it imports from ccauth, without any key.
+
+    BiWrite reads the saved stations and probe.json itself and sends its own request before it
+    imports a key, so "candidate" means worth trying and not verified."""
+    out = []
+    for name in station_names():
+        info = station_read(name)
+        if not info or not info.get("url") or not _probe_key(info.get("key")):
+            continue
+        rows = station_probed_rows(name)
+        models = [{"model": r["model"], "endpoint": r.get("endpoint") or ""} for r in rows
+                  if r.get("available") is True and r.get("client") != "codex"]
+        codex_only = any(r.get("client") == "codex" or r.get("reason") in CODEX_ONLY_REASONS for r in rows)
+        status = ("candidate" if models else "codex_only" if codex_only
+                  else "unavailable" if any(r.get("available") is False for r in rows) else "untested")
+        out.append({"name": name, "url": info["url"], "status": status, "models": models})
+    return out
+
+
+def _biwrite_windows_exe():
+    """Path of the installed BiWrite on Windows, or None."""
+    dirs = []
+    try:
+        import winreg
+        for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+            try:
+                with winreg.OpenKey(hive, r"Software\Microsoft\Windows\CurrentVersion\Uninstall\BiWrite") as k:
+                    dirs.append(str(winreg.QueryValueEx(k, "InstallLocation")[0]).strip().strip('"'))
+            except OSError:
+                pass
+    except ImportError:
+        pass
+    if os.environ.get("LOCALAPPDATA"):
+        dirs.append(os.path.join(os.environ["LOCALAPPDATA"], "BiWrite"))
+    for d in dirs:
+        exe = os.path.join(d, "biwrite.exe") if d else ""
+        if exe and os.path.isfile(exe):
+            return exe
+    return None
+
+
+def biwrite_open():
+    """Start BiWrite, or open its download page when it is not installed. True when it started."""
+    if IS_MAC:
+        started = subprocess.run(["open", "-b", "app.biwrite.desktop"], stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL).returncode == 0
+    elif IS_WIN:
+        exe = _biwrite_windows_exe()
+        started = False
+        if exe:
+            try:
+                os.startfile(exe)
+                started = True
+            except OSError:
+                pass
+    else:
+        started = False
+    if not started:
+        import webbrowser
+        webbrowser.open(BIWRITE_RELEASES)
+    return started
+
+
+def cmd_biwrite(rest):
+    if rest == ["open"]:
+        if biwrite_open():
+            print(tt("BiWrite is open. Choose Settings, then Import from ccauth.",
+                     "已打开 BiWrite，请在设置中点「从 ccauth 导入」"))
+        else:
+            print(tt("BiWrite is not installed. Its download page is " + BIWRITE_RELEASES,
+                     "未找到 BiWrite，下载页为 " + BIWRITE_RELEASES))
+        return
+    if rest not in ([], ["--json"]):
+        agy_die("Usage: ccauth biwrite [--json] | ccauth biwrite open",
+                "用法：ccauth biwrite [--json] 或 ccauth biwrite open")
+    rows = biwrite_candidates()
+    if rest:
+        print(json.dumps({"version": 1, "stations": rows}, ensure_ascii=False, indent=2))
+        return
+    labels = {"candidate": tt("can be tried", "可尝试导入"),
+              "codex_only": tt("Codex client only, not imported", "仅允许 Codex 客户端，不会导入"),
+              "unavailable": tt("no working model in the last probe", "上次检测无可用模型"),
+              "untested": tt("not probed yet", "尚未检测")}
+    if not rows:
+        print(tt("No station with a saved API key.", "没有已保存 API Key 的中转站"))
+        return
+    for r in rows:
+        models = ", ".join(m["model"] for m in r["models"])
+        print(f"{r['name']}  {labels[r['status']]}" + (f"  {models}" if models else ""))
+    print(tt("BiWrite tests each key itself and imports only those that work. Run: ccauth biwrite open",
+             "BiWrite 导入时会逐个实测，只导入可用的 Key。打开 BiWrite：ccauth biwrite open"))
 
 
 def cmd_import(rest):
@@ -14403,6 +14556,9 @@ def main():
         return
     if cmd == "import":
         cmd_import(rest)
+        return
+    if cmd == "biwrite":
+        cmd_biwrite(rest)
         return
     if cmd == "daily":
         cmd_daily(force="--force" in rest)

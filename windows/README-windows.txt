@@ -11,6 +11,7 @@ Features on Windows
   - Unified Call Logs (Antigravity, Codex & Collaboration calls; never monitors Claude official accounts)
   - Unified Relay Station Management, Daily Check-in, Balance Tracking & Multi-Select LeetCode Hot 100 Model Probe (1-2/day anti-ban protection)
   - One-click Configuration Export & Import (share stations and routes with friends)
+  - Works with BiWrite (https://github.com/zzccppp/biwrite): its Settings can import the stations saved here
   - Claude Code official multi-account switching
 
 Saved accounts, keys and passwords stay in %USERPROFILE%\.ccauth on this computer.
@@ -34,6 +35,7 @@ Windows 版功能
   - 统一调用日志（反重力、Codex 与协作代理调用，绝不监控 Claude 官方账号）
   - 中转站管理与签到（余额持久化、多选/排队式 LeetCode Hot 100 编程题测模型、每日 1-2 次防封号保护）
   - 一键导出与导入配置（方便分享给朋友或多机迁移）
+  - 与 BiWrite 联动（https://github.com/zzccppp/biwrite）：在 BiWrite 设置中可直接导入此处保存的站点
   - Claude Code 官方多账号保存与切换
 
 保存的账号、API Key 与密码仅保存在本机 %USERPROFILE%\.ccauth 目录。
