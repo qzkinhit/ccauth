@@ -38,12 +38,16 @@ All third-party relays live in Tab 5 (`1 account = 1 API key`):
 - **Three clean operating modes**: switch between saved OpenAI OAuth logins (`official`), pure third-party relay direct mode (`ccauth codex use <station>` without starting any local proxy, writing `OPENAI_API_KEY` + `[model_providers.custom]` straight into `~/.codex` just like CC Switch while automatically backing up your official OAuth login), or the optional local split router (`127.0.0.1:18766` on both macOS and Windows).
 - **One-click sync of usable stations & models**: `Sync Available` builds clean priority failover tiers (`gpt-6.1-sol`, `gpt-6.2-sol`, `gpt-6-astra`, `gpt-6.2-astra`) from the latest probe results and prunes broken stations from Codex while preserving their keys in Station Management.
 - **Session-sticky load sharing & subagent effort control**: distributes sessions across same-tier stations by session hash (preserving upstream prompt caches), fails over automatically on 429/503, and enforces custom subagent reasoning effort (e.g. `max`).
+- **One-click model fingerprint of official accounts**: every saved official account has a fingerprint button, with a choice of model, reasoning effort and fast. The test asks 3 questions through the official `codex` program and compares the answers with the open fingerprint library [Dubias](https://github.com/Ikaleio/dubias), which names the closest model and its probability. It switches no account, runs only when you start it, and uses a little quota. When a saved sign-in has expired, ccauth asks first, then Codex renews it and it is saved with the account again.
+
+![Model fingerprint of official accounts](docs/screenshots/fingerprint.png)
 
 ### 3. Antigravity (Official Google Accounts + Local Bridge & Step Routing)
 
 ![Antigravity Official & Third-Party Relay Management](docs/screenshots/agy.png)
 
 - **Isolated official & relay modes**: switch between saved Google logins and third-party Gemini relays via a local bridge (`127.0.0.1:18765`). Google OAuth tokens, project IDs, and official `installation_id`s are never sent to third-party relays.
+- **One-click model fingerprint of official accounts**: as on the Codex page, with a choice of model and effort. It switches no account and neither reads nor changes the keychain. On Windows it tests the account that is signed in.
 - **One-click sync & step-level cost saving**: syncs stations with verified Gemini availability (e.g. `gemini-4-neon1`, `gemini-4-neon`), routes tool-result turns to a cheaper model (`cheap`), routes marked writing turns to a writer model (`writer`), and fails over across backup keys (`fallback`).
 
 ### 4. Six-Role Multi-Model Collaboration (Supports Official Antigravity Google Accounts)
@@ -149,6 +153,10 @@ ccauth agy sync-available
 ccauth agy use agentrouter-main                      # injects relay models (e.g. gemini-4-neon1) tagged [station]
 ccauth agy model agentrouter-main gemini-4-neon1     # lock main model (pass 'auto' to auto-map preferring native variants)
 ccauth codex sync-available
+
+# Model fingerprint of an official account (switches nothing)
+ccauth codex fingerprint lab-pro --model gpt-6.3-astra --effort high --fast
+ccauth agy fingerprint work --model gemini-4-neon --effort low
 
 # Codex routing & Collaboration mode (including Antigravity Official Google Account)
 ccauth codex on --main gpt-6.1-sol --relay agentrouter-main

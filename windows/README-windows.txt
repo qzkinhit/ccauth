@@ -13,6 +13,7 @@ Features on Windows
   - One-click Configuration Export & Import (share stations and routes with friends)
   - Works with BiWrite (https://github.com/zzccppp/biwrite): its Settings can import the stations saved here
   - Claude Code official multi-account switching
+  - Codex official accounts: save, switch, and test the model fingerprint with a choice of model, effort and fast
 
 Saved accounts, keys and passwords stay in %USERPROFILE%\.ccauth on this computer.
 Windows may show a SmartScreen warning because the program is not signed:
@@ -37,6 +38,7 @@ Windows 版功能
   - 一键导出与导入配置（方便分享给朋友或多机迁移）
   - 与 BiWrite 联动（https://github.com/zzccppp/biwrite）：在 BiWrite 设置中可直接导入此处保存的站点
   - Claude Code 官方多账号保存与切换
+  - Codex 官方账号保存、切换与模型指纹测试，可选模型、思考强度与 fast
 
 保存的账号、API Key 与密码仅保存在本机 %USERPROFILE%\.ccauth 目录。
 程序未做商业数字签名，Windows 若弹出 SmartScreen 提示，点「更多信息」再点「仍要运行」即可。

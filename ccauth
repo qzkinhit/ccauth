@@ -31,7 +31,7 @@ import unicodedata
 import urllib.parse
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -40,7 +40,7 @@ if os.name == "nt":
 else:
     import fcntl
 
-VERSION = "1.9.7"
+VERSION = "1.10.0"
 NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
 RESERVED = {"save", "use", "list", "ls", "status", "current", "rm", "remove",
             "help", "version", "path", "gemini", "agy", "official", "codex", "state", "collab",
@@ -5253,6 +5253,8 @@ Usage:
   ccauth agy use official [account] switch back to the Google sign-in, optionally to a saved account
   ccauth agy accounts               list saved Google accounts, * marks the signed-in one
   ccauth agy forget <account>       delete a saved Google account
+  ccauth agy fingerprint [account] [--model M] [--effort E]
+                                    ask the fingerprint questions with this account (uses a little quota)
   ccauth agy model <name> <model|auto>
                                     lock this relay to one Gemini model (e.g. gemini-4-neon1), or auto-map
   ccauth agy cheap <name> <model|off>
@@ -5296,6 +5298,8 @@ Restart agy and the desktop app after switching.""",
   ccauth agy use official [账号]    切回官方 Google 登录，可指定已保存的账号
   ccauth agy accounts               列出已保存的 Google 官方账号，* 标记当前登录的
   ccauth agy forget <账号>          删除一个已保存的官方账号
+  ccauth agy fingerprint [账号] [--model 模型] [--effort 强度]
+                                    用这个账号测模型指纹（会用掉一点额度），账号不用切换
   ccauth agy model <名字> <模型|auto>
                                     锁定该中转站的反重力主模型（如 gemini-4-neon1），或恢复自动映射
   ccauth agy cheap <名字> <模型|off>
@@ -5380,6 +5384,8 @@ def agy_main(argv):
         if len(rest) != 1:
             die("needs_arg", cmd="agy forget")
         acmd_forget(rest[0])
+    elif cmd in ("fingerprint", "fp"):
+        official_fp_command("agy", rest)
     elif cmd in ("rm", "remove"):
         if len(rest) != 1:
             die("needs_arg", cmd="agy rm")
@@ -6242,6 +6248,8 @@ def codex_backup_official_auth():
 
 def ccmd_use_official(name=None):
     st = codex_state()
+    if name or st.get("official_profile"):
+        official_fp_settle(name or st["official_profile"])
     was_enabled = bool(st.get("enabled"))
     if was_enabled or codex_router_alive():
         codex_install(False)
@@ -7899,6 +7907,10 @@ Usage:
   ccauth codex direct-model <MODEL>               change the active model in pure third-party direct mode
   ccauth codex use official [account]             switch to official OpenAI OAuth login (routing OFF)
   ccauth codex on [--main MODEL] [--relay NAME]   turn split routing on (127.0.0.1:18766 failover router)
+  ccauth codex fingerprint [account] [--model M] [--effort E] [--fast] [--renew]
+                                                  ask the fingerprint questions with this account (uses a little
+                                                  quota, switches nothing). --renew: when the saved sign-in
+                                                  has expired, Codex renews it first and it is saved again
   ccauth codex off                                turn split routing off and restore direct mode
   ccauth codex subagent <model|follow>            subagent model (default gpt-6.1-sol; follow = CC Switch's)
   ccauth codex main <model>                       main agent model (default gemini-4-neon-xhigh)
@@ -7915,6 +7927,9 @@ Usage:
   ccauth codex direct-model <模型>                切换纯中转直连模式下使用的模型
   ccauth codex use official [账号名]              切回官方 OpenAI 账号直连（关闭分流）
   ccauth codex on [--main 模型] [--relay 名字]    开启多站分流与故障转移（127.0.0.1:18766）
+  ccauth codex fingerprint [账号名] [--model 模型] [--effort 强度] [--fast] [--renew]
+                                                  用这个官方账号测模型指纹（会用掉一点额度），账号不用切换
+                                                  --renew 表示保存的登录过期时先让 Codex 更新，再存回这个账号
   ccauth codex off                                关闭分流，恢复纯直连配置
   ccauth codex subagent <模型|follow>             子代理模型（默认 gpt-6.1-sol，follow 表示跟随 CC Switch）
   ccauth codex main <模型>                        主代理模型（默认 gemini-4-neon-xhigh）
@@ -8346,6 +8361,8 @@ def codex_main(argv):
         ccmd_accounts()
     elif cmd == "forget" and len(rest) == 1:
         ccmd_forget_official(rest[0])
+    elif cmd in ("fingerprint", "fp"):
+        official_fp_command("codex", rest)
     elif cmd == "use":
         model = _opt(rest, "--model")
         want_routing = "--routing" in rest
@@ -14965,6 +14982,609 @@ def system_https_proxy():
     return ""
 
 
+# ---- fingerprint of a signed-in official account --------------------------
+# Asks the fingerprint questions through the genuine `codex exec` or `agy -p`, with the saved sign-in of one
+# account in a folder of its own. No account is switched, the keychain is not touched, and nothing is sent
+# unless the user starts a test.
+
+OFFICIAL_FP_CURRENT = "@current"
+OFFICIAL_FP_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+OFFICIAL_FP_TIMEOUT = {"low": 240, "medium": 360, "high": 600, "xhigh": 900, "max": 1200}
+OFFICIAL_FP_CODEX_MODELS = ("gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-astra")
+OFFICIAL_FP_AGY_IDS = (
+    "gemini-4-neon-low", "gemini-4-neon-medium", "gemini-4-neon-high", "gemini-4-neon-xhigh",
+    "gemini-4-carbon-low", "gemini-4-carbon-medium", "gemini-4-carbon-high",
+    "gemini-helium-low", "gemini-helium-medium", "gemini-helium-high", "gemini-helium-xhigh",
+    "gemini-4-hydrogen-low", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-high", "gemini-4-hydrogen-xhigh",
+    "claude-opus-5-5-low", "claude-opus-5-5-medium", "claude-opus-5-5-high",
+    "claude-sonnet-5-5-low", "claude-sonnet-5-5-medium", "claude-sonnet-5-5-high",
+)
+
+
+class OfficialFpError(Exception):
+    pass
+
+
+class OfficialFpBusy(Exception):
+    pass
+
+
+class OfficialFpExpired(OfficialFpError):
+    """The saved sign-in of an account that is not in use needs a renewal first."""
+
+
+def official_fp_dir():
+    return os.path.join(STORE, "fingerprint")
+
+
+def official_fp_store():
+    d = _read_json(os.path.join(official_fp_dir(), "official.json"))
+    d = d if isinstance(d, dict) else {}
+    for key in ("choice", "results"):
+        if not isinstance(d.get(key), dict):
+            d[key] = {}
+    return d
+
+
+@contextmanager
+def _official_fp_lock(name, wait=True):
+    os.makedirs(official_fp_dir(), mode=0o700, exist_ok=True)
+    with os.fdopen(os.open(os.path.join(official_fp_dir(), name + ".lock"), os.O_RDWR | os.O_CREAT, 0o600), "r+b") as lk:
+        try:
+            if IS_WIN:
+                msvcrt.locking(lk.fileno(), msvcrt.LK_LOCK if wait else msvcrt.LK_NBLCK, 1)
+            else:
+                fcntl.flock(lk, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise OfficialFpBusy() from None
+        try:
+            yield
+        finally:
+            if IS_WIN:
+                lk.seek(0)
+                msvcrt.locking(lk.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def _official_fp_update(change):
+    with _official_fp_lock("store"):
+        d = official_fp_store()
+        change(d)
+        _write_private(os.path.join(official_fp_dir(), "official.json"), json.dumps(d, indent=1, ensure_ascii=False))
+
+
+def official_fp_split(model_id):
+    """gemini-4-neon-high -> (gemini-4-neon, high). Antigravity writes the effort into the name."""
+    base, _, tail = model_id.rpartition("-")
+    return (base, tail) if base and tail in OFFICIAL_FP_EFFORTS else (model_id, None)
+
+
+def official_fp_models(kind, store=None):
+    """What the account can be asked for: [{"id", "efforts", "fast"}]."""
+    out = []
+    if kind == "codex":
+        cache = _read_json(os.path.join(os.path.dirname(codex_config_path()), "models_cache.json"))
+        for m in (cache.get("models") or []) if isinstance(cache, dict) else []:
+            if not isinstance(m, dict) or not m.get("slug") or m.get("visibility") != "list":
+                continue
+            levels = [x.get("effort") if isinstance(x, dict) else x for x in m.get("supported_reasoning_levels") or []]
+            tiers = [x.get("id") if isinstance(x, dict) else x
+                     for x in (m.get("additional_speed_tiers") or []) + (m.get("service_tiers") or [])]
+            out.append({"id": m["slug"], "efforts": [e for e in OFFICIAL_FP_EFFORTS if e in levels],
+                        "fast": any(t in ("fast", "priority") for t in tiers)})
+        return out or [{"id": m, "efforts": list(OFFICIAL_FP_EFFORTS), "fast": True} for m in OFFICIAL_FP_CODEX_MODELS]
+    ids = ((store or official_fp_store()).get("agy_models") or {}).get("ids") or OFFICIAL_FP_AGY_IDS
+    found = {}
+    for mid in ids:
+        base, effort = official_fp_split(mid)
+        if "orchestrator" in base:   # several models behind one name
+            continue
+        found.setdefault(base, set()).add(effort)
+    return [{"id": b, "efforts": [e for e in OFFICIAL_FP_EFFORTS if e in es], "fast": False} for b, es in found.items()]
+
+
+def official_fp_choice(kind, store=None):
+    """The last choice, as far as it still exists."""
+    store = store or official_fp_store()
+    models = official_fp_models(kind, store)
+    c = store["choice"].get(kind)
+    c = c if isinstance(c, dict) else {}
+    m = next((x for x in models if x["id"] == c.get("model")), models[0])
+    effort = c.get("effort") if c.get("effort") in m["efforts"] else (m["efforts"] or [""])[0]
+    return {"model": m["id"], "effort": effort, "fast": bool(c.get("fast")) and m["fast"],
+            "samples": c.get("samples") if c.get("samples") in (1, 2, 3) else 3}
+
+
+def _jwt_expiry(token):
+    try:
+        part = token.split(".")[1]
+        return float(json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))["exp"])
+    except Exception:
+        return None
+
+
+def _official_fp_expired(auth):
+    toks = auth.get("tokens") if isinstance(auth, dict) else None
+    exp = _jwt_expiry(toks.get("access_token") or "") if isinstance(toks, dict) else None
+    return bool(exp) and exp < time.time() + 60
+
+
+def _official_fp_renew_dir(name):
+    return os.path.join(official_fp_dir(), "renew", name)
+
+
+def official_fp_keep_renewed(name):
+    """Codex replaces the refresh token when it renews a sign-in, and the old one stops working. The new one is
+    saved with the account before its folder is deleted, also after a test that was cut short."""
+    folder = _official_fp_renew_dir(name)
+    if not os.path.isdir(folder):
+        return
+    new = _read_json(os.path.join(folder, "home", "auth.json"))
+    old = (codex_official_read(name) or {}).get("auth")
+    nt, ot = ((a.get("tokens") if isinstance(a, dict) else None) or {} for a in (new, old))
+    if (nt.get("refresh_token") and nt.get("access_token") and ot and nt.get("account_id") == ot.get("account_id")
+            and nt != ot and (_jwt_expiry(nt["access_token"]) or 0) >= (_jwt_expiry(ot.get("access_token") or "") or 0)):
+        codex_official_write(name, new)
+    shutil.rmtree(folder, ignore_errors=True)
+
+
+def official_fp_settle(name):
+    """Before an account is switched to: wait for no test, keep what a broken one left."""
+    if not os.path.isdir(_official_fp_renew_dir(name)):
+        return
+    try:
+        with _official_fp_lock(f"codex-{name}", wait=False):
+            official_fp_keep_renewed(name)
+    except OfficialFpBusy:
+        agy_die("The fingerprint of this account is being tested. Try again in a moment.",
+                "这个号正在测指纹，等它测完再切换")
+
+
+def _official_fp_codex_auth(name):
+    """A copy of the sign-in without its refresh token, so that a test can never replace the real one."""
+    live = _read_json(codex_auth_path())
+    if name == OFFICIAL_FP_CURRENT or name == codex_official_match(live):
+        auth, is_live = live, True
+    else:
+        rec = codex_official_read(name)
+        if not rec:
+            die("not_found", name=name, have=", ".join(codex_official_names()) or t("none_saved"))
+        auth, is_live = rec.get("auth"), False
+    toks = auth.get("tokens") if isinstance(auth, dict) else None
+    if not isinstance(toks, dict) or not toks.get("access_token"):
+        raise OfficialFpError(tt("No official Codex sign-in found. Sign in with Codex first.",
+                                 "没有找到 Codex 官方登录，请先在 Codex 里登录"))
+    if _official_fp_expired(auth):
+        if is_live:
+            raise OfficialFpError(tt("The sign-in has expired. Use Codex once to renew it.",
+                                     "登录已过期，打开 Codex 用一次就会自动更新"))
+        raise OfficialFpExpired(tt("The saved sign-in has expired. Add --renew to let Codex renew it first.",
+                                   "这个号保存的登录已过期，加上 --renew 会先让 Codex 更新登录再测"))
+    auth = json.loads(json.dumps(auth))
+    auth["tokens"]["refresh_token"] = ""
+    auth["OPENAI_API_KEY"] = None
+    auth["last_refresh"] = time.strftime("%Y-%m-%dT%H:%M:%S.000000Z", time.gmtime())
+    return auth
+
+
+def _official_fp_agy_session(name):
+    """The saved Google sign-in as agy keeps it in its own file. None: run agy as it is signed in now."""
+    if name == OFFICIAL_FP_CURRENT:
+        return None
+    if not IS_MAC:   # elsewhere agy may prefer the system's own store and test the wrong account
+        raise OfficialFpError(tt("On this system only the signed-in account can be tested", "这个系统上只能测当前登录的账号"))
+    rec = agy_official_read(name)
+    if not rec or not rec.get("blob"):
+        die("not_found", name=name, have=", ".join(agy_official_names()) or t("none_saved"))
+    blob = rec["blob"]
+    try:
+        if blob.startswith("go-keyring-base64:"):
+            raw = blob.split(":", 1)[1]
+            blob = base64.b64decode(raw + "=" * (-len(raw) % 4)).decode("utf-8")
+        if isinstance(json.loads(blob), dict):
+            return blob
+    except ValueError:
+        pass
+    raise OfficialFpError(tt("The saved sign-in cannot be read. Save the account again.", "保存的登录读不出来，请重新保存这个账号"))
+
+
+def _official_fp_env(**extra):
+    drop = ("OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY", "CODEX_HOME", "GEMINI_API_KEY", "GOOGLE_API_KEY",
+            "GOOGLE_GEMINI_BASE_URL", "CLOUD_CODE_URL")
+    env = {k: v for k, v in os.environ.items() if k.upper() not in drop}
+    if not any(k.upper() == "HTTPS_PROXY" for k in env):
+        px = system_https_proxy()
+        if px:
+            env["HTTPS_PROXY"] = px
+            env.setdefault("NO_PROXY", "127.0.0.1,localhost")
+    env.update(extra)
+    return env
+
+
+def _official_fp_exec(cmd, env, cwd, timeout):
+    """Run one program and leave nothing of it behind. Returns (exit code or None on a timeout, stdout, stderr)."""
+    kw = {"creationflags": NO_WINDOW} if IS_WIN else {"start_new_session": True}
+    p = subprocess.Popen(cmd, env=env, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", **kw)
+
+    def stop():
+        if IS_WIN:
+            if p.poll() is None:
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True, creationflags=NO_WINDOW)
+            return
+        try:
+            os.killpg(p.pid, 9)
+        except OSError:
+            pass
+
+    try:
+        out, err = p.communicate(timeout=timeout)
+        return p.returncode, out or "", err or ""
+    except subprocess.TimeoutExpired:
+        return None, "", ""
+    finally:
+        stop()
+        if p.poll() is None:
+            p.kill()
+        p.wait()
+        for pipe in (p.stdout, p.stderr):
+            pipe.close()
+
+
+def _official_fp_reason(kind, code, text):
+    """A short reason in plain words. Addresses are left out."""
+    low = (text or "").lower()
+    if code is None:
+        return tt("No answer in time", "等太久没有回答")
+    if any(k in low for k in ("usage limit", "quota", "resource_exhausted", "rate limit", "too many requests")):
+        return tt("The quota of this account is used up, or requests are limited for now", "这个号的额度用完了，或者暂时限流")
+    if any(k in low for k in ("not supported when using codex", "model_not_found", "does not exist", "unknown model",
+                              "not available for your", "invalid model")):
+        return tt("This account cannot use the model", "这个号不能用这个模型")
+    if "authentication failed or timed out" in low:   # agy says the same in both cases
+        return tt("Google cannot be reached, or the sign-in no longer works. Check the network first.",
+                  "连不上 Google，或者登录已失效，先检查网络")
+    if any(k in low for k in ("401", "unauthorized", "unauthenticated", "invalid_grant", "not signed in", "sign in",
+                              "log in", "logged out", "token_invalidated", "refresh token")):
+        return (tt("The sign-in no longer works. Sign in to this account again and save it.",
+                   "登录已失效，请重新登录这个号，再保存一次"))
+    if any(k in low for k in ("routing discovery failed", "error sending request", "connection", "disconnected", "network",
+                              "timed out", "no such host", "dns error")):
+        return tt("The official server cannot be reached. Check the network and try again.", "连不上官方服务器，检查网络后再试")
+    clean = re.sub(r"[A-Za-z0-9_.+-]+@[A-Za-z0-9.-]+", "…", " ".join((text or "").split()))
+    return clean[:160] or tt(f"Stopped with code {code}", f"程序异常退出（{code}）")
+
+
+def _official_fp_ask_codex(auth, model, effort, fast, challenge, folder):
+    cbin = _find_codex_binary()
+    if not cbin:
+        raise OfficialFpError(tt("The codex program was not found", "没有找到 codex 程序，请先安装 Codex"))
+    home, work, reply = (os.path.join(folder, n) for n in ("home", "work", "reply.txt"))
+    os.makedirs(home, mode=0o700)
+    os.makedirs(work)
+    _write_private(os.path.join(home, "auth.json"), json.dumps(auth))
+    _write_private(os.path.join(home, "config.toml"),
+                   f"model = {json.dumps(model)}\n"
+                   + (f"model_reasoning_effort = {json.dumps(effort)}\n" if effort else "")
+                   + ('service_tier = "fast"\n' if fast else "")
+                   + 'cli_auth_credentials_store = "file"\n')
+    device = _read_text(os.path.join(os.path.dirname(codex_config_path()), "installation_id"))
+    if device:   # the same computer, not a new one for every question
+        _write_private(os.path.join(home, "installation_id"), device)
+    code, out, err = _official_fp_exec(
+        program_command(cbin) + ["exec", "--skip-git-repo-check", "-s", "read-only", "--json", "-o", reply, challenge["prompt"]],
+        _official_fp_env(CODEX_HOME=home), work, OFFICIAL_FP_TIMEOUT.get(effort, 600))
+    text, problem, usage = _read_text(reply) or "", "", {}
+    for ln in out.splitlines():
+        try:
+            ev = json.loads(ln)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        item = ev.get("item") if isinstance(ev.get("item"), dict) else {}
+        if ev.get("type") == "item.completed" and item.get("type") == "agent_message" and not text:
+            text = str(item.get("text") or "")
+        elif ev.get("type") == "turn.completed" and isinstance(ev.get("usage"), dict):
+            usage = ev["usage"]
+        elif ev.get("type") in ("error", "turn.failed"):
+            e = ev.get("error")
+            problem = str(ev.get("message") or (e.get("message") if isinstance(e, dict) else e) or problem)
+    used = set()
+    for d, _, files in os.walk(os.path.join(home, "sessions")):
+        for f in files:
+            for ln in (_read_text(os.path.join(d, f)) or "").splitlines():
+                try:
+                    p = json.loads(ln).get("payload")
+                except (ValueError, AttributeError):
+                    continue
+                if isinstance(p, dict) and isinstance(p.get("model"), str) and p["model"]:
+                    used.add(p["model"])
+    if code != 0 or not text.strip():
+        return {"error": _official_fp_reason("codex", code, problem or err)}
+    return {"text": text, "think": usage.get("reasoning_output_tokens"), "other": sorted(used - {model})}
+
+
+def _official_fp_agy_home(session, folder):
+    """A home folder in which agy finds the sign-in in its own file. Without a login keychain in this home and
+    with the marks of a remote shell, agy reads and writes that file only, so macOS asks for no password."""
+    conf = os.path.join(folder, ".gemini", "antigravity-cli")
+    os.makedirs(conf, mode=0o700)
+    _write_private(os.path.join(conf, "antigravity-oauth-token"), session)
+    device = (_read_text(os.path.join(agy_store(), "ids", "official.cli")) if agy_state().get("idOwner", "official") != "official"
+              else None) or _read_text(agy_id_files()["cli"])
+    if device:
+        _write_private(os.path.join(conf, "installation_id"), device)
+    env = {"HOME": folder, "SSH_CONNECTION": "127.0.0.1 50000 127.0.0.1 22", "SSH_CLIENT": "127.0.0.1 50000 22"}
+    if IS_WIN:
+        env["USERPROFILE"] = folder
+    return env
+
+
+def _official_fp_agy_run(session, folder, args, timeout):
+    agy_bin = _find_agy_binary()
+    if not agy_bin:
+        raise OfficialFpError(tt("The agy program was not found", "没有找到 agy 程序，请先安装 Antigravity 命令行"))
+    work = os.path.join(folder, "work")
+    os.makedirs(work)
+    env = _official_fp_env(**(_official_fp_agy_home(session, folder) if session else {}))
+    own = ["--no-server"]
+    while True:
+        code, out, err = _official_fp_exec(program_command(agy_bin) + own + args, env, work, timeout)
+        if own and code not in (0, None) and "no-server" in err + out:   # an agy from before this option
+            own = []
+            continue
+        return code, out, err
+
+
+def _official_fp_ask_agy(session, model, effort, challenge, folder):
+    code, out, err = _official_fp_agy_run(
+        session, folder, ["--disable-slash-commands", "--settings", '{"modelProvider":""}', "--output-format", "json",
+                          "--model", f"{model}-{effort}" if effort else model, "-p", challenge["prompt"]],
+        OFFICIAL_FP_TIMEOUT.get(effort, 600))
+    doc = {}
+    for cand in [out.strip()] + [x for x in reversed(out.splitlines()) if x.strip().startswith("{")]:
+        try:
+            d = json.loads(cand)
+        except ValueError:
+            continue
+        if isinstance(d, dict) and "response" in d:
+            doc = d
+            break
+    text = str(doc.get("response") or "")
+    if code != 0 or not text.strip():
+        return {"error": _official_fp_reason("agy", code, str(doc.get("error") or "") or err or out)}
+    return {"text": text, "think": (doc.get("usage") or {}).get("thinking_tokens"), "other": []}
+
+
+def _official_fp_agy_ids(session, folder):
+    try:
+        code, out, _ = _official_fp_agy_run(session, folder, ["models"], 60)
+    except (OfficialFpError, OSError):
+        return []
+    ids = [ln.split("\t")[0].strip() for ln in out.splitlines() if "\t" in ln]
+    return [i for i in ids if re.match(r"^[a-z0-9][a-z0-9._-]+$", i)] if code == 0 else []
+
+
+def official_fp_verdict(answers, model, bank, artifact):
+    """The fingerprint of the answers, in the words of the account page."""
+    known = set(artifact["model_ids"])
+    claim = model if model in known else re.sub(r"-(\d+)-(\d+)$", r"-\1.\2", model)
+    fp = lmfpd_analyze_outputs(answers, claim, bank=bank, artifact=artifact) or {}
+    status, label = fp.get("status") or "error", fp.get("label") or ""
+    top = fp.get("top1_model")
+    if status == "match" and claim not in known:
+        status, label = "family", tt("Same family", "同系列")
+    elif status in ("match", "close_sibling") and top != claim:
+        status, label = "close", tt("Close, test again", "接近，建议再测一次")
+    return {"status": status, "label": label, "summary": fp.get("summary") or "", "top1": top,
+            "top1_prob": fp.get("top1_prob"), "claim_rank": fp.get("claim_rank") if claim in known else None,
+            "total_models": fp.get("total_models") or 0, "known": claim in known,
+            "top3": [{"model": x["model"], "prob": x["prob"], "score": x["score"]} for x in fp.get("top3") or []]}
+
+
+def official_fp_run(kind, name, model, effort, fast, samples, renew=False):
+    """Ask, score, remember. Returns the record that the account page shows."""
+    bank, artifact = _lmfpd_load_data()
+    if bank is None or artifact is None or not lmfpd_supports_detector(bank, artifact):
+        raise OfficialFpError(tt("The fingerprint library is not available. Check the network and try again.",
+                                 "指纹库没有下载下来，检查网络后再试"))   # before any quota is used
+    challenges, got = list(lmfpd_generate_challenges(samples)), []
+    started = time.time()
+    if kind == "codex":
+        official_fp_keep_renewed(name)
+        try:
+            secret = _official_fp_codex_auth(name)
+        except OfficialFpExpired:
+            if not renew:
+                raise
+            # The first question goes alone and with the whole sign-in, so that Codex renews it exactly once.
+            ch = challenges.pop(0)
+            folder = _official_fp_renew_dir(name)
+            os.makedirs(folder, mode=0o700)
+            try:
+                first = _official_fp_ask_codex(codex_official_read(name)["auth"], model, effort, fast, ch, folder)
+            finally:
+                official_fp_keep_renewed(name)
+            try:
+                secret = _official_fp_codex_auth(name)
+            except OfficialFpExpired:
+                raise OfficialFpError(first.get("error") or tt("The sign-in could not be renewed. Sign in again.",
+                                                               "登录没能更新，请重新登录这个号")) from None
+            got.append(dict(first, want=ch["expected_count"]))
+    else:
+        secret = _official_fp_agy_session(name)
+    base = os.path.join(official_fp_dir(), "run")
+    os.makedirs(base, mode=0o700, exist_ok=True)
+    for old in os.listdir(base):   # a test that was killed leaves a copy of a sign-in behind
+        p = os.path.join(base, old)
+        try:
+            if time.time() - os.path.getmtime(p) > 3600:
+                shutil.rmtree(p, ignore_errors=True)
+        except OSError:
+            pass
+    root = tempfile.mkdtemp(prefix="t", dir=base)
+
+    def ask(i_ch):
+        i, ch = i_ch
+        folder = os.path.join(root, str(i))
+        os.makedirs(folder, mode=0o700)
+        try:
+            return dict(_official_fp_ask_codex(secret, model, effort, fast, ch, folder) if kind == "codex"
+                        else _official_fp_ask_agy(secret, model, effort, ch, folder), want=ch["expected_count"])
+        except OSError as e:
+            return {"error": str(e)[:160], "want": ch["expected_count"]}
+
+    try:
+        with ThreadPoolExecutor(4) as ex:
+            seen = (official_fp_store().get("agy_models") or {}).get("at") or 0
+            listing = None
+            if kind == "agy" and time.time() - seen > 86400:
+                folder = os.path.join(root, "models")
+                os.makedirs(folder, mode=0o700)
+                listing = ex.submit(_official_fp_agy_ids, secret, folder)
+            got += ex.map(ask, enumerate(challenges))
+            ids = listing.result() if listing else []
+    finally:
+        for _ in range(5):
+            shutil.rmtree(root, ignore_errors=True)
+            if not os.path.exists(root):
+                break
+            time.sleep(0.4)
+    good = [g for g in got if not g.get("error")]
+    rec = {"at": datetime.now().astimezone().isoformat(timespec="seconds"), "model": model, "effort": effort,
+           "fast": bool(fast), "asked": len(got), "answered": len(good), "seconds": round(time.time() - started)}
+    if good:
+        rec.update(official_fp_verdict([{"text": g["text"], "expected_count": g["want"]} for g in good],
+                                       model, bank, artifact))
+        rec["other_models"] = sorted({m for g in good for m in g["other"]})
+        think = [g["think"] for g in good if isinstance(g["think"], int)]
+        rec["think_tokens"] = round(sum(think) / len(think)) if think else None
+    problems = [g["error"] for g in got if g.get("error")]
+    if problems:
+        rec["error"] = problems[0]
+    if not good:
+        rec.update(status="error", label=tt("No result", "没测成"))
+
+    def remember(d):
+        d["results"].setdefault(kind, {})[name] = rec
+        if ids:
+            d["agy_models"] = {"at": time.time(), "ids": ids}
+
+    _official_fp_update(remember)
+    return rec
+
+
+def official_fp_line(rec):
+    """One line: what was asked and what it looks like."""
+    bits = [rec.get("label") or ""]
+    if rec.get("top1"):
+        prob = rec.get("top1_prob")
+        bits.append(tt("closest to ", "最像 ") + rec["top1"] + (f"（{prob * 100:.1f}%）" if prob is not None else ""))
+        if rec.get("known") is False:
+            bits.append(tt(f"{rec['model']} is not in the library yet", f"指纹库里还没有 {rec['model']}"))
+        elif rec.get("claim_rank") and rec["claim_rank"] > 1:
+            bits.append(tt(f"{rec['model']} ranks {rec['claim_rank']} of {rec['total_models']}",
+                           f"{rec['model']} 排第 {rec['claim_rank']}（共 {rec['total_models']} 个）"))
+    if rec.get("other_models"):
+        bits.append(tt("Codex switched to ", "Codex 中途换成了 ") + "、".join(rec["other_models"]))
+    if rec.get("error"):
+        bits.append(rec["error"])
+    if rec.get("answered") and rec["answered"] < rec.get("asked", 0):
+        bits.append(tt(f"{rec['answered']} of {rec['asked']} answered", f"{rec['asked']} 题只答了 {rec['answered']} 题"))
+    return " · ".join(b for b in bits if b)
+
+
+def official_fp_asked(rec):
+    return " · ".join([rec.get("model") or ""] + ([tt("effort ", "思考 ") + rec["effort"]] if rec.get("effort") else [])
+                      + (["fast"] if rec.get("fast") else []) + [tt(f"{rec.get('asked')} questions", f"{rec.get('asked')} 题")])
+
+
+def official_fp_command(kind, rest):
+    rest = list(rest)
+    as_json = "--json" in rest
+    flags = {f: f in rest for f in ("--fast", "--no-fast", "--renew")}
+    rest = [a for a in rest if a != "--json" and a not in flags]
+    choice = official_fp_choice(kind)
+    model, effort, samples = _opt(rest, "--model"), _opt(rest, "--effort"), _opt(rest, "--samples")
+    usage = (f"Usage: ccauth {kind} fingerprint [account] [--model M] [--effort low|medium|high|xhigh|max]"
+             + (" [--fast] [--renew]" if kind == "codex" else "") + " [--samples 1|2|3] [--json]",
+             f"用法：ccauth {kind} fingerprint [账号名] [--model 模型] [--effort low|medium|high|xhigh|max]"
+             + (" [--fast] [--renew]" if kind == "codex" else "") + " [--samples 1|2|3] [--json]")
+    if len(rest) > 1 or any(a.startswith("-") for a in rest) or (samples is not None and samples not in ("1", "2", "3")):
+        agy_die(*usage)
+    models = official_fp_models(kind)
+    if kind == "agy" and model:
+        base, tail = official_fp_split(model)
+        model, effort = base, effort or tail
+    model = model or choice["model"]
+    info = next((m for m in models if m["id"] == model), None)
+    if info is None and not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,60}$", model):
+        agy_die(*usage)
+    levels = info["efforts"] if info else list(OFFICIAL_FP_EFFORTS)
+    if effort and effort not in levels:
+        agy_die(f"{model} has no effort {effort}. Choose one of: {', '.join(levels)}",
+                f"{model} 没有 {effort} 这一档思考强度，可选：{'、'.join(levels)}")
+    effort = effort or (choice["effort"] if choice["effort"] in levels else (levels or [""])[0])
+    fast = flags["--fast"] or (choice["fast"] and not flags["--no-fast"] and (info or {}).get("fast", False))
+    if fast and (kind != "codex" or (info and not info["fast"])):
+        agy_die(f"{model} has no fast mode", f"{model} 没有 fast 模式")
+    samples = int(samples or choice["samples"])
+    name = rest[0] if rest else None
+    if not name:
+        if kind == "codex":
+            name = codex_official_match(_read_json(codex_auth_path()))
+        else:
+            cur = agy_state().get("official_profile")
+            name = cur if cur in agy_official_names() else None
+    name = name or OFFICIAL_FP_CURRENT
+    if name != OFFICIAL_FP_CURRENT:
+        have = codex_official_names() if kind == "codex" else agy_official_names()
+        if name not in have:
+            die("not_found", name=name, have=", ".join(have) or t("none_saved"))
+    _official_fp_update(lambda d: d["choice"].__setitem__(
+        kind, {"model": model, "effort": effort, "fast": bool(fast), "samples": samples}))
+    who = tt("the current sign-in", "当前登录") if name == OFFICIAL_FP_CURRENT else name
+    if not as_json:
+        print(tt(f"Testing {who}: ", f"正在测 {who}：") + official_fp_asked(
+            {"model": model, "effort": effort, "fast": fast, "asked": samples}), flush=True)
+    try:
+        with _official_fp_lock(f"{kind}-{name}", wait=False):
+            rec = official_fp_run(kind, name, model, effort, fast, samples, flags["--renew"])
+    except OfficialFpBusy:
+        agy_die("This account is being tested already", "这个号正在测，等它测完")
+    except OfficialFpError as e:
+        rec = {"at": datetime.now().astimezone().isoformat(timespec="seconds"), "model": model, "effort": effort,
+               "fast": bool(fast), "asked": samples, "answered": 0, "seconds": 0, "status": "error",
+               "label": tt("No result", "没测成"), "error": str(e)}
+        _official_fp_update(lambda d: d["results"].setdefault(kind, {}).__setitem__(name, rec))
+    if as_json:
+        print(json.dumps(rec, ensure_ascii=False, indent=1))
+    else:
+        print(official_fp_line(rec))
+        for i, x in enumerate(rec.get("top3") or [], 1):
+            print(f"  {i}. {x['model']}" + (f"  {x['prob'] * 100:.1f}%" if x["prob"] is not None else ""))
+        if rec.get("answered"):
+            print(tt(f"  {rec['seconds']} s. A fingerprint is strong evidence, not proof.",
+                     f"  用时 {rec['seconds']} 秒。指纹是很强的参考，不是铁证"))
+    if rec["status"] == "error":
+        sys.exit(1)
+
+
+def gui_official_fp():
+    store = official_fp_store()
+    live = codex_official_match(_read_json(codex_auth_path()))
+    out = {}
+    for kind, names in (("codex", codex_official_names()), ("agy", agy_official_names())):
+        res = store["results"].get(kind)
+        old = [n for n in names if _official_fp_expired((codex_official_read(n) or {}).get("auth"))] if kind == "codex" else []
+        out[kind] = {"models": official_fp_models(kind, store), "choice": official_fp_choice(kind, store),
+                     "expired": [n for n in old if n != live],
+                     "results": {n: dict(r, line=official_fp_line(r), asked_for=official_fp_asked(r))
+                                 for n, r in (res.items() if isinstance(res, dict) else ())
+                                 if isinstance(r, dict) and (n in names or n == OFFICIAL_FP_CURRENT)}}
+    return out
+
+
 def gui_codex_officials(cs):
     live = _read_json(codex_auth_path())
     mode = "routing" if cs.get("enabled") else (cs.get("active_mode") or "official")
@@ -15122,6 +15742,7 @@ def gui_state():
         "gemini": {"current": gactive, "profiles": gem},
         "stations": stations_ui,
         "balances": balances_ui,
+        "official_fp": gui_official_fp(),
         "agy": {"active": st.get("active", "official"), "bridge": agy_bridge_alive(),
                 "officials": gui_officials(),
                 "session_saved": os.path.exists(agy_session_file()), "providers": provs, "sites": sites},

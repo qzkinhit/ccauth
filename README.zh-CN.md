@@ -41,12 +41,16 @@
   - **多站分流与故障转移（按需开启）**：开启本地分流服务（`127.0.0.1:18766`，同时支持 macOS 与 Windows），支持主/子代理拆分模型、会话黏性负载均衡与遇 429/503 自动故障转移。
 - **一键同步可用站点与模型**：点击「一键同步可用站点与模型」，自动从签到栏最新实测记录中提取真实能跑 `gpt-6.1-sol`、`gpt-6.2-sol`、`gpt-6-astra`、`gpt-6.2-astra` 的站点生成多级故障转移路由，并将失效站点从本栏移除（原账号与 Key 仍保留在签到栏）。
 - **会话黏性负载均衡与子代理强度接管**：同一级配置多个站点时按会话 ID 哈希分配（兼顾负载均衡与中转站 Prompt Cache 命中），单站遇 429/503 自动切换同级或下一级候选站；可独立指定派出的子代理模型与 `reasoning.effort` 思考强度（如 `max`）。
+- **一键测官方账号的模型指纹**：每个已保存的官方账号旁都有「测指纹」按钮，可选模型、思考强度与是否 fast。测试通过官方 `codex` 程序提 3 道题，再与开源指纹库 [Dubias](https://github.com/Ikaleio/dubias) 比对，给出最像的模型与概率。测试时不切换账号，只在手动点击时进行，会用掉少量额度。保存的登录过期时会先询问，确认后由 Codex 更新并存回该账号。
+
+![官方账号的模型指纹](docs/screenshots/fingerprint.png)
 
 ### 3. 反重力 Antigravity（官方账号 + 本地桥接与省调用路由）
 
 ![反重力官方与第三方中转管理](docs/screenshots/agy.png)
 
 - **Google 官方多账号与第三方中转隔离切换**：保存多份 Antigravity 官方 Google 登录态；切至第三方中转时，本地桥（`127.0.0.1:18765`）接管生成请求并隔离 Google OAuth 令牌、项目号与 `installation_id`，绝不向第三方站点泄露官方身份。
+- **一键测官方账号的模型指纹**：与 Codex 页相同，可选模型与思考强度，不切换账号，不读取也不改动钥匙串。Windows 上测试当前登录的账号。
 - **一键同步可用 Gemini 站点**：自动同步实测支持原生 `/v1beta/` 或兼容接口的 Gemini 模型（如 `gemini-4-neon1`、`gemini-4-neon`、`gemini-4-carbon`），自动清理当前无可用 Gemini 渠道的失效站点。
 - **按轮次分流省调用**：支持为工具返回步骤（`cheap`）与长文撰写步骤（`writer`）分别指定模型，并可附加合并工具调用的省费提示词（`hint`）与多 Key 额度耗尽自动切换（`fallback`）。
 
@@ -210,6 +214,7 @@ ccauth codex sync-available
 # 反重力：官方 Google 账号与第三方中转切换（中转模型自动注入下拉列表并带 [站点名] 标记）
 ccauth agy save work                                 # 保存当前官方 Google 登录态为 work
 ccauth agy use official work                         # 切回指定官方 Google 账号
+ccauth agy fingerprint work --model gemini-4-neon --effort low  # 测该官方账号的模型指纹，不切换账号
 ccauth agy use agentrouter-main                      # 切到第三方中转站（自动注入 neon1 并优先原生变体）
 ccauth agy model agentrouter-main gemini-4-neon1     # 锁定该中转站的反重力主模型（传 auto 恢复自动映射）
 ccauth agy cheap agentrouter-main gemini-4-neon1     # 工具返回步骤改用指定模型省费
@@ -221,6 +226,7 @@ ccauth codex save lab-pro                            # 保存当前 Codex 官方
 ccauth codex use sub2api-plus --model gpt-6.2-sol    # 纯第三方中转直连（类似 CC Switch，不开分流）
 ccauth codex direct-model gpt-6.2-astra              # 更换纯中转直连模式下的模型
 ccauth codex use official lab-pro                    # 切回指定官方账号（自动恢复官方登录态）
+ccauth codex fingerprint lab-pro --model gpt-6.3-astra --effort high --fast  # 测该官方账号的模型指纹，不切换账号
 ccauth codex on --main gpt-6.1-sol --relay agentrouter-main  # 按需开启多站分流与故障转移
 ccauth codex subagent gpt-6.1-sol
 ccauth codex effort max

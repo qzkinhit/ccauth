@@ -18,6 +18,31 @@ struct AppState: Decodable {
     var codex: CodexState
     var collab: CollabState?
     var writing: WritingState?
+    var official_fp: [String: OfficialFP]?
+}
+
+/// Fingerprint test of the official accounts, under the keys "codex" and "agy".
+struct OfficialFP: Decodable {
+    struct Model: Decodable {
+        var id: String
+        var efforts: [String]
+        var fast: Bool
+    }
+    struct Choice: Decodable {
+        var model: String
+        var effort: String
+        var fast: Bool
+    }
+    struct Result: Decodable {
+        var status: String
+        var line: String
+        var asked_for: String
+        var at: String?
+    }
+    var models: [Model]
+    var choice: Choice
+    var results: [String: Result]
+    var expired: [String]
 }
 
 struct WritingPrinciple: Decodable, Identifiable {
@@ -368,6 +393,8 @@ final class Store: ObservableObject {
     @Published var activeProbeSites: Set<String> = []
     @Published var queuedProbeSites: [String] = []
     @Published var busy = false
+    @Published var fpRunning: Set<String> = []
+    @Published var fpPick: [String: OfficialFP.Choice] = [:]
     @Published var output = ""
     @Published var outputOK = true
     @Published var showOutput = false
@@ -442,6 +469,46 @@ final class Store: ObservableObject {
             showOutput = true
             await refresh()
             busy = false
+        }
+    }
+
+    /// What the next fingerprint test asks for, limited to what the chosen model offers.
+    func fpChoice(_ kind: String) -> OfficialFP.Choice? {
+        guard let fp = state?.official_fp?[kind], let first = fp.models.first else { return nil }
+        var c = fpPick[kind] ?? fp.choice
+        let m = fp.models.first { $0.id == c.model } ?? first
+        c.model = m.id
+        if !m.efforts.contains(c.effort) { c.effort = m.efforts.first ?? "" }
+        c.fast = c.fast && m.fast
+        return c
+    }
+
+    /// Runs beside everything else: a test takes from half a minute to several minutes.
+    func testFingerprint(_ kind: String, _ name: String) {
+        let id = kind + "/" + name
+        guard let c = fpChoice(kind), !fpRunning.contains(id) else { return }
+        var args = [kind, "fingerprint", name, "--model", c.model, "--samples", "3", c.fast ? "--fast" : "--no-fast"]
+        if !c.effort.isEmpty { args += ["--effort", c.effort] }
+        if state?.official_fp?[kind]?.expired.contains(name) == true {
+            let alert = NSAlert()
+            alert.messageText = "\(name) 保存的登录已过期"
+            alert.informativeText = "先让 Codex 更新它的登录再测，更新后会存回这个账号。当前正在用的账号不受影响。"
+            alert.addButton(withTitle: "更新并测试")
+            alert.addButton(withTitle: "取消")
+            if alert.runModal() != .alertFirstButtonReturn { return }
+            args.append("--renew")
+        }
+        fpRunning.insert(id)
+        Task {
+            let before = state?.official_fp?[kind]?.results[name]?.at
+            let (code, text) = await Runner.exec(args)
+            await refresh()
+            fpRunning.remove(id)
+            if code != 0 && state?.official_fp?[kind]?.results[name]?.at == before {
+                output = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                outputOK = false
+                showOutput = true
+            }
         }
     }
 
@@ -1108,6 +1175,77 @@ struct Tag: View {
     }
 }
 
+/// Model, effort and fast for the fingerprint tests of one kind of official account.
+struct FingerprintPicker: View {
+    @EnvironmentObject var store: Store
+    let kind: String
+
+    private func set(_ change: (inout OfficialFP.Choice) -> Void) {
+        guard var c = store.fpChoice(kind) else { return }
+        change(&c)
+        store.fpPick[kind] = c
+    }
+
+    var body: some View {
+        if let fp = store.state?.official_fp?[kind], let c = store.fpChoice(kind) {
+            let m = fp.models.first { $0.id == c.model }
+            HStack(spacing: 10) {
+                Text("测指纹用").fixedSize(horizontal: true, vertical: false)
+                Picker("", selection: Binding(get: { c.model }, set: { v in set { $0.model = v } })) {
+                    ForEach(fp.models, id: \.id) { Text($0.id).tag($0.id) }
+                }
+                .labelsHidden()
+                .scaledMaxWidth(220)
+                if let m = m, !m.efforts.isEmpty {
+                    Text("思考强度").fixedSize(horizontal: true, vertical: false)
+                    Picker("", selection: Binding(get: { c.effort }, set: { v in set { $0.effort = v } })) {
+                        ForEach(m.efforts, id: \.self) { Text($0).tag($0) }
+                    }
+                    .labelsHidden()
+                    .scaledMaxWidth(120)
+                }
+                if m?.fast == true {
+                    Toggle("fast", isOn: Binding(get: { c.fast }, set: { v in set { $0.fast = v } }))
+                        .toggleStyle(.checkbox)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                Spacer()
+            }
+        }
+    }
+}
+
+struct FingerprintButton: View {
+    @EnvironmentObject var store: Store
+    let kind: String
+    let name: String
+
+    var body: some View {
+        let running = store.fpRunning.contains(kind + "/" + name)
+        Button(running ? "测试中…" : "测指纹") { store.testFingerprint(kind, name) }
+            .disabled(running || store.fpChoice(kind) == nil)
+            .help("用这个账号问 3 道指纹题，会用掉一点额度，不切换账号")
+    }
+}
+
+/// The last fingerprint of an account, under its name.
+struct FingerprintResult: View {
+    @EnvironmentObject var store: Store
+    let kind: String
+    let name: String
+
+    var body: some View {
+        if let r = store.state?.official_fp?[kind]?.results[name] {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(r.line).foregroundStyle(fpStatusColor(r.status))
+                Text("\(r.asked_for)  ·  \(shortTime(r.at))").foregroundStyle(.secondary)
+            }
+            .appFont(.note)
+            .textSelection(.enabled)
+        }
+    }
+}
+
 /// Full-width responsive scrollable page container using LazyVStack for smooth 120fps full-screen scrolling.
 struct PageScroll<Content: View>: View {
     @Environment(\.uiScale) private var uiScale
@@ -1357,9 +1495,11 @@ struct AgyView: View {
                             }
                             Text("\(a.email ?? "?")  ·  保存于 \(shortTime(a.savedAt))")
                                 .appFont(.note).foregroundStyle(.secondary)
+                            FingerprintResult(kind: "agy", name: a.name)
                         }
                         Spacer(minLength: 12)
                         HStack(spacing: 8) {
+                            FingerprintButton(kind: "agy", name: a.name)
                             Button(a.current && s.agy.active == "official" ? "当前使用" : "切换到这个账号") {
                                 store.run(["agy", "use", "official", a.name],
                                           confirm: "切换到官方账号 \(a.name)（\(a.email ?? "")）？切换后需完全退出 Antigravity 再打开。")
@@ -1372,7 +1512,11 @@ struct AgyView: View {
                         .fixedSize(horizontal: true, vertical: false)
                     }
                 }
-                if !list.isEmpty { Divider() }
+                if !list.isEmpty {
+                    Divider()
+                    FingerprintPicker(kind: "agy")
+                    Divider()
+                }
                 HStack(spacing: 10) {
                     Text("保存当前登录账号为").fixedSize(horizontal: true, vertical: false)
                     TextField("名字，如 work", text: $accountName)
@@ -1834,9 +1978,11 @@ struct CodexView: View {
                             }
                             Text("\(a.email ?? "?")  ·  保存于 \(shortTime(a.savedAt))")
                                 .appFont(.note).foregroundStyle(.secondary)
+                            FingerprintResult(kind: "codex", name: a.name)
                         }
                         Spacer(minLength: 12)
                         HStack(spacing: 8) {
+                            FingerprintButton(kind: "codex", name: a.name)
                             Button(a.current && isOfficialActive ? "当前使用" : "切到此官方账号") {
                                 store.run(["codex", "use", "official", a.name],
                                           confirm: "切换 Codex 到官方账号 \(a.name)（\(a.email ?? "")）？新开会话生效。")
@@ -1849,7 +1995,11 @@ struct CodexView: View {
                         .fixedSize(horizontal: true, vertical: false)
                     }
                 }
-                if !offs.isEmpty { Divider() }
+                if !offs.isEmpty {
+                    Divider()
+                    FingerprintPicker(kind: "codex")
+                    Divider()
+                }
                 HStack(spacing: 10) {
                     Text("保存当前登录官方账号为").fixedSize(horizontal: true, vertical: false)
                     TextField("名字，如 personal", text: $officialName)
@@ -3456,7 +3606,7 @@ private func fpStatusColor(_ status: String?) -> Color {
     switch status ?? "" {
     case "match": return .green
     case "close_sibling", "scored_unmapped": return .teal
-    case "warn_mismatch", "nerf_warn": return .orange
+    case "warn_mismatch", "nerf_warn", "family", "close": return .orange
     case "tier_downgrade", "cross_vendor_sub", "not_model": return .red
     default: return .secondary
     }

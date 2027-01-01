@@ -93,6 +93,7 @@ class App:
         self.active_probes = set()
         self.probe_queue = []
         self.force_probes = set()
+        self.testing_fp = set()   # official accounts as "codex/name" or "agy/name"
 
         root.title("ccauth")
         # Smaller than the screen, which has 1280x720 points on many laptops.
@@ -121,6 +122,7 @@ class App:
 
         self.build_agy()
         self.build_codex()
+        self.build_official()
         self.build_collab()
         self.build_writing()
         self.build_logs()
@@ -164,6 +166,8 @@ class App:
         parts = []
         if self.active_probes:
             parts.append("正在实测: " + ",".join(sorted(self.active_probes)))
+        if self.testing_fp:
+            parts.append("正在测指纹: " + ",".join(sorted(self.fp_label(i) for i in self.testing_fp)))
         if self.probe_queue:
             parts.append(f"排队({len(self.probe_queue)}): " + ",".join(self.probe_queue))
         self.busy.configure(text=" ｜ ".join(parts))
@@ -199,6 +203,7 @@ class App:
         self.title.configure(text=f"ccauth {self.state.get('version', '')}")
         self.fill_agy()
         self.fill_codex()
+        self.fill_official()
         self.fill_collab()
         self.fill_writing()
         self.fill_stations()
@@ -522,6 +527,135 @@ class App:
         self.cdx_add_mdl.configure(values=m_opts)
         if not self.cdx_add_mdl.get():
             self.cdx_add_mdl.set(m_opts[0])
+
+    # ---- Official accounts of Codex and Antigravity, with their fingerprint test ----
+
+    FP_KINDS = (("codex", "Codex"), ("agy", "反重力"))
+    FP_CURRENT = "@current"
+
+    def fp_label(self, iid):
+        name = iid.split("/", 1)[1]
+        return "当前登录" if name == self.FP_CURRENT else name
+
+    def build_official(self):
+        f = ttk.Frame(self.nb, padding=10)
+        self.nb.add(f, text="官方账号")
+        self.tab_official = f
+        self.fp_pick = {}
+        box = ttk.LabelFrame(f, text="测指纹用", padding=8)
+        box.pack(fill="x", pady=(0, 8))
+        for row, (kind, title) in enumerate(self.FP_KINDS):
+            ttk.Label(box, text=title).grid(row=row, column=0, sticky="w", padx=(0, 10), pady=2)
+            model = ttk.Combobox(box, width=24, state="readonly")
+            model.grid(row=row, column=1, pady=2)
+            ttk.Label(box, text="思考强度").grid(row=row, column=2, padx=(14, 4))
+            effort = ttk.Combobox(box, width=10, state="readonly")
+            effort.grid(row=row, column=3)
+            fast = tk.BooleanVar()
+            tick = ttk.Checkbutton(box, text="fast", variable=fast)
+            if kind == "codex":
+                tick.grid(row=row, column=4, padx=(14, 0))
+            model.bind("<<ComboboxSelected>>", lambda _e, k=kind: self.fp_fit(k))
+            self.fp_pick[kind] = {"model": model, "effort": effort, "fast": fast, "tick": tick}
+
+        cols = ("名字", "类型", "账号", "状态", "最近一次指纹", "测试条件", "时间")
+        self.off_tree = ttk.Treeview(f, columns=cols, show="headings", height=9)
+        for c, w in zip(cols, (90, 65, 190, 65, 340, 230, 120)):
+            self.off_tree.heading(c, text=c)
+            self.off_tree.column(c, width=w, anchor="w")
+        self.off_tree.pack(fill="both", expand=True)
+        b = ttk.Frame(f)
+        b.pack(fill="x", pady=8)
+        ttk.Button(b, text="测所选账号的指纹", command=self.test_fingerprint).pack(side="left")
+        ttk.Button(b, text="切换到所选", command=lambda: self.official_act("use", "切换到官方账号 {n}？")).pack(side="left", padx=6)
+        ttk.Button(b, text="删除所选", command=lambda: self.official_act("forget", "删除已保存的官方账号 {n}？")).pack(side="left")
+        sv = ttk.LabelFrame(f, text="把当前登录的 Codex 账号保存为", padding=8)
+        sv.pack(fill="x")
+        name = self.entry(sv, "名字", 18)
+        ttk.Button(sv, text="保存", command=lambda: name.get().strip() and self.run(
+            ["codex", "save", name.get().strip(), "--force"])).pack(side="left", padx=8)
+
+    def fp_state(self, kind):
+        return ((self.state or {}).get("official_fp") or {}).get(kind) or {}
+
+    def fp_fit(self, kind):
+        """Offer only what the chosen model has."""
+        w = self.fp_pick[kind]
+        m = next((x for x in self.fp_state(kind).get("models") or [] if x["id"] == w["model"].get()), None)
+        efforts = m["efforts"] if m else []
+        w["effort"].configure(values=efforts)
+        if w["effort"].get() not in efforts:
+            w["effort"].set(efforts[0] if efforts else "")
+        fast = bool(m and m["fast"])
+        w["tick"].configure(state="normal" if fast else "disabled")
+        if not fast:
+            w["fast"].set(False)
+
+    def fill_official(self):
+        t = self.off_tree
+        picked = t.selection()
+        t.delete(*t.get_children())
+        for kind, title in self.FP_KINDS:
+            fp = self.fp_state(kind)
+            w, choice = self.fp_pick[kind], fp.get("choice") or {}
+            models = [m["id"] for m in fp.get("models") or []]
+            w["model"].configure(values=models)
+            if w["model"].get() not in models:   # the first time
+                w["model"].set(choice.get("model") or (models[0] if models else ""))
+                w["effort"].set(choice.get("effort") or "")
+                w["fast"].set(bool(choice.get("fast")))
+            self.fp_fit(kind)
+            rows = [(a["name"], a.get("email") or "", bool(a.get("current")))
+                    for a in (self.state.get(kind) or {}).get("officials") or []]
+            if not any(r[2] for r in rows):
+                rows.append((self.FP_CURRENT, "", True))
+            for name, email, current in rows:
+                iid = f"{kind}/{name}"
+                r = (fp.get("results") or {}).get(name) or {}
+                line = "测试中…" if iid in self.testing_fp else r.get("line", "")
+                state = "已登录" if current else ("登录过期" if name in (fp.get("expired") or []) else "")
+                t.insert("", "end", iid=iid, values=(self.fp_label(iid), title, email, state, line,
+                                                     r.get("asked_for", ""), short(r.get("at"))))
+        t.selection_set([i for i in picked if t.exists(i)])
+
+    def official_act(self, verb, confirm):
+        sel = self.off_tree.selection()
+        if not sel:
+            return
+        kind, name = sel[0].split("/", 1)
+        if name != self.FP_CURRENT:
+            self.run([kind, "use", "official", name] if verb == "use" else [kind, verb, name], confirm=confirm.format(n=name))
+
+    def test_fingerprint(self):
+        sel = self.off_tree.selection()
+        if not sel or sel[0] in self.testing_fp:
+            return
+        iid = sel[0]
+        kind, name = iid.split("/", 1)
+        w = self.fp_pick[kind]
+        args = [kind, "fingerprint"] + ([name] if name != self.FP_CURRENT else [])
+        args += ["--model", w["model"].get(), "--samples", "3", "--fast" if w["fast"].get() else "--no-fast"]
+        if w["effort"].get():
+            args += ["--effort", w["effort"].get()]
+        if name in (self.fp_state(kind).get("expired") or []):
+            if not messagebox.askyesno("ccauth", f"{name} 保存的登录已过期。\n\n先让 Codex 更新它的登录再测，更新后会存回这个账号。"
+                                                 "当前正在用的账号不受影响。要继续吗？"):
+                return
+            args.append("--renew")
+        self.testing_fp.add(iid)
+        self.fill_official()
+        self.update_busy_label()
+
+        def work():
+            code, text = run_cli(args, timeout=3000)
+
+            def done():
+                self.testing_fp.discard(iid)
+                self.show(code == 0, text)
+                self.refresh()
+            return done
+
+        self.background(work)
 
     # ---- Tab 3: Collaboration Mode (协作模式，支持反重力官方账号) ----
 

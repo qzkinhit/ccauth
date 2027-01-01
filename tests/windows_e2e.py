@@ -4,6 +4,7 @@
 
 It creates and removes a scheduled task and a login entry of the current user, so run it on a machine
 that nobody uses, such as a CI runner."""
+import base64
 import contextlib
 import ctypes
 import ctypes.wintypes
@@ -388,6 +389,31 @@ def plain_user():
     check("no task is left", subprocess.run(["schtasks", "/Query", "/TN", "ccauth-checkin"], capture_output=True).returncode != 0)
 
 
+def jwt(**claims):
+    return "h." + base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=") + ".s"
+
+
+def official():
+    """Two made-up Codex sign-ins. Nothing is sent for them: one has expired, the other has no network."""
+    auth = HOME / ".codex" / "auth.json"
+    auth.parent.mkdir(exist_ok=True)
+    for name, ends in (("old", -60), ("lab", 9e5)):
+        auth.write_text(json.dumps({"OPENAI_API_KEY": None, "last_refresh": "2026-12-30T00:00:00Z", "tokens": {
+            "id_token": jwt(email=f"{name}@example.com"), "access_token": jwt(exp=time.time() + ends),
+            "refresh_token": "none", "account_id": name}}), encoding="utf-8")
+        code, text = ccauth("codex", "save", name)
+        check(f"the official account {name} is saved", code == 0, text)
+    code, text = ccauth("codex", "fingerprint", "old")
+    check("an expired sign-in asks for a renewal", code == 1 and "--renew" in text, text)
+    before = auth.read_bytes()
+    offline = ENV | {"HTTPS_PROXY": "http://127.0.0.1:9", "HTTP_PROXY": "http://127.0.0.1:9"}
+    code, text = ccauth("codex", "fingerprint", "lab", "--samples", "1", "--fast", env=offline)
+    check("a fingerprint without an answer says why", code == 1 and "没测成" in text and "Traceback" not in text, text)
+    left = [str(p) for p in (HOME / ".ccauth" / "fingerprint").glob("run/*")]
+    check("no copy of the sign-in is left, no process either", not left and not processes("codex.exe"), left)
+    check("the sign-in in use is as before", auth.read_bytes() == before)
+
+
 def window():
     os.environ.update({k: ENV[k] for k in ("USERPROFILE", "CCAUTH_LANG", "NO_PROXY")})
     spec = importlib.util.spec_from_file_location("ccauth_gui", Path(__file__).resolve().parents[1] / "windows" / "ccauth_gui.py")
@@ -440,6 +466,17 @@ def window():
     next(w for w in inside(dialog) if w.winfo_class() == "TButton" and w.cget("text") == "保存修改").invoke()
     check("and changed", wait(lambda: json.loads(ccauth("station", "secret", "beta")[1]).get("username") == "王五", 30))
     wait(lambda: False, 3)
+
+    rows = app.off_tree.get_children()
+    check("the official accounts are listed", {"codex/lab", "codex/old", "agy/@current"} <= set(rows), rows)
+    check("with the last fingerprint", "没测成" in str(app.off_tree.item("codex/lab", "values")), app.off_tree.item("codex/lab", "values"))
+    check("and a model, an effort and fast to choose", app.fp_pick["codex"]["model"].get() and app.fp_pick["codex"]["effort"].get()
+          and app.fp_pick["codex"]["fast"].get() and app.fp_pick["agy"]["model"].get())
+    app.off_tree.selection_set("agy/@current")
+    app.test_fingerprint()
+    check("a test runs beside the rest", app.off_tree.item("agy/@current", "values")[4] == "测试中…")
+    check("and ends with its reason", wait(lambda: not app.testing_fp and "没有找到 agy" in str(
+        app.off_tree.item("agy/@current", "values")), 90), app.off_tree.item("agy/@current", "values"))
 
     for number, tab in enumerate(app.nb.tabs()):
         app.nb.select(tab)
@@ -495,7 +532,7 @@ def bundle():
 
 
 STEPS = {"data": (stations, probing, bundle), "codex": (stations, codex_program), "router": (stations, routing),
-         "schedule": (schedule, plain_user), "window": (stations, probing, window, biwrite)}
+         "schedule": (schedule, plain_user), "window": (stations, probing, official, window, biwrite)}
 for step in STEPS[os.environ["STEP"]]:
     print("----", step.__name__, flush=True)
     try:
