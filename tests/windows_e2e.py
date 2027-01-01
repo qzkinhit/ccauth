@@ -421,6 +421,7 @@ def window():
     spec.loader.exec_module(gui)
     gui.HERE = str(DIST)
     root = gui.tk.Tk()
+    root.attributes("-topmost", True)   # the runner keeps a console window open
     errors = []
     root.report_callback_exception = lambda *e: errors.append(repr(e[1]))
     gui.messagebox.askyesno = lambda *a, **k: True

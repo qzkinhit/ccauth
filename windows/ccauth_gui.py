@@ -613,7 +613,7 @@ class App:
                 iid = f"{kind}/{name}"
                 r = (fp.get("results") or {}).get(name) or {}
                 line = "测试中…" if iid in self.testing_fp else r.get("line", "")
-                state = "已登录" if current else ("登录过期" if name in (fp.get("expired") or []) else "")
+                state = "" if name == self.FP_CURRENT else "已登录" if current else ("登录过期" if name in (fp.get("expired") or []) else "")
                 t.insert("", "end", iid=iid, values=(self.fp_label(iid), title, email, state, line,
                                                      r.get("asked_for", ""), short(r.get("at"))))
         t.selection_set([i for i in picked if t.exists(i)])

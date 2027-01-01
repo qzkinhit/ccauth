@@ -402,6 +402,7 @@ class OfficialFingerprintTests(unittest.TestCase):
             app.fill_official()
             rows = app.off_tree.get_children()
             self.assertEqual(list(rows), ["codex/here", "codex/there", "agy/@current"])
+            self.assertEqual([app.off_tree.item(i, "values")[3] for i in rows], ["已登录", "登录过期", ""])
             app.fp_pick["codex"]["fast"].set(True)
             for iid in rows:
                 app.off_tree.selection_set(iid)
