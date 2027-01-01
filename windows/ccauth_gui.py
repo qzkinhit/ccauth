@@ -560,7 +560,7 @@ class App:
 
         cols = ("名字", "类型", "账号", "状态", "最近一次指纹", "测试条件", "时间")
         self.off_tree = ttk.Treeview(f, columns=cols, show="headings", height=9)
-        for c, w in zip(cols, (90, 65, 190, 65, 340, 230, 120)):
+        for c, w in zip(cols, (80, 60, 145, 65, 275, 195, 112)):
             self.off_tree.heading(c, text=c)
             self.off_tree.column(c, width=w, anchor="w")
         self.off_tree.pack(fill="both", expand=True)
